@@ -34,14 +34,14 @@ SUPPROCOM COMMERCIAL LICENSE, VERSION 3.0
   craft or profession:
   - a person or organisation with fewer than 10 Employees and Annual Revenue below EUR 250,000;
   - a non-profit organisation, of any size.
-- "Large Enterprise" (the "Large Enterprise" tier): any person or organisation acting for such purposes, other than
+- "Enterprise" (the "Enterprise" tier): any person or organisation acting for such purposes, other than
   a non-profit organisation, with 250 or more Employees or Annual Revenue of EUR 2,500,000 or more.
-- "Enterprise" (the "Enterprise" tier): any person or organisation acting for such purposes that is neither a
-  Small Licensee nor a Large Enterprise.
+- "Business" (the "Business" tier): any person or organisation acting for such purposes that is neither a
+  Small Licensee nor an Enterprise.
 - "Non-profit organisation": an organisation that by law or its statutes may not distribute profit to its
   owners, members or founders. Public authorities, such as ministries, agencies and municipalities, and public
   institutions, such as public universities and research institutes, are non-profit organisations.
-- "Licensee": the Small Licensee, Enterprise or Large Enterprise for which a Subscription or a Client License is
+- "Licensee": the Small Licensee, Business or Enterprise for which a Subscription or a Client License is
   held, together with everyone who works for it (employees and contractors) while acting for it. Each legal entity
   is a separate Licensee: a parent, subsidiary or sister company needs its own Subscription. One Subscription
   licenses one Licensee. Its own Employees and Annual Revenue decide its category.
@@ -49,16 +49,16 @@ SUPPROCOM COMMERCIAL LICENSE, VERSION 3.0
   Licensor's checkout (https://supprocom.mkn8rn.com/), held by the Licensee or by a person who works for it and
   pays for it on the Licensee's behalf, at a tier priced at least:
   - EUR 12 per year, billed yearly, for a Small Licensee;
-  - EUR 100 per month, or EUR 1,000 per year, for an Enterprise;
-  - EUR 1,000 per month, or EUR 10,000 per year, for a Large Enterprise;
+  - EUR 100 per month, or EUR 1,000 per year, for a Business;
+  - EUR 1,000 per month, or EUR 10,000 per year, for an Enterprise;
   before any tax Polar adds. Moving to another tier or billing cycle with no gap between the two continues the
   same Subscription, and its Paid Months stay consecutive.
 - "Client License": a one-time purchase from Polar through the Licensor's checkout, made on top of an active
   Subscription, that licenses work for one client, a single legal entity or private person, named at purchase by its
   legal name, during the calendar year in which it is bought (section 6A.4), priced at least, before any tax Polar
   adds:
-  - EUR 200 for a client that is an Enterprise;
-  - EUR 2,000 for a client that is a Large Enterprise.
+  - EUR 200 for a client that is a Business;
+  - EUR 2,000 for a client that is an Enterprise.
 - "Subscription Period": the time from the first payment of a Subscription to the end of the last billing
   period that has been paid, as Polar records it.
 - "Paid Month": one month of the Subscription Period that has been paid, as Polar records it. Each month of a
@@ -208,7 +208,7 @@ are not Paid Months, and the license ends as under section 7.
    on the day of each delivery to it, and, for a Client License, on the day the Client License is bought.
 2. A Licensee may not license at a tier below the one its category needs. A Licensee whose category rises needs
    the higher tier from its next billing period.
-3. A person who works for an Enterprise or a Large Enterprise is covered for that work only by that Licensee's
+3. A person who works for a Business or an Enterprise is covered for that work only by that Licensee's
    Subscription. This does not apply to a Licensee Product that another Licensee delivers to it under section 6A,
    or runs for it under section 6A.7.
 
