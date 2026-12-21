@@ -34,6 +34,14 @@ public sealed class SupprocomSecretsOptions
 
     public string? ProviderManifestPath { get; set; }
 
+    /// <summary>
+    /// A folder inside the app's folder, such as <c>SecretProviders</c>, from which an installed app may load an adapter
+    /// that it was built without: <c>SecretProviders/azure-keyvault/</c> with the published adapter in it. It's off while
+    /// this is <see langword="null"/>. An adapter is code, so whoever can write there controls the app; the folder is
+    /// refused when an account other than the app's own or an administrator can.
+    /// </summary>
+    public string? InstalledProvidersDirectory { get; set; }
+
     public TimeSpan ProviderLoadTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     public CancellationToken StartupCancellationToken { get; set; }

@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using NUnit.Framework;
 
+#pragma warning disable CA1416 // The Unix file modes are used only on Unix.
+
 namespace Supprocom.Secrets.Tests;
 
 /// <summary>
@@ -89,6 +91,31 @@ public sealed class HeadlineTests
         _app = Path.Combine(_root, "published");
         Run("dotnet", $"publish app/App.csproj -c Release --nologo -p:UseAppHost=false -o \"{_app}\"");
         _hash = Hash();
+
+        // A second app, built without any adapter, and the folder that adds one to it.
+        Write("plain/App.csproj", $"""
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+              <ItemGroup><PackageReference Include="Supprocom.Secrets" Version="{version}" /></ItemGroup>
+            </Project>
+            """);
+        Write("plain/Program.cs", """
+            using Microsoft.Extensions.Configuration;
+            var configuration = new ConfigurationBuilder().AddSupprocomSecrets(options =>
+                options.InstalledProvidersDirectory = Environment.GetEnvironmentVariable("ADAPTERS") is { Length: > 0 } folder ? folder : null).Build();
+            Console.WriteLine($"password={configuration["Db:Password"]}");
+            """);
+        Write("folder/Folder.csproj", $"""
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <SupprocomWriteInstalledProviders>true</SupprocomWriteInstalledProviders>
+              </PropertyGroup>
+              <ItemGroup><PackageReference Include="Test.Store" Version="1.0.0" /></ItemGroup>
+            </Project>
+            """);
+        Run("dotnet", $"publish plain/App.csproj -c Release --nologo -p:UseAppHost=false -o \"{Plain}\"");
+        Run("dotnet", $"publish folder/Folder.csproj -c Release --nologo -o \"{Path.Combine(_root, "adapter-folder")}\"");
     }
 
     [OneTimeTearDown]
@@ -104,6 +131,14 @@ public sealed class HeadlineTests
             if (Directory.Exists(path))
                 Directory.Delete(path, recursive: true);
             Directory.CreateDirectory(path);
+        }
+
+        foreach (string adapters in new[] { Path.Combine(Plain, "SecretProviders"), Path.Combine(_root, "outside") })
+        {
+            if (new DirectoryInfo(adapters).LinkTarget is not null)
+                Directory.Delete(adapters);
+            else if (Directory.Exists(adapters))
+                Directory.Delete(adapters, recursive: true);
         }
 
         Directory.CreateDirectory(Path.Combine(_root, "stores", "vault"));
@@ -168,6 +203,106 @@ public sealed class HeadlineTests
         File.WriteAllText(Env, "SUPPROCOM_SECRET_SOURCE=test-store://vault\n" + text);
         Assert.That(Start().StandardOutput, Does.Contain("password=from-store port=25 typed=by hand"));
     }
+
+    // An adapter that is copied into an installed app.
+
+    [Test]
+    public void ACopiedAdapterWorksOnlyWhenTheAppTurnedItOn()
+    {
+        CopyAdapter("SecretProviders/test-store");
+        Assert.That(StartPlain("").CombinedOutput, Does.Contain("The app has no adapter for 'test-store'"));
+        Assert.That(StartPlain("SecretProviders").StandardOutput, Does.Contain("password=from-store"));
+    }
+
+    [Test]
+    public void OnlyTheSelectedAdapterIsLoaded()
+    {
+        CopyAdapter("SecretProviders/test-store");
+        CopyAdapter("SecretProviders/planted");
+        LetOthersWrite(Path.Combine(Plain, "SecretProviders", "planted"));
+        Assert.That(StartPlain("SecretProviders").StandardOutput, Does.Contain("password=from-store"));
+        Assert.That(StartPlain("SecretProviders", "planted://vault").CombinedOutput, Does.Contain("other accounts can write to it"));
+    }
+
+    [TestCase("SecretProviders")]
+    [TestCase("SecretProviders/test-store")]
+    [TestCase("SecretProviders/test-store/Test.Store.dll")]
+    public void AnAdapterThatOtherAccountsCanChangeIsRefused(string writable)
+    {
+        CopyAdapter("SecretProviders/test-store");
+        LetOthersWrite(Path.Combine(Plain, writable));
+        AssertRefused("SecretProviders", "other accounts can write to it");
+    }
+
+    [Test]
+    public void AnAdapterOutsideTheAppsFolderIsRefused()
+    {
+        CopyAdapter("../outside/test-store");
+        AssertRefused("../outside", "it isn't inside the app's folder");
+        AssertRefused(Path.Combine(_root, "outside"), "it isn't inside the app's folder");
+    }
+
+    [Test]
+    public void ALinkToAnAdapterElsewhereIsRefused()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Creating a link needs extra rights on Windows.");
+        CopyAdapter("../outside/test-store");
+        Directory.CreateSymbolicLink(Path.Combine(Plain, "SecretProviders"), Path.Combine(_root, "outside"));
+        AssertRefused("SecretProviders", "it is a link");
+    }
+
+    [Test]
+    public void AnAdapterThatBelongsToAnotherAccountIsRefused()
+    {
+        if (!OperatingSystem.IsLinux() || Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true")
+            Assert.Ignore("Gives a file to another account, so it runs only on GitHub's Linux machine.");
+        CopyAdapter("SecretProviders/test-store");
+        string file = Path.Combine(Plain, "SecretProviders", "test-store", "Test.Store.dll");
+        PackageAcceptanceTests.RunProcess("sudo", $"-n chown nobody \"{file}\"", _root, expectedExitCode: 0);
+        AssertRefused("SecretProviders", "it belongs to another account");
+    }
+
+    private string Plain => Path.Combine(_root, "plain-published");
+
+    private void CopyAdapter(string folder)
+    {
+        string target = Directory.CreateDirectory(Path.Combine(Plain, folder)).FullName;
+        foreach (string file in Directory.GetFiles(Path.Combine(_root, "adapter-folder")))
+        {
+            string copy = Path.Combine(target, Path.GetFileName(file));
+            File.Copy(file, copy, overwrite: true);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(copy, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+
+        for (string item = target; !OperatingSystem.IsWindows() && item.Length > _root.Length; item = Path.GetDirectoryName(item)!)
+            File.SetUnixFileMode(item, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    private void LetOthersWrite(string path)
+    {
+        if (OperatingSystem.IsWindows())
+            PackageAcceptanceTests.RunProcess("icacls", $"\"{path}\" /grant *S-1-5-32-545:M", _root, expectedExitCode: 0);
+        else
+            File.SetUnixFileMode(path, File.GetUnixFileMode(path) | UnixFileMode.GroupWrite);
+    }
+
+    private void AssertRefused(string folder, string reason)
+    {
+        PackageAcceptanceTests.ProcessResult result = StartPlain(folder);
+        Assert.That(result.ExitCode, Is.Not.Zero);
+        Assert.That(result.CombinedOutput, Does.Contain(reason).And.Not.Contain("password="));
+    }
+
+    private PackageAcceptanceTests.ProcessResult StartPlain(string adapters, string source = "test-store://vault") =>
+        PackageAcceptanceTests.RunProcess("dotnet", "App.dll", Plain, environment: new Dictionary<string, string>
+        {
+            ["XDG_DATA_HOME"] = Path.Combine(_root, "home"),
+            ["TEST_STORE"] = Path.Combine(_root, "stores"),
+            ["SUPPROCOM_SECRET_SOURCE"] = source,
+            ["ADAPTERS"] = adapters
+        });
 
     private PackageAcceptanceTests.ProcessResult StartOnAnotherMachine()
     {

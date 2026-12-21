@@ -5,44 +5,40 @@ namespace Supprocom.Secrets;
 
 internal static class ProviderResolver
 {
+    internal const string InstalledManifestName = "supprocom-secrets.installed.json";
+
     public static ISecretStoreProvider Resolve(
         Uri source,
         SupprocomSecretsOptions options,
         IReadOnlyList<ISecretStoreProvider> manualProviders)
     {
-        var providers = new List<ISecretStoreProvider>();
-        providers.AddRange(options.ProviderAdapters);
-        providers.AddRange(manualProviders);
-
-        // The app's own list comes first, then the one the build wrote for the installed adapter packages.
+        // First what the app registers in code, then its own list, then the list the build wrote for the installed
+        // adapter packages, and last the folder for adapters that were added after the build.
         string ownManifest = options.ProviderManifestPath
             ?? Path.Combine(AppContext.BaseDirectory, "supprocom-secrets.providers.json");
-        string installedManifest = Path.Combine(AppContext.BaseDirectory, "supprocom-secrets.installed.json");
-        foreach (string manifest in new[] { ownManifest, installedManifest })
-        {
-            if (File.Exists(manifest))
-                providers.AddRange(LoadManifest(manifest));
-        }
-
-        ISecretStoreProvider? match = providers.FirstOrDefault(
-            provider => provider.Scheme.Equals(source.Scheme, StringComparison.OrdinalIgnoreCase));
-        if (match is null)
-        {
-            throw new SupprocomSecretsException(
+        return options.ProviderAdapters.Concat(manualProviders).FirstOrDefault(provider =>
+                provider.Scheme.Equals(source.Scheme, StringComparison.OrdinalIgnoreCase))
+            ?? LoadFromManifest(ownManifest, source.Scheme, LoadFromApp)
+            ?? LoadFromManifest(Path.Combine(AppContext.BaseDirectory, InstalledManifestName), source.Scheme, LoadFromApp)
+            ?? InstalledProviders.Load(options.InstalledProvidersDirectory, source.Scheme)
+            ?? throw new SupprocomSecretsException(
                 "ProviderAdapterMissing",
                 $"The app has no adapter for '{source.Scheme}'. It needs the adapter's package in its build.");
-        }
-
-        return match;
     }
+
+    private static Assembly LoadFromApp(string name) => Assembly.Load(new AssemblyName(name));
 
     public static string SafeLabel(Uri source) =>
         string.IsNullOrEmpty(source.AbsolutePath) || source.AbsolutePath == "/"
             ? source.Host
             : $"{source.Host}{source.AbsolutePath}";
 
-    private static IReadOnlyList<ISecretStoreProvider> LoadManifest(string path)
+    /// <summary>Creates the adapter that a list names for a scheme; no other adapter in the list is loaded.</summary>
+    internal static ISecretStoreProvider? LoadFromManifest(string path, string wantedScheme, Func<string, Assembly> load)
     {
+        if (!File.Exists(path))
+            return null;
+
         string text;
         try
         {
@@ -76,7 +72,7 @@ internal static class ProviderResolver
                     $"Provider manifest '{path}' must declare version 1 and a providers array.");
             }
 
-            var providers = new List<ISecretStoreProvider>();
+            ISecretStoreProvider? match = null;
             var schemes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (JsonElement item in providerArray.EnumerateArray())
             {
@@ -102,34 +98,21 @@ internal static class ProviderResolver
                         $"Provider manifest '{path}' contains a duplicate or empty provider scheme.");
                 }
 
+                if (!scheme.Equals(wantedScheme, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
                 Type? providerType;
                 try
                 {
-                    providerType = Type.GetType($"{typeName}, {assemblyName}", throwOnError: false);
+                    providerType = load(assemblyName).GetType(typeName, throwOnError: false, ignoreCase: false);
                 }
                 catch (Exception exception) when (
                     exception is ArgumentException or TypeLoadException or FileLoadException or
-                    FileNotFoundException or BadImageFormatException)
+                    FileNotFoundException or BadImageFormatException or InvalidOperationException)
                 {
                     throw new SupprocomSecretsException(
                         "ProviderAssemblyLoadFailed",
                         $"Provider manifest '{path}' could not load its declared provider assembly.");
-                }
-                if (providerType is null)
-                {
-                    try
-                    {
-                        providerType = Assembly.Load(new AssemblyName(assemblyName))
-                            .GetType(typeName, throwOnError: false, ignoreCase: false);
-                    }
-                    catch (Exception exception) when (
-                        exception is FileLoadException or FileNotFoundException or BadImageFormatException or
-                        TypeLoadException)
-                    {
-                        throw new SupprocomSecretsException(
-                            "ProviderAssemblyLoadFailed",
-                            $"Provider manifest '{path}' could not load its declared provider assembly.");
-                    }
                 }
 
                 if (providerType is null || !typeof(ISecretStoreProvider).IsAssignableFrom(providerType))
@@ -171,10 +154,10 @@ internal static class ProviderResolver
                         $"Provider manifest '{path}' declares scheme '{scheme}' for a provider with a different stable scheme.");
                 }
 
-                providers.Add(provider);
+                match = provider;
             }
 
-            return providers;
+            return match;
         }
         catch (SupprocomSecretsException)
         {

@@ -274,22 +274,24 @@ internal sealed class InstallationKeys(
             $"The {Variable} variable must hold {FileInstallationKeyStore.KeySize} bytes as Base64.");
     }
 
-    /// <summary>Whether root owns a file; false when that can't be found out.</summary>
-    internal static bool BelongsToRoot(string path)
+    private static bool BelongsToRoot(string path) => OwnerOf(path) == 0;
+
+    /// <summary>The user ID that owns a file, or <see langword="null"/> when that can't be found out.</summary>
+    internal static uint? OwnerOf(string path)
     {
         const int currentDirectory = -100;
         const uint wantOwner = 0x8;
         const int ownerOffset = 20;
         if (!OperatingSystem.IsLinux())
-            return false;
+            return null;
         byte[] result = new byte[256];
         try
         {
-            return Statx(currentDirectory, path, 0, wantOwner, result) == 0 && BitConverter.ToUInt32(result, ownerOffset) == 0;
+            return Statx(currentDirectory, path, 0, wantOwner, result) == 0 ? BitConverter.ToUInt32(result, ownerOffset) : null;
         }
         catch (EntryPointNotFoundException)
         {
-            return false;
+            return null;
         }
     }
 
