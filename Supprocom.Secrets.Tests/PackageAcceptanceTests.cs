@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Reflection;
 using System.Text;
 using System.Xml.Linq;
 using NUnit.Framework;
@@ -9,15 +10,23 @@ namespace Supprocom.Secrets.Tests;
 [TestFixture]
 public sealed class PackageAcceptanceTests
 {
-    private const string PackageVersion = "0.1.6";
+    internal static string PackageVersion { get; } = typeof(SupprocomSecretsOptions).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion.Split('+')[0];
+
+    /// <summary>The packages of the current sources, packed once for the whole run.</summary>
+    internal static Lazy<string> Feed { get; } = new(() =>
+    {
+        string feed = Directory.CreateTempSubdirectory("supprocom-feed-").FullName;
+        foreach (string project in new[] { "Supprocom.Secrets", "Supprocom.Secrets.AzureKeyVault" })
+            RunProcess("dotnet", $"pack {project} -c Release --nologo -o \"{feed}\"", FindRepositoryRoot(), expectedExitCode: 0);
+        return feed;
+    });
 
     [Test]
-    [Explicit("Requires a freshly packed source-mapped Supprocom.Secrets package.")]
     public void PackedArtifactIsSourceMappedAndContainsOnlyPortableBuildAssets()
     {
         string repository = FindRepositoryRoot();
-        string packagePath = GetPackagePath(repository);
-        Assert.That(File.Exists(packagePath), Is.True, "Pack the current commit before running package acceptance.");
+        string packagePath = GetPackagePath();
 
         using FileStream stream = File.OpenRead(packagePath);
         using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
@@ -51,12 +60,9 @@ public sealed class PackageAcceptanceTests
     }
 
     [Test]
-    [Explicit("Requires a freshly packed source-mapped Supprocom.Secrets package.")]
     public void FreshPackageReferenceConsumerBuildsPublishesAndCreatesTemplates()
     {
-        string repository = FindRepositoryRoot();
-        string packagePath = GetPackagePath(repository);
-        Assert.That(File.Exists(packagePath), Is.True, "Pack the current commit before running package acceptance.");
+        string packagePath = GetPackagePath();
 
         using var root = new TemporaryDirectory();
         string consumer = Path.Combine(root.Path, "overlay-consumer");
@@ -149,12 +155,9 @@ public sealed class PackageAcceptanceTests
     }
 
     [Test]
-    [Explicit("Requires a freshly packed source-mapped Supprocom.Secrets package.")]
     public void FreshPackageReferenceProtectionManagementRunsWithoutProjectReferences()
     {
-        string repository = FindRepositoryRoot();
-        string packagePath = GetPackagePath(repository);
-        Assert.That(File.Exists(packagePath), Is.True, "Pack the current commit before running package acceptance.");
+        string packagePath = GetPackagePath();
 
         using var root = new TemporaryDirectory();
         string consumer = Path.Combine(root.Path, "protection-consumer");
@@ -174,17 +177,14 @@ public sealed class PackageAcceptanceTests
 
         string environment = Path.Combine(output, "Environment");
         Assert.That(File.ReadAllBytes(Path.Combine(environment, ".installation.key")), Has.Length.EqualTo(32));
-        Assert.That(File.ReadAllBytes(Path.Combine(environment, ".env"))[0], Is.EqualTo(1));
+        Assert.That(File.ReadAllText(Path.Combine(environment, ".env")), Does.Contain("encrypted:v1:"));
         Assert.That(Directory.GetFiles(environment, ".pre-supprocom-import-*"), Has.Length.EqualTo(1));
     }
 
     [Test]
-    [Explicit("Requires a freshly packed source-mapped Supprocom.Secrets package.")]
     public void FreshPackageReferenceDetachedDocumentConsumerUsesPublicCodec()
     {
-        string repository = FindRepositoryRoot();
-        string packagePath = GetPackagePath(repository);
-        Assert.That(File.Exists(packagePath), Is.True, "Pack the current commit before running package acceptance.");
+        string packagePath = GetPackagePath();
 
         using var root = new TemporaryDirectory();
         string consumer = Path.Combine(root.Path, "detached-consumer");
@@ -248,12 +248,9 @@ public sealed class PackageAcceptanceTests
     }
 
     [Test]
-    [Explicit("Requires a freshly packed source-mapped Supprocom.Secrets package.")]
     public void FreshPackageReferenceAtomicDocumentUpdateRunsWithoutProjectReferences()
     {
-        string repository = FindRepositoryRoot();
-        string packagePath = GetPackagePath(repository);
-        Assert.That(File.Exists(packagePath), Is.True, "Pack the current commit before running package acceptance.");
+        string packagePath = GetPackagePath();
 
         using var root = new TemporaryDirectory();
         string consumer = Path.Combine(root.Path, "atomic-update-consumer");
@@ -494,16 +491,19 @@ public sealed class PackageAcceptanceTests
             environment: environment);
     }
 
-    private static IReadOnlyDictionary<string, string> NuGetEnvironment(string directory) =>
+    internal static IReadOnlyDictionary<string, string> NuGetEnvironment(string directory) =>
         new Dictionary<string, string>
         {
-            ["NUGET_PACKAGES"] = Path.Combine(directory, ".packages")
+            ["NUGET_PACKAGES"] = Path.Combine(directory, ".packages"),
+            // Packages that are already on this machine aren't downloaded again.
+            ["NUGET_FALLBACK_PACKAGES"] = Environment.GetEnvironmentVariable("NUGET_PACKAGES") ??
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages")
         };
 
-    private static string GetPackagePath(string repository) =>
-        Path.Combine(repository, "artifacts", "verification", $"Supprocom.Secrets.{PackageVersion}.nupkg");
+    private static string GetPackagePath() =>
+        Path.Combine(Feed.Value, $"Supprocom.Secrets.{PackageVersion}.nupkg");
 
-    private static string FindRepositoryRoot()
+    internal static string FindRepositoryRoot()
     {
         DirectoryInfo? current = new(TestContext.CurrentContext.TestDirectory);
         while (current is not null)
@@ -517,7 +517,9 @@ public sealed class PackageAcceptanceTests
         return string.Empty;
     }
 
-    private static ProcessResult RunProcess(
+    private static readonly TimeSpan ProcessLimit = TimeSpan.FromMinutes(5);
+
+    internal static ProcessResult RunProcess(
         string fileName,
         string arguments,
         string workingDirectory,
@@ -544,7 +546,7 @@ public sealed class PackageAcceptanceTests
         Assert.That(process.Start(), Is.True, $"Unable to start {fileName}.");
         Task<string> output = process.StandardOutput.ReadToEndAsync();
         Task<string> error = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit(milliseconds: 55000))
+        if (!process.WaitForExit(ProcessLimit))
         {
             try
             {
@@ -554,7 +556,7 @@ public sealed class PackageAcceptanceTests
             {
             }
 
-            Assert.Fail($"Process '{fileName} {arguments}' exceeded the bounded 55-second timeout.");
+            Assert.Fail($"Process '{fileName} {arguments}' didn't finish within {ProcessLimit.TotalMinutes} minutes.");
         }
 
         Task.WaitAll(output, error);
@@ -564,13 +566,13 @@ public sealed class PackageAcceptanceTests
         return result;
     }
 
-    private static void Write(string path, string contents, Encoding? encoding = null)
+    internal static void Write(string path, string contents, Encoding? encoding = null)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, contents, encoding ?? new UTF8Encoding(false));
     }
 
-    private sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError)
+    internal sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError)
     {
         public string CombinedOutput => StandardOutput + Environment.NewLine + StandardError;
     }

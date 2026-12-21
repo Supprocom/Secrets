@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Configuration;
 using NUnit.Framework;
 
+#pragma warning disable CA1416 // The Unix file modes are used only on Unix.
+
 namespace Supprocom.Secrets.Tests;
 
 /// <summary>What the project page promises, as a user of the package would see it.</summary>

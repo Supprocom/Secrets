@@ -234,14 +234,17 @@ internal sealed class InstallationKeys(
 
     private FileInstallationKeyStore FileStore(string path) => new(path, warn);
 
+    /// <summary>This user's data folder. The tests replace it, because Windows offers no variable for it.</summary>
+    internal static Func<string> DataFolder { get; set; } = () => Environment.GetFolderPath(
+        Environment.SpecialFolder.LocalApplicationData,
+        Environment.SpecialFolderOption.Create);
+
     // A container's own user folder is gone when the container is replaced, and every saved value with it.
     private static string? OwnDirectoryOrNull()
     {
         if (IsContainer())
             return null;
-        string data = Environment.GetFolderPath(
-            Environment.SpecialFolder.LocalApplicationData,
-            Environment.SpecialFolderOption.Create);
+        string data = DataFolder();
         return data.Length == 0 ? null : Path.Combine(data, "Supprocom.Secrets", "keys");
     }
 

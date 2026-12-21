@@ -15,6 +15,8 @@ public sealed class TestDataHome
         _previous = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
         _path = Directory.CreateTempSubdirectory("supprocom-data-").FullName;
         Environment.SetEnvironmentVariable("XDG_DATA_HOME", _path);
+        if (OperatingSystem.IsWindows())
+            InstallationKeys.DataFolder = () => Environment.GetEnvironmentVariable("XDG_DATA_HOME")!;
     }
 
     [OneTimeTearDown]
