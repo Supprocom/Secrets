@@ -528,7 +528,7 @@ internal sealed class SecretFileRuntime
         }
 
         int plainValues = stored.Values.Values.Concat(stored.Comments.Select(item => item.Value.Text))
-            .Count(value => !EnvValueCipher.IsEncrypted(value));
+            .Count(value => value.Length != 0 && !EnvValueCipher.IsEncrypted(value));
         bool encrypted = legacy || keyId is not null;
         bool protect = Protects(encrypted);
         bool everyValueIsRight = protect ? plainValues == 0 : keyId is null;
@@ -580,7 +580,7 @@ internal sealed class SecretFileRuntime
             {
                 bool sameKey = EnvValueCipher.KeyId(key) == previous.KeyId;
                 text = SecretDocumentEditor.Transform(text, path, (name, value) =>
-                    EnvValueCipher.IsEncrypted(value) ? null
+                    value.Length == 0 || EnvValueCipher.IsEncrypted(value) ? null // An empty value stays visibly empty, ready to be filled in.
                     : sameKey && previous.SealedValues.TryGetValue((name.ToUpperInvariant(), value), out string? old) ? old
                     : EnvValueCipher.Encrypt(name, value, key));
                 if (keep is not null && !SecretFileProtectionCodec.IsEnvelope(keep.Content))
@@ -809,7 +809,7 @@ internal sealed class SecretFileRuntime
         try
         {
             ParsedSecretDocument document = SecretDocumentParser.Parse(Encoding.UTF8.GetString(content), "");
-            return [.. document.Values.Values, .. document.Comments.Select(item => item.Value.Text)];
+            return [.. document.Values.Values.Where(value => value.Length != 0), .. document.Comments.Select(item => item.Value.Text)];
         }
         catch (SupprocomSecretsException)
         {

@@ -55,6 +55,17 @@ public sealed class PromiseTests
         AssertCopyIsUseless();
     }
 
+    [Test]
+    public void AnEmptyValueStaysVisiblyEmptyUntilItIsFilledIn()
+    {
+        File.WriteAllText(Path.Combine(_app, ".env.template"), "Password=\nPort=25\n");
+        Start();
+        Assert.That(File.ReadAllText(Env), Does.StartWith("Password=\nPort=\"encrypted:v1:"));
+        Write(File.ReadAllText(Env).Replace("Password=", "Password=" + Secret));
+        Assert.That(Start()["Password"], Is.EqualTo(Secret));
+        AssertCopyIsUseless();
+    }
+
     [TestCase(null)]
     [TestCase("Production")]
     [TestCase("Staging")]
