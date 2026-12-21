@@ -9,6 +9,8 @@ internal static class EnvValueCipher
     public const string Prefix = "encrypted:v1:";
     private const int NonceSize = 12;
     private const int TagSize = 16;
+    private const int BlockSize = 64;
+    private const byte EndOfValue = 0x80;
 
     public static string KeyId(ReadOnlySpan<byte> key) =>
         Convert.ToHexStringLower(HMACSHA256.HashData(key, "supprocom-secrets key id"u8))[..8];
@@ -19,10 +21,16 @@ internal static class EnvValueCipher
     public static string KeyIdOf(string name, string value) =>
         value[Prefix.Length..].Split(':') is [{ Length: 8 } id, _] && id.All(char.IsAsciiHexDigitLower) ? id : throw Damaged(name);
 
-    /// <summary>The value's own name is authenticated, so a ciphertext moved to another name is refused.</summary>
+    /// <summary>
+    /// The value's own name is authenticated, so a ciphertext moved to another name is refused. The value is filled up
+    /// to whole blocks, so the ciphertext doesn't show how long a password is.
+    /// </summary>
     public static string Encrypt(string name, string value, byte[] key)
     {
-        byte[] plain = Encoding.UTF8.GetBytes(value);
+        int length = Encoding.UTF8.GetByteCount(value);
+        byte[] plain = new byte[(length / BlockSize + 1) * BlockSize];
+        Encoding.UTF8.GetBytes(value, plain);
+        plain[length] = EndOfValue;
         byte[] sealedValue = new byte[NonceSize + plain.Length + TagSize];
         RandomNumberGenerator.Fill(sealedValue.AsSpan(0, NonceSize));
         using var aes = new AesGcm(key, TagSize);
@@ -46,7 +54,7 @@ internal static class EnvValueCipher
             byte[] plain = new byte[sealedValue.Length - NonceSize - TagSize];
             using var aes = new AesGcm(key, TagSize);
             aes.Decrypt(sealedValue.AsSpan(0, NonceSize), sealedValue.AsSpan(NonceSize, plain.Length), sealedValue.AsSpan(NonceSize + plain.Length), plain, Name(name));
-            string value = Encoding.UTF8.GetString(plain);
+            string value = Encoding.UTF8.GetString(plain.AsSpan(0, plain.AsSpan().LastIndexOf(EndOfValue)));
             CryptographicOperations.ZeroMemory(plain);
             return value;
         }

@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Supprocom.Secrets;
 
@@ -26,11 +27,14 @@ internal sealed class ParsedSecretDocument
 
     public string? SourceDirective { get; set; }
 
-    /// <summary>Switched-off assignments, such as <c>#OLD_PASSWORD=…</c>. They have no effect but may hold secrets.</summary>
+    /// <summary>
+    /// The assignments in comments, such as <c>#OLD_PASSWORD=…</c> or <c>A=1 # was A=…</c>. They have no effect but may
+    /// hold secrets.
+    /// </summary>
     public List<(string Name, EnvValue Value)> Comments { get; } = [];
 }
 
-internal static class SecretDocumentParser
+internal static partial class SecretDocumentParser
 {
     internal const string SourceKey = "SUPPROCOM_SECRET_SOURCE";
     internal const string OldBlockKey = "SUPPROCOM_LOCAL_OPTIONS";
@@ -69,7 +73,10 @@ internal static class SecretDocumentParser
                 {
                     result.Comments.Add(comment);
                     index = comment.Value.LastLine;
+                    start = comment.Value.End;
                 }
+
+                result.Comments.AddRange(ReadMentions(lines[index], index, start));
 
                 continue;
             }
@@ -103,6 +110,7 @@ internal static class SecretDocumentParser
                 ? EnvGrammar.ReadLegacyValue(lines, index, equalsIndex + 1, path)
                 : EnvGrammar.ReadValue(lines, index, equalsIndex + 1, path);
             index = value.LastLine;
+            result.Comments.AddRange(ReadMentions(lines[index], index, value.End));
 
             if (key.Equals(SourceKey, StringComparison.OrdinalIgnoreCase))
             {
@@ -186,6 +194,25 @@ internal static class SecretDocumentParser
             }
         }
     }
+
+    /// <summary>The assignments inside a comment's text, from a column on.</summary>
+    private static IEnumerable<(string Name, EnvValue Value)> ReadMentions(string line, int index, int start)
+    {
+        foreach (Match match in Mention().Matches(line[start..]))
+        {
+            string name = match.Groups["name"].Value;
+            Group value = match.Groups["value"];
+            if (!name.Any(char.IsAsciiLetter) || name.Equals(SourceKey, StringComparison.OrdinalIgnoreCase))
+                continue;
+            string text = value.Value.Trim('"');
+            yield return (NormalizeConfigurationKey(name), new EnvValue(
+                EnvValueCipher.IsEncrypted(text) ? text : value.Value, index, start + value.Index, index, start + value.Index + value.Length, IsExact: true));
+        }
+    }
+
+    // Not "a == b", "a => b" or the query of a web address.
+    [GeneratedRegex("""(?<=^|[\s#(\[{,;:"'`])(?<name>[A-Za-z0-9_.-]+)[ \t]*=[ \t]*(?<value>"(\\.|[^"\\])+"|'(\\.|[^'\\])+'|[^\s=>]\S*)""")]
+    private static partial Regex Mention();
 
     public static Dictionary<string, string> FlattenJsonObject(
         string json,

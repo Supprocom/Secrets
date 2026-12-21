@@ -100,7 +100,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         string temporary = Path.Combine(directory, $".supprocom-key-{Guid.NewGuid():N}.tmp");
         try
         {
-            Directory.CreateDirectory(directory);
+            CreatePrivateDirectory(directory);
             await WriteKeyAsync(temporary, key, cancellationToken).ConfigureAwait(false);
             try
             {
@@ -123,6 +123,22 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         {
             DeleteTemporary(temporary);
         }
+    }
+
+    // Whoever can write to the folder of a key can put another key in its place.
+    private static void CreatePrivateDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(path);
+            return;
+        }
+
+        if (Directory.Exists(path))
+            return;
+        if (Path.GetDirectoryName(path) is { } parent)
+            CreatePrivateDirectory(parent);
+        Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
     private static async Task WriteKeyAsync(string path, byte[] key, CancellationToken cancellationToken)
@@ -209,9 +225,9 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         {
             text = StrictUtf8.GetString(content);
         }
-        catch (DecoderFallbackException exception)
+        catch (DecoderFallbackException)
         {
-            throw InvalidLegacyKey("The installation key file is not valid UTF-8 Base64 text.", exception);
+            throw InvalidLegacyKey("The installation key file is not valid UTF-8 Base64 text."); // The cause quotes a byte of it.
         }
 
         string trimmed = text.Trim();
@@ -421,12 +437,11 @@ internal static class SecretFileProtectionCodec
                 $"Unable to authenticate protected document '{path}'.",
                 exception);
         }
-        catch (DecoderFallbackException exception)
+        catch (DecoderFallbackException)
         {
             throw new SupprocomSecretsException(
                 "ProtectedDocumentEncoding",
-                $"Protected document '{path}' is not valid UTF-8.",
-                exception);
+                $"Protected document '{path}' is not valid UTF-8."); // The cause quotes a byte of it.
         }
         finally
         {

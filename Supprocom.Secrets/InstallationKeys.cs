@@ -113,7 +113,14 @@ internal sealed class InstallationKeys(
         if (await ReadConfiguredAsync(create: true, cancellationToken).ConfigureAwait(false) is { } configured)
             return configured;
         if (currentId is not null && OwnDirectoryOrNull() is { } known && File.Exists(Path.Combine(known, $"{currentId}.key")))
-            return await FileStore(Path.Combine(known, $"{currentId}.key")).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
+        {
+            string path = Path.Combine(known, $"{currentId}.key");
+            byte[] current = await FileStore(path).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
+            return EnvValueCipher.KeyId(current) == currentId ? current : throw new SupprocomSecretsException(
+                "InstallationKeyUnavailable",
+                $"'{path}' holds another key than its name says, so somebody replaced it. Nothing was written with it.");
+        }
+
         if (HasOldKey && !CanRetireOldKey)
             return await FileStore(OldPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
 

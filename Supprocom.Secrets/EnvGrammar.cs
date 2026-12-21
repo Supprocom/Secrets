@@ -4,8 +4,11 @@ using System.Text.Json;
 
 namespace Supprocom.Secrets;
 
-/// <summary>A value and where it stands: from a column on its first line up to a column on its last line.</summary>
-internal readonly record struct EnvValue(string Text, int FirstLine, int Start, int LastLine, int End);
+/// <summary>
+/// A value and where it stands: from a column on its first line up to a column on its last line. An exact one is what
+/// the file says, quotes included, as in the middle of a comment.
+/// </summary>
+internal readonly record struct EnvValue(string Text, int FirstLine, int Start, int LastLine, int End, bool IsExact = false);
 
 /// <summary>Reads and writes one value of an ordinary .env file. Errors name a line, never its content.</summary>
 internal static class EnvGrammar

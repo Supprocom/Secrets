@@ -150,6 +150,11 @@ public sealed class PromiseTests
     [TestCase("  ## export Old__Password=\"" + Secret + "\"")]
     [TestCase("#OLD_PASSWORD=\"" + Secret + "\"trailing")]
     [TestCase("#OLD_PASSWORD='" + Secret + " never closed")]
+    [TestCase("# old: PASSWORD=" + Secret)]
+    [TestCase("# was PASSWORD = " + Secret + ", until May")]
+    [TestCase("# (PASSWORD='" + Secret + " with \\' spaces')")]
+    [TestCase("#A=1 # PASSWORD=" + Secret + " # KEY=\"" + Secret + "\"")]
+    [TestCase("B=1 # was B=" + Secret)]
     [TestCase("# KEY=\"-----BEGIN KEY-----\n# " + Secret + "\n# -----END KEY-----\"")]
     public async Task ASwitchedOffValueIsEncryptedToo(string line)
     {
@@ -187,7 +192,8 @@ public sealed class PromiseTests
     }
 
     [TestCase("# Payment provider, rotate monthly", ExpectedResult = true)]
-    [TestCase("# Set the port = 25 for plain mail", ExpectedResult = true)]
+    [TestCase("# Set the port = 25 for plain mail", ExpectedResult = false)]
+    [TestCase("# Here x == y, or x => y", ExpectedResult = true)]
     [TestCase("# a=b? See https://example.test/?q=1", ExpectedResult = false)]
     [TestCase("# ===== Mail =====", ExpectedResult = true)]
     [TestCase("# --- = ---", ExpectedResult = true)]
@@ -241,6 +247,139 @@ public sealed class PromiseTests
             Assert.That(options.Notices.Select(item => item.Code), Does.Contain("OldKeyNotMoved"), $"start {start + 1}");
         }
     }
+
+    [Test]
+    public void ACommentReadsTheSameAfterItWasEncryptedAndOpenedAgain()
+    {
+        const string text = "M='two\nlines' # was M=" + Secret + " and C=2\nA=\"1\" # was A='it\\'s' and B=\"x\\ny\" or C=z; # D=\n# old: E = \"never closed\n# =\n";
+        Write(text);
+        Start();
+        AssertCopyIsUseless();
+        var options = Options();
+        options.File.Protection = SecretFileProtection.None;
+        Start(options);
+        Assert.That(File.ReadAllText(Env), Is.EqualTo(text));
+    }
+
+    [Test]
+    public void ReadableFilesBesideTheEncryptedOneAreNamedOnEveryStartAndLeftAlone()
+    {
+        Write("Password=" + Secret + "\n");
+        string[] readable = [".dev.env", ".env.bak", ".env~", "..env.swp"];
+        foreach (string name in readable)
+            File.WriteAllText(Path.Combine(_app, name), name == "..env.swp" ? "b0VIM\0" + Secret : "Password=" + Secret);
+        File.WriteAllText(Path.Combine(_app, ".env.template"), "Port=25\n");
+        File.WriteAllText(Path.Combine(_app, "notes.txt"), "a=b");
+        for (int start = 0; start < 2; start++)
+        {
+            var options = Options();
+            Start(options);
+            string message = options.Notices.Single(item => item.Code == "ReadableCopies").Message;
+            foreach (string name in readable)
+                Assert.That(message, Does.Contain($"'{Path.Combine(_app, name)}'"));
+            Assert.That(message, Does.Not.Contain("template").And.Not.Contain("notes").And.Not.Contain(Secret).And.Not.Contain($"'{Env}'"));
+        }
+
+        foreach (string name in readable)
+        {
+            Assert.That(File.ReadAllText(Path.Combine(_app, name)), Does.Contain(Secret));
+            File.Delete(Path.Combine(_app, name));
+        }
+
+        File.Copy(Env, Path.Combine(_app, ".env.bak"));
+        var clean = Options();
+        Start(clean);
+        Assert.That(clean.Notices, Is.Empty, "an encrypted copy gives nothing away");
+    }
+
+    [Test]
+    public async Task ALinkedFileIsEncryptedWhereItIs()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Creating a link needs extra rights on Windows.");
+        string real = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "shared")).FullName, "real.env");
+        File.WriteAllText(real, "Password=" + Secret + "\n");
+        File.CreateSymbolicLink(Env, real);
+        Assert.That(Start()["Password"], Is.EqualTo(Secret));
+        await new SupprocomSecretFileStore(Options()).SetAsync("Added", Secret);
+        Assert.That(new FileInfo(Env).LinkTarget, Is.EqualTo(real));
+        Assert.That(File.ReadAllText(real), Does.Contain("Added=\"encrypted:v1:").And.Not.Contain(Secret));
+        AssertCopyIsUseless();
+    }
+
+    [Test]
+    public void AReplacedKeyIsNeverUsedForNewValues()
+    {
+        Write("Password=" + Secret + "\n");
+        Start();
+        string key = Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single();
+        File.WriteAllBytes(key, [.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
+        byte[] before = File.ReadAllBytes(Env);
+        var store = new SupprocomSecretFileStore(Options());
+        Assert.That(Assert.ThrowsAsync<SupprocomSecretsException>(() => store.ReplaceDocumentAsync("New=" + Secret))!.Code, Is.EqualTo("InstallationKeyUnavailable"));
+        Assert.That(Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("New", Secret))!.Code, Is.EqualTo("InstallationKeyUnavailable"));
+        Assert.That(File.ReadAllBytes(Env), Is.EqualTo(before));
+    }
+
+    [Test]
+    public void TheEncryptedTextDoesNotShowHowLongAValueIs()
+    {
+        Write("Short=1\nLong=" + Secret + Secret + "\n");
+        Start();
+        string[] lines = File.ReadAllLines(Env);
+        Assert.That(lines[0].Length - "Short".Length, Is.EqualTo(lines[1].Length - "Long".Length));
+        Assert.That(Start()["Long"], Is.EqualTo(Secret + Secret));
+    }
+
+    [TestCase(0)]
+    [TestCase(63)]
+    [TestCase(64)]
+    [TestCase(65)]
+    public void AValueOfAnyLengthComesBackExactly(int length)
+    {
+        byte[] key = [.. Enumerable.Range(1, 32).Select(item => (byte)item)];
+        foreach (string value in new[] { new string('x', length), new string('\0', length), new string('\u0080', length) })
+            Assert.That(EnvValueCipher.Decrypt("A", EnvValueCipher.Encrypt("A", value, key), key), Is.EqualTo(value));
+    }
+
+    [Test]
+    public void AnErrorQuotesNoByteOfTheFile()
+    {
+        File.WriteAllBytes(Env, [.. "Password=pa"u8, 0xE4, .. "x"u8]);
+        Exception exception = Assert.Throws<SupprocomSecretsException>(() => Start())!;
+        Assert.That(exception.ToString(), Does.Contain("not valid UTF-8").And.Not.Contain("E4"));
+    }
+
+    [Test]
+    public void ASettingPrintsItsNameOnly()
+    {
+        Assert.That(new SupprocomSecretSetting("Password", Secret).ToString(), Is.EqualTo("SupprocomSecretSetting { Key = Password }"));
+    }
+
+    [Test]
+    public async Task OtherAccountsCannotWriteToTheFoldersEvenWithLooseDefaults()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Windows folders take their rights from the folder above.");
+        uint before = SetDefaultMode(0);
+        try
+        {
+            _app = Path.Combine(_root, "new-app");
+            await new SupprocomSecretFileStore(Options()).SetAsync("Password", Secret);
+        }
+        finally
+        {
+            SetDefaultMode(before);
+        }
+
+        const UnixFileMode othersWrite = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
+        string[] folders = [_app, Path.Combine(_root, "this-machine", "Supprocom.Secrets"), Path.Combine(_root, "this-machine", "Supprocom.Secrets", "keys")];
+        foreach (string folder in folders)
+            Assert.That(File.GetUnixFileMode(folder) & othersWrite, Is.EqualTo((UnixFileMode)0), folder);
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "umask")]
+    private static extern uint SetDefaultMode(uint mode);
 
     [Test]
     public void OtherAccountsCannotReadTheKeyOrTheFile()

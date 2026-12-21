@@ -326,12 +326,12 @@ internal sealed class SecretFileRuntime
     private async Task<OpenedFile> LoadFileAsync(string name, string templateName, bool recover, CancellationToken cancellationToken)
     {
         string path = Path.Combine(DirectoryPath, name);
-        using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        using FileLock _ = await EnterAsync(cancellationToken, path).ConfigureAwait(false);
         OpenedFile file = await OpenOrTemplateAsync(path, templateName, recover, cancellationToken).ConfigureAwait(false);
         if (file.NeedsSaving || (file.IsProtected && file.Exists && (_keys.MustRetireOldKey || HasPlainKeptCopy())))
         {
             // Asked first, so that a folder that can't be written doesn't get a new key on every start.
-            bool canWrite = CanWriteFolder();
+            bool canWrite = CanWriteFolder(Path.GetDirectoryName(FollowLink(path))!);
             if (!canWrite && !file.CanStayAsItIs && file.WasPlain)
             {
                 throw new SupprocomSecretsException(
@@ -351,7 +351,11 @@ internal sealed class SecretFileRuntime
         }
 
         if (file.IsProtected && file.Exists)
+        {
             _keys.WarnAboutKeyInFolder();
+            WarnAboutReadableFiles();
+        }
+
         return file;
     }
 
@@ -367,9 +371,51 @@ internal sealed class SecretFileRuntime
         }
     }
 
-    private bool CanWriteFolder()
+    /// <summary>
+    /// Names, on every start, the files that give away what the encrypted one hides: an editor's backup, a copy made by
+    /// hand, or a developer's own settings. They aren't this package's files, so they are left alone.
+    /// </summary>
+    private void WarnAboutReadableFiles()
     {
-        string probe = Path.Combine(DirectoryPath, $".supprocom-{Guid.NewGuid():N}.tmp");
+        if (!Protects(alreadyEncrypted: false))
+            return;
+
+        string[] templates = [_fileOptions.TemplateName, _fileOptions.DevelopmentTemplateName, _fileOptions.DevelopmentReplacementTemplateName];
+        string[] readable =
+        [
+            .. Guard("EnvFileReadFailed", DirectoryPath, () => Directory.GetFiles(DirectoryPath))
+                .Where(path => Path.GetFileName(path) is { } name && name != _fileOptions.ActiveName && !templates.Contains(name) &&
+                    (name.Contains(".env", StringComparison.OrdinalIgnoreCase) || name.Contains(_fileOptions.ActiveName, StringComparison.OrdinalIgnoreCase)))
+                .Where(IsReadable)
+                .Order(StringComparer.Ordinal)
+        ];
+        if (readable.Length != 0)
+        {
+            _options.Notify(new SupprocomSecretsNotice(
+                "ReadableCopies", $"Delete these files or move them away: {string.Join(", ", readable.Select(path => $"'{path}'"))}. They may hold settings in plain text, and a copy of the folder gives them away."));
+        }
+
+        static bool IsReadable(string path)
+        {
+            try
+            {
+                byte[] content = File.ReadAllBytes(path);
+                if (SecretFileProtectionCodec.IsEnvelope(content))
+                    return false;
+                ParsedSecretDocument document = SecretDocumentParser.Parse(Encoding.UTF8.GetString(content), path);
+                return document.OldBlock is not null || document.Values.Values.Concat(document.Comments.Select(item => item.Value.Text))
+                    .Any(value => value.Length != 0 && !EnvValueCipher.IsEncrypted(value));
+            }
+            catch (Exception exception) when (exception is SupprocomSecretsException or IOException or UnauthorizedAccessException)
+            {
+                return true; // What can't be checked is named too.
+            }
+        }
+    }
+
+    private static bool CanWriteFolder(string folder)
+    {
+        string probe = Path.Combine(folder, $".supprocom-{Guid.NewGuid():N}.tmp");
         try
         {
             using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
@@ -407,10 +453,19 @@ internal sealed class SecretFileRuntime
         }
     }
 
-    private void CreateDirectory() => Guard("EnvDirectoryCreateFailed", DirectoryPath, () => Directory.CreateDirectory(DirectoryPath));
+    // Other accounts never get to write here, however loose this process's own defaults are.
+    private void CreateDirectory() => Guard("EnvDirectoryCreateFailed", DirectoryPath, () => OperatingSystem.IsWindows()
+        ? Directory.CreateDirectory(DirectoryPath)
+        : Directory.CreateDirectory(DirectoryPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute));
 
-    private Task<FileLock> EnterAsync(CancellationToken cancellationToken) =>
-        FileLock.EnterAsync(DirectoryPath, _fileOptions.LockTimeout, _fileOptions.LockRetryDelay, cancellationToken);
+    /// <summary>The file itself when the path is a link, so that the plain text isn't left behind where the link leads.</summary>
+    private static string FollowLink(string path) =>
+        Guard("EnvFileReadFailed", path, () =>
+            new FileInfo(path) is { LinkTarget: not null } link ? link.ResolveLinkTarget(returnFinalTarget: true)!.FullName : path);
+
+    private Task<FileLock> EnterAsync(CancellationToken cancellationToken, string? path = null) =>
+        FileLock.EnterAsync(Path.GetDirectoryName(FollowLink(path ?? ActivePath))!, _fileOptions.LockTimeout, _fileOptions.LockRetryDelay, cancellationToken);
 
     /// <summary>Reads a file, or its template when it's missing or empty. Nothing is written yet.</summary>
     private async Task<OpenedFile> OpenOrTemplateAsync(string path, string templateName, bool recover, CancellationToken cancellationToken)
@@ -590,7 +645,7 @@ internal sealed class SecretFileRuntime
                 {
                     _options.Notify(new SupprocomSecretsNotice(
                         "FileEncrypted",
-                        $"THE VALUES IN '{path}' ARE NOW ENCRYPTED, so other programs can't read them. That includes values in commented-out lines. Other comments and all names stay readable. " +
+                        $"THE VALUES IN '{path}' ARE NOW ENCRYPTED, so other programs can't read them. That includes every NAME=value in a comment. Other comments and all names stay readable. " +
                         $"The key is {_keys.Describe(key)}. For a plain file, set {InstallationKeys.PlainFileLine}"));
                 }
 
@@ -662,6 +717,7 @@ internal sealed class SecretFileRuntime
         CancellationToken cancellationToken)
     {
         string? keptAt = keep is null ? null : CreateUniqueSibling(path, keep.Prefix);
+        path = FollowLink(path);
         FilePermissionSnapshot? permissions = Guard(failureCode, path, () => FilePermissionSnapshot.Capture(path));
         await WriteBesideAsync(path, content, permissions, failureCode, async () =>
         {
@@ -776,9 +832,9 @@ internal sealed class SecretFileRuntime
         {
             return new UTF8Encoding(false, true).GetString(content);
         }
-        catch (DecoderFallbackException exception)
+        catch (DecoderFallbackException)
         {
-            throw new SupprocomSecretsException(failureCode, $"'{path}' is not valid UTF-8.", exception);
+            throw new SupprocomSecretsException(failureCode, $"'{path}' is not valid UTF-8."); // The cause quotes a byte of it.
         }
     }
 

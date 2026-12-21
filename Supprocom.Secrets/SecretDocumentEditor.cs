@@ -53,7 +53,7 @@ internal static class SecretDocumentEditor
             : document;
     }
 
-    /// <summary>Replaces every value, those in switched-off assignments too. <see langword="null"/> leaves one as it is.</summary>
+    /// <summary>Replaces every value, those in comments too. <see langword="null"/> leaves one as it is.</summary>
     public static string Transform(string document, string path, Func<string, string, string?> replace, bool legacy = false)
     {
         ParsedSecretDocument parsed = SecretDocumentParser.Parse(document, path, legacy);
@@ -71,8 +71,8 @@ internal static class SecretDocumentEditor
 
     private static void Rewrite(List<string> lines, List<(EnvValue Span, string? Value)> known)
     {
-        // From the last line up, so that the earlier positions stay valid.
-        foreach ((EnvValue span, string? value) in known.OrderByDescending(item => item.Span.FirstLine))
+        // From the end up, so that the earlier positions stay valid.
+        foreach ((EnvValue span, string? value) in known.OrderByDescending(item => item.Span.FirstLine).ThenByDescending(item => item.Span.Start))
         {
             string before = lines[span.FirstLine][..span.Start];
             string after = lines[span.LastLine][span.End..];
@@ -80,7 +80,8 @@ internal static class SecretDocumentEditor
             if (value is not null)
             {
                 string gap = after.StartsWith('#') ? " " : "";
-                string text = before + EnvGrammar.WriteValue(value) + gap + after;
+                string written = span.IsExact && !EnvValueCipher.IsEncrypted(value) ? value : EnvGrammar.WriteValue(value);
+                string text = before + written + gap + after;
                 lines.InsertRange(span.FirstLine, text.Replace("\n", "\n" + SecretDocumentParser.CommentPrefix(before), StringComparison.Ordinal).Split('\n'));
             }
         }

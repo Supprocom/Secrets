@@ -70,6 +70,19 @@ public sealed class AzureKeyVaultTests
     }
 
     [Test]
+    public async Task MicrosoftsMostDetailedLogNeverHoldsAValue()
+    {
+        var log = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var listener = new Azure.Core.Diagnostics.AzureEventSourceListener(
+            (_, message) => log.Enqueue(message), System.Diagnostics.Tracing.EventLevel.Verbose);
+        ISecretStore store = await OpenAsync(new Vault(), "azure-keyvault://my-vault");
+        await store.SetAsync("Db:Password", "made-up-secret-value");
+        Assert.That((await store.LoadAsync())["Db:Password"], Is.EqualTo("made-up-secret-value"));
+        Assert.That(log, Has.Some.Contains("Db--Password"), "the log was on");
+        Assert.That(string.Join('\n', log), Does.Not.Contain("made-up-secret-value"));
+    }
+
+    [Test]
     public async Task AFullHostSelectsAnotherCloud()
     {
         var vault = new Vault();
