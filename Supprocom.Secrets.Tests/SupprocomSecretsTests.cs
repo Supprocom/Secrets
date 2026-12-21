@@ -2237,7 +2237,7 @@ public sealed class SupprocomSecretsTests
         Assert.That(serialized, Does.Contain("First=\"one=two\""));
         Assert.That(
             serialized,
-            Does.Contain($"Nested__Key={JsonSerializer.Serialize(document.Settings[1].Value)}"));
+            Does.Contain($"Nested__Key={EnvGrammar.WriteValue(document.Settings[1].Value)}"));
 
         SupprocomSecretDocument reparsed = SupprocomSecretDocument.Parse(serialized);
         Assert.That(

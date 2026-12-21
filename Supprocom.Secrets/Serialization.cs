@@ -36,14 +36,14 @@ internal static class SecretDocumentSerializer
             string key = item.Key.Replace(":", "__", StringComparison.Ordinal);
             builder.Append(key);
             builder.Append('=');
-            builder.Append(JsonSerializer.Serialize(item.Value));
+            builder.Append(EnvGrammar.WriteValue(item.Value));
             builder.AppendLine();
         }
 
         if (!string.IsNullOrWhiteSpace(sourceDirective))
         {
             builder.Append("SUPPROCOM_SECRET_SOURCE=");
-            builder.Append(JsonSerializer.Serialize(sourceDirective));
+            builder.Append(EnvGrammar.WriteValue(sourceDirective));
             builder.AppendLine();
         }
 

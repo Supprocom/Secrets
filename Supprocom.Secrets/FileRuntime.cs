@@ -110,7 +110,6 @@ internal sealed class SecretFileRuntime
 
     private readonly SupprocomSecretsOptions _options;
     private readonly SupprocomSecretFileOptions _fileOptions;
-    private string? _cachedKeyPath;
 
     public SecretFileRuntime(SupprocomSecretsOptions options)
     {
@@ -419,7 +418,9 @@ internal sealed class SecretFileRuntime
                     document.Values[normalizedKey] = value!;
             }
 
-            string serialized = SecretDocumentSerializer.Serialize(document);
+            string serialized = isLocal
+                ? SecretDocumentSerializer.Serialize(document)
+                : SecretDocumentEditor.Set(document.RawText, activePath, normalizedKey, delete ? null : value);
             ParsedSecretDocument validated = SecretDocumentParser.Parse(serialized, activePath);
             ValidateDocumentSemantics(validated);
             await WriteAtomicAsync(activePath, serialized, null, cancellationToken).ConfigureAwait(false);
@@ -682,7 +683,6 @@ internal sealed class SecretFileRuntime
             File.Move(temporary!, activePath);
             temporary = null;
             ParsedSecretDocument restored = SecretDocumentParser.Parse(template.RawText, activePath);
-            _ = originalBytes;
             return new PhysicalFile(restored, activePath);
         }
         catch (Exception exception) when (
@@ -1281,8 +1281,6 @@ internal sealed class SecretFileRuntime
             return await _fileOptions.InstallationKeyStore.GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false);
 
         string path = _fileOptions.InstallationKeyPath ?? Path.Combine(DirectoryPath, ".installation.key");
-        if (!string.Equals(_cachedKeyPath, path, StringComparison.Ordinal))
-            _cachedKeyPath = path;
         return await new FileInstallationKeyStore(path).GetOrCreateKeyAsync(cancellationToken)
             .ConfigureAwait(false);
     }
@@ -1290,8 +1288,6 @@ internal sealed class SecretFileRuntime
     private async Task<byte[]> GetExistingInstallationKeyAsync(CancellationToken cancellationToken)
     {
         string path = _fileOptions.InstallationKeyPath ?? Path.Combine(DirectoryPath, ".installation.key");
-        if (!string.Equals(_cachedKeyPath, path, StringComparison.Ordinal))
-            _cachedKeyPath = path;
 
         if (_fileOptions.InstallationKeyStore is not null)
         {

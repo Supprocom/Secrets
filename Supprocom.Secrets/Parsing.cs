@@ -19,6 +19,8 @@ internal sealed class ParsedSecretDocument
 
     public Dictionary<string, string> Values { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+    public Dictionary<string, (int First, int Last)> Spans { get; } = new(StringComparer.OrdinalIgnoreCase);
+
     public Dictionary<string, string> LocalOptions { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     public bool HasLocalOptions { get; set; }
@@ -52,26 +54,32 @@ internal static class SecretDocumentParser
         ArgumentNullException.ThrowIfNull(path);
 
         string normalized = NormalizeNewlines(text);
-        string[] lines = normalized.Split('\n');
+        string[] lines = normalized.TrimStart('\uFEFF').Split('\n');
         var result = new ParsedSecretDocument(path, text);
 
         for (int index = 0; index < lines.Length; index++)
         {
-            string line = index == 0 ? lines[index].TrimStart('\uFEFF') : lines[index];
+            string line = lines[index];
             string trimmed = line.Trim();
 
             if (trimmed.Length == 0 || trimmed.StartsWith('#'))
                 continue;
 
-            int equalsIndex = trimmed.IndexOf('=');
-            if (equalsIndex <= 0)
-                throw Error(
-                    "InvalidDotenvAssignment",
-                    $"Invalid assignment in '{path}' at line {index + 1}. Expected KEY=value.");
+            int firstLine = index;
+            int start = line.Length - line.TrimStart().Length;
+            if (line.AsSpan(start).StartsWith("export", StringComparison.Ordinal) &&
+                start + 6 < line.Length && line[start + 6] is ' ' or '\t')
+            {
+                start += 6;
+            }
 
-            string key = trimmed[..equalsIndex].Trim();
-            ValidateKey(key, path, index + 1);
-            string value = trimmed[(equalsIndex + 1)..];
+            int equalsIndex = line.IndexOf('=', start);
+            if (equalsIndex <= start || line.AsSpan(start, equalsIndex - start).IsWhiteSpace())
+                throw EnvGrammar.Error("InvalidDotenvAssignment", path, index, "Expected KEY=value.");
+
+            string key = line[start..equalsIndex].Trim();
+            ValidateKey(key, path, index);
+            string value = line[(equalsIndex + 1)..];
 
             if (key.Equals("SUPPROCOM_LOCAL_OPTIONS", StringComparison.OrdinalIgnoreCase))
             {
@@ -104,7 +112,7 @@ internal static class SecretDocumentParser
                         "DuplicateSecretSource",
                         $"Duplicate SUPPROCOM_SECRET_SOURCE assignment in '{path}' at line {index + 1}.");
 
-                string source = ParseScalarValue(value, path, index + 1, key);
+                string source = EnvGrammar.ReadValue(lines, ref index, equalsIndex + 1, path);
                 if (source.Length == 0)
                     throw Error(
                         "EmptySecretSource",
@@ -115,14 +123,15 @@ internal static class SecretDocumentParser
             }
 
             string configurationKey = NormalizeConfigurationKey(key);
-            if (!result.Values.TryAdd(
-                    configurationKey,
-                    ParseScalarValue(value, path, index + 1, key)))
+            string scalar = EnvGrammar.ReadValue(lines, ref index, equalsIndex + 1, path);
+            if (!result.Values.TryAdd(configurationKey, scalar))
             {
-                throw Error(
-                    "DuplicateDotenvKey",
-                    $"Duplicate configuration key '{key}' in '{path}' at line {index + 1}.");
+                throw EnvGrammar.Error(
+                    "DuplicateDotenvKey", path, firstLine,
+                    $"'{key}' is already set on line {result.Spans[configurationKey].First + 1}.");
             }
+
+            result.Spans.Add(configurationKey, (firstLine, index));
         }
 
         return result;
@@ -359,48 +368,13 @@ internal static class SecretDocumentParser
         }
     }
 
-    private static string ParseScalarValue(string value, string path, int line, string key)
-    {
-        string trimmed = value.Trim();
-        if (!trimmed.StartsWith('"'))
-            return trimmed;
-
-        try
-        {
-            using JsonDocument document = JsonDocument.Parse(trimmed);
-            if (document.RootElement.ValueKind != JsonValueKind.String)
-                throw new JsonException();
-
-            return document.RootElement.GetString() ?? string.Empty;
-        }
-        catch (JsonException)
-        {
-            throw Error(
-                "InvalidQuotedValue",
-                $"Quoted value for '{key}' in '{path}' at line {line} is not a valid JSON string.");
-        }
-    }
-
     private static void ValidateKey(string key, string path, int line)
     {
-        if (key.Length == 0)
-            throw Error("InvalidDotenvKey", $"An assignment key in '{path}' at line {line} is empty.");
-
-        foreach (char character in key)
+        // The rejected text may be part of a secret (a wrapped key, a pasted token), so it is never printed.
+        if (key.Any(character => !char.IsAsciiLetterOrDigit(character) && character is not ('_' or '.' or '-')))
         {
-            bool valid = character is >= 'A' and <= 'Z'
-                or >= 'a' and <= 'z'
-                or >= '0' and <= '9'
-                or '_'
-                or '.'
-                or '-';
-
-            if (!valid)
-            {
-                throw Error(
-                    "InvalidDotenvKey",
-                    $"Assignment key '{key}' in '{path}' at line {line} contains an unsupported character.");
-            }
+            throw EnvGrammar.Error(
+                "InvalidDotenvKey", path, line, "A name may contain only ASCII letters, digits, '_', '.' and '-'.");
         }
     }
 
