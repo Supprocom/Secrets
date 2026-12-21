@@ -1,4 +1,4 @@
-SUPPROCOM KOMERCIJALNA LICENCA, VERZIJA 3.0 (prijevod na hrvatski jezik)
+SUPPROCOM KOMERCIJALNA LICENCA, VERZIJA 3.1 (prijevod na hrvatski jezik)
 
 Ovo je prijevod engleskog teksta iz datoteke COMMERCIAL-LICENSE. Ako se tekstovi razlikuju, mjerodavan je
 engleski tekst (odjeljak 17).
@@ -131,13 +131,7 @@ Stjecatelj licencije ne smije:
 3. davati podlicence, ustupati ili prenositi ovu licencu, osim što krajnji korisnici Proizvoda stjecatelja
    licencije smiju koristiti Softver kao dio tog proizvoda, klijenti ga smiju koristiti i distribuirati prema
    odjeljku 6A, a odjeljak 21 dopušta prijenos;
-4. uklanjati ili mijenjati obavijesti Davatelja licencije o autorskom pravu;
-5. koristiti Softver, njegov izvorni kod ili dokumentaciju, u cijelosti ili djelomično, za treniranje, dodatno
-   treniranje (fine-tuning) ili evaluaciju modela strojnog učenja ili umjetne inteligencije, niti ih uključivati
-   u skup podataka za tu svrhu. Time se ne zabranjuje korištenje AI asistenata za programiranje radi pisanja,
-   čitanja, pregleda ili održavanja vlastitog koda Stjecatelja licencije koji uključuje ili koristi Softver, ako
-   Stjecatelj licencije poduzme razumne korake, poput postavki ili poslovnih uvjeta pružatelja, kako pružatelj
-   taj kod ne bi koristio za treniranje svojih modela.
+4. uklanjati ili mijenjati obavijesti Davatelja licencije o autorskom pravu.
 
 ## 6A. Rad za klijente
 

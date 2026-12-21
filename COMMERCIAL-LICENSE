@@ -1,4 +1,4 @@
-SUPPROCOM COMMERCIAL LICENSE, VERSION 3.0
+SUPPROCOM COMMERCIAL LICENSE, VERSION 3.1
 
 > **This license is for businesses only. It begins when your Polar subscription begins and ends when that
 > subscription ends, except for versions you have earned by 12 months in a row (section 5). Your subscription must
@@ -120,12 +120,7 @@ The Licensee may not:
 3. sublicense, assign or transfer this license, except that a Licensee Product's end users may use the
    Software as part of that product, clients may use and distribute it under section 6A, and section 21 allows a
    transfer;
-4. remove or change the Licensor's copyright notices;
-5. use the Software, its source code or its documentation, in whole or in part, to train, fine-tune or evaluate
-   a machine-learning or artificial-intelligence model, or include them in a dataset for that purpose. This
-   does not forbid using AI coding assistants to write, read, review or maintain the Licensee's own code that
-   includes or uses the Software, if the Licensee takes reasonable steps, such as the provider's settings or
-   business terms, so that the provider does not use that code to train its models.
+4. remove or change the Licensor's copyright notices.
 
 ## 6A. Client work
 
