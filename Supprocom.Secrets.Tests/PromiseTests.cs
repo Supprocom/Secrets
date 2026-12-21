@@ -155,6 +155,14 @@ public sealed class PromiseTests
     [TestCase("# (PASSWORD='" + Secret + " with \\' spaces')")]
     [TestCase("#A=1 # PASSWORD=" + Secret + " # KEY=\"" + Secret + "\"")]
     [TestCase("B=1 # was B=" + Secret)]
+    [TestCase("# was PASSWORD=correct horse " + Secret)]
+    [TestCase("B=1 # was B='x' or " + Secret)]
+    [TestCase("# old PASSWORD=\"first\n# " + Secret + "\" # KEY=" + Secret)]
+    [TestCase("# old PASSWORD=\"never closed " + Secret)]
+    [TestCase("# postgres://host/db?password=" + Secret + "&x=1")]
+    [TestCase("# old /PASSWORD=" + Secret)]
+    [TestCase("# old \"PASSWORD\" := " + Secret)]
+    [TestCase("# Šifra=" + Secret)]
     [TestCase("# KEY=\"-----BEGIN KEY-----\n# " + Secret + "\n# -----END KEY-----\"")]
     public async Task ASwitchedOffValueIsEncryptedToo(string line)
     {
@@ -199,7 +207,7 @@ public sealed class PromiseTests
     [TestCase("# --- = ---", ExpectedResult = true)]
     [TestCase("#EMPTY=", ExpectedResult = true)]
     [TestCase("#SUPPROCOM_SECRET_SOURCE=azure-keyvault://my-vault", ExpectedResult = true)]
-    [TestCase("# https://example.test/?a=b", ExpectedResult = true)]
+    [TestCase("# https://example.test/?a=b", ExpectedResult = false)]
     [TestCase("# Port=25 is the usual one", ExpectedResult = false)]
     public bool AnOrdinaryCommentStaysReadable(string comment)
     {
@@ -251,21 +259,21 @@ public sealed class PromiseTests
     [Test]
     public void ACommentReadsTheSameAfterItWasEncryptedAndOpenedAgain()
     {
-        const string text = "M='two\nlines' # was M=" + Secret + " and C=2\nA=\"1\" # was A='it\\'s' and B=\"x\\ny\" or C=z; # D=\n# old: E = \"never closed\n# =\n";
-        Write(text);
+        const string text = "\uFEFF# old X=\"p\r\n# q\" # Y=z\r\n" + "M='two\nlines' # was M=" + Secret + " and C=2\nA=\"1\" # was A='it\\'s' and B=\"x\\ny\" or C=z; # D=\n# old: E = \"never closed\n# =\n";
+        Write(text.ReplaceLineEndings("\r\n"));
         Start();
         AssertCopyIsUseless();
         var options = Options();
         options.File.Protection = SecretFileProtection.None;
         Start(options);
-        Assert.That(File.ReadAllText(Env), Is.EqualTo(text));
+        Assert.That(File.ReadAllBytes(Env), Is.EqualTo(System.Text.Encoding.UTF8.GetBytes(text.ReplaceLineEndings("\r\n"))));
     }
 
     [Test]
     public void ReadableFilesBesideTheEncryptedOneAreNamedOnEveryStartAndLeftAlone()
     {
         Write("Password=" + Secret + "\n");
-        string[] readable = [".dev.env", ".env.bak", ".env~", "..env.swp"];
+        string[] readable = [".dev.env", ".env.bak", ".env~", "..env.swp", "env.txt", "copy of settings"];
         foreach (string name in readable)
             File.WriteAllText(Path.Combine(_app, name), name == "..env.swp" ? "b0VIM\0" + Secret : "Password=" + Secret);
         File.WriteAllText(Path.Combine(_app, ".env.template"), "Port=25\n");
@@ -305,6 +313,20 @@ public sealed class PromiseTests
         Assert.That(new FileInfo(Env).LinkTarget, Is.EqualTo(real));
         Assert.That(File.ReadAllText(real), Does.Contain("Added=\"encrypted:v1:").And.Not.Contain(Secret));
         AssertCopyIsUseless();
+    }
+
+    [Test]
+    public void ASecondNameOfThePlainFileIsReported()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("The number of names is read on Linux only.");
+        string other = Path.Combine(_root, "other.env");
+        Write("Password=" + Secret + "\n");
+        PackageAcceptanceTests.RunProcess("ln", $"\"{Env}\" \"{other}\"", _root, expectedExitCode: 0);
+        var options = Options();
+        Start(options);
+        Assert.That(File.ReadAllText(other), Does.Contain(Secret));
+        Assert.That(options.Notices.Single(item => item.Code == "ReadableCopies").Message, Does.Contain("hard link"));
     }
 
     [Test]
@@ -372,6 +394,7 @@ public sealed class PromiseTests
             SetDefaultMode(before);
         }
 
+        Assert.That(File.GetUnixFileMode(Path.Combine(_app, FileLock.Name)), Is.EqualTo(UnixFileMode.UserRead | UnixFileMode.UserWrite), "nobody else can hold the lock");
         const UnixFileMode othersWrite = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
         string[] folders = [_app, Path.Combine(_root, "this-machine", "Supprocom.Secrets"), Path.Combine(_root, "this-machine", "Supprocom.Secrets", "keys")];
         foreach (string folder in folders)

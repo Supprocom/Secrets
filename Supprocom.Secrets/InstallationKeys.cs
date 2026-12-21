@@ -284,17 +284,20 @@ internal sealed class InstallationKeys(
     private static bool BelongsToRoot(string path) => OwnerOf(path) == 0;
 
     /// <summary>The user ID that owns a file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? OwnerOf(string path)
+    internal static uint? OwnerOf(string path) => FileFact(path, wanted: 0x8, offset: 20);
+
+    /// <summary>How many names a file has, or <see langword="null"/> when that can't be found out.</summary>
+    internal static uint? NameCountOf(string path) => FileFact(path, wanted: 0x4, offset: 16);
+
+    private static uint? FileFact(string path, uint wanted, int offset)
     {
         const int currentDirectory = -100;
-        const uint wantOwner = 0x8;
-        const int ownerOffset = 20;
         if (!OperatingSystem.IsLinux())
             return null;
         byte[] result = new byte[256];
         try
         {
-            return Statx(currentDirectory, path, 0, wantOwner, result) == 0 ? BitConverter.ToUInt32(result, ownerOffset) : null;
+            return Statx(currentDirectory, path, 0, wanted, result) == 0 ? BitConverter.ToUInt32(result, offset) : null;
         }
         catch (EntryPointNotFoundException)
         {

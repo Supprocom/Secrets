@@ -20,6 +20,7 @@ internal sealed class FileLock : IDisposable
 
     public static async Task<FileLock> EnterAsync(
         string directory,
+        UnixFileMode mode,
         TimeSpan timeout,
         TimeSpan retryDelay,
         CancellationToken cancellationToken)
@@ -31,7 +32,7 @@ internal sealed class FileLock : IDisposable
         {
             string path = Path.Combine(directory, Name);
             long started = Environment.TickCount64;
-            while (!TryOpen(path, out result._file))
+            while (!TryOpen(path, mode, out result._file))
             {
                 if (timeout != Timeout.InfiniteTimeSpan && Environment.TickCount64 - started >= timeout.TotalMilliseconds)
                 {
@@ -59,12 +60,15 @@ internal sealed class FileLock : IDisposable
     }
 
     // A folder that doesn't exist or can't be written has no writers to wait for, so it needs no lock.
-    private static bool TryOpen(string path, out FileStream? file)
+    private static bool TryOpen(string path, UnixFileMode mode, out FileStream? file)
     {
         file = null;
         try
         {
-            file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Read, FileShare.None, bufferSize: 1);
+            var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.Read, Share = FileShare.None, BufferSize = 1 };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = mode;
+            file = new FileStream(path, options);
             return true;
         }
         catch (IOException exception) when (

@@ -76,7 +76,7 @@ internal static partial class SecretDocumentParser
                     start = comment.Value.End;
                 }
 
-                result.Comments.AddRange(ReadMentions(lines[index], index, start));
+                index = ReadMentions(lines, index, start, path, result.Comments);
 
                 continue;
             }
@@ -110,7 +110,7 @@ internal static partial class SecretDocumentParser
                 ? EnvGrammar.ReadLegacyValue(lines, index, equalsIndex + 1, path)
                 : EnvGrammar.ReadValue(lines, index, equalsIndex + 1, path);
             index = value.LastLine;
-            result.Comments.AddRange(ReadMentions(lines[index], index, value.End));
+            ReadMentions(lines, index, value.End, path, result.Comments);
 
             if (key.Equals(SourceKey, StringComparison.OrdinalIgnoreCase))
             {
@@ -172,47 +172,71 @@ internal static partial class SecretDocumentParser
         // Without a well-formed value the rest of the line is taken as it is, because it may still be a secret.
         int start = equals + 1 + rest.Length - value.Length;
         EnvValue read = (legacy ? TryRead(() => EnvGrammar.ReadLegacyValue([text], 0, equals + 1, path)) : null)
-            ?? TryRead(() => EnvGrammar.ReadValue(value[0] is '"' or '\'' ? Block() : [text], 0, equals + 1, path))
+            ?? TryRead(() => EnvGrammar.ReadValue(value[0] is '"' or '\'' ? CommentBlock(lines, index, prefix) : [text], 0, equals + 1, path))
             ?? new EnvValue(value, 0, start, 0, start + value.Length);
         if (read.Text.Length == 0)
             return null;
         return (NormalizeConfigurationKey(key), new EnvValue(
             read.Text, index, read.Start + prefix.Length, index + read.LastLine, read.End + prefix.Length));
-
-        string[] Block() =>
-            [.. lines.Skip(index).TakeWhile(item => item.StartsWith(prefix, StringComparison.Ordinal)).Select(item => item[prefix.Length..])];
-
-        static EnvValue? TryRead(Func<EnvValue> action)
-        {
-            try
-            {
-                return action();
-            }
-            catch (SupprocomSecretsException)
-            {
-                return null;
-            }
-        }
     }
 
-    /// <summary>The assignments inside a comment's text, from a column on.</summary>
-    private static IEnumerable<(string Name, EnvValue Value)> ReadMentions(string line, int index, int start)
+    /// <summary>
+    /// Reads the assignments inside a comment's text, from a column on. A value that isn't quoted goes on to the end of
+    /// the line, because nothing says where a password stops. Returns the last line that belongs to the comment.
+    /// </summary>
+    private static int ReadMentions(string[] lines, int index, int start, string path, List<(string Name, EnvValue Value)> comments)
     {
-        foreach (Match match in Mention().Matches(line[start..]))
+        string prefix = CommentPrefix(lines[index]);
+        while (Mention().Match(lines[index], start) is { Success: true } match)
         {
+            start = match.Index + match.Length;
             string name = match.Groups["name"].Value;
-            Group value = match.Groups["value"];
-            if (!name.Any(char.IsAsciiLetter) || name.Equals(SourceKey, StringComparison.OrdinalIgnoreCase))
+            string rest = lines[index][start..].TrimEnd();
+            string text = rest.TrimStart();
+            if (!name.Any(char.IsLetter) || text.All(character => character is '=' or '-' or '*' or '#' or ' ') || name.Equals(SourceKey, StringComparison.OrdinalIgnoreCase))
                 continue;
-            string text = value.Value.Trim('"');
-            yield return (NormalizeConfigurationKey(name), new EnvValue(
-                EnvValueCipher.IsEncrypted(text) ? text : value.Value, index, start + value.Index, index, start + value.Index + value.Length, IsExact: true));
+
+            int from = start + rest.Length - text.Length;
+            int lastLine = index;
+            start = from + text.Length;
+            if (text[0] is '"' or '\'')
+            {
+                string[] block = prefix.Length == 0 ? [lines[index]] : CommentBlock(lines, index, prefix);
+                if (TryRead(() => EnvGrammar.ReadValue(block, 0, from - prefix.Length, path)) is { } quoted)
+                {
+                    lastLine = index + quoted.LastLine;
+                    start = quoted.End + prefix.Length;
+                    text = string.Join('\n', block[..(quoted.LastLine + 1)])[(from - prefix.Length)..^(block[quoted.LastLine].Length - quoted.End)];
+                }
+            }
+
+            string inner = text.Trim('"');
+            comments.Add((NormalizeConfigurationKey(name), new EnvValue(
+                EnvValueCipher.IsEncrypted(inner) ? inner : text, index, from, lastLine, start, IsExact: true)));
+            index = lastLine;
         }
+
+        return index;
     }
 
-    // Not "a == b", "a => b" or the query of a web address.
-    [GeneratedRegex("""(?<=^|[\s#(\[{,;:"'`])(?<name>[A-Za-z0-9_.-]+)[ \t]*=[ \t]*(?<value>"(\\.|[^"\\])+"|'(\\.|[^'\\])+'|[^\s=>]\S*)""")]
+    // Not "a == b" or "a => b".
+    [GeneratedRegex("""(?<![\w.-])(?<name>[\w.-]+)["'`]?[ \t]*[:+?]?=(?![=>])""")]
     private static partial Regex Mention();
+
+    private static string[] CommentBlock(string[] lines, int index, string prefix) =>
+        [.. lines.Skip(index).TakeWhile(item => item.StartsWith(prefix, StringComparison.Ordinal)).Select(item => item[prefix.Length..])];
+
+    private static EnvValue? TryRead(Func<EnvValue> action)
+    {
+        try
+        {
+            return action();
+        }
+        catch (SupprocomSecretsException)
+        {
+            return null;
+        }
+    }
 
     public static Dictionary<string, string> FlattenJsonObject(
         string json,

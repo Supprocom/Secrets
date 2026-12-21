@@ -353,7 +353,7 @@ internal sealed class SecretFileRuntime
         if (file.IsProtected && file.Exists)
         {
             _keys.WarnAboutKeyInFolder();
-            WarnAboutReadableFiles();
+            WarnAboutReadableFiles(file.Document);
         }
 
         return file;
@@ -375,24 +375,41 @@ internal sealed class SecretFileRuntime
     /// Names, on every start, the files that give away what the encrypted one hides: an editor's backup, a copy made by
     /// hand, or a developer's own settings. They aren't this package's files, so they are left alone.
     /// </summary>
-    private void WarnAboutReadableFiles()
+    private void WarnAboutReadableFiles(ParsedSecretDocument settings)
     {
         if (!Protects(alreadyEncrypted: false))
             return;
 
         string[] templates = [_fileOptions.TemplateName, _fileOptions.DevelopmentTemplateName, _fileOptions.DevelopmentReplacementTemplateName];
+        // An encrypted value is longer than its plain text, so a copy under any other name isn't larger than the file.
+        var active = new FileInfo(FollowLink(ActivePath));
+        long largestCopy = active.Exists ? active.Length : 0;
         string[] readable =
         [
             .. Guard("EnvFileReadFailed", DirectoryPath, () => Directory.GetFiles(DirectoryPath))
                 .Where(path => Path.GetFileName(path) is { } name && name != _fileOptions.ActiveName && !templates.Contains(name) &&
-                    (name.Contains(".env", StringComparison.OrdinalIgnoreCase) || name.Contains(_fileOptions.ActiveName, StringComparison.OrdinalIgnoreCase)))
-                .Where(IsReadable)
+                    (name.Contains(".env", StringComparison.OrdinalIgnoreCase) || name.Contains(_fileOptions.ActiveName, StringComparison.OrdinalIgnoreCase)
+                        ? IsReadable(path)
+                        : new FileInfo(path).Length <= largestCopy && HoldsTheSameSettings(path)))
                 .Order(StringComparer.Ordinal)
         ];
         if (readable.Length != 0)
         {
             _options.Notify(new SupprocomSecretsNotice(
                 "ReadableCopies", $"Delete these files or move them away: {string.Join(", ", readable.Select(path => $"'{path}'"))}. They may hold settings in plain text, and a copy of the folder gives them away."));
+        }
+
+        bool HoldsTheSameSettings(string path)
+        {
+            try
+            {
+                return SecretDocumentParser.Parse(File.ReadAllText(path), path).Values.Any(item =>
+                    item.Value.Length != 0 && !EnvValueCipher.IsEncrypted(item.Value) && settings.Values.ContainsKey(item.Key));
+            }
+            catch (Exception exception) when (exception is SupprocomSecretsException or IOException or UnauthorizedAccessException)
+            {
+                return false; // Not a .env file, and nothing in its name says that it is one.
+            }
         }
 
         static bool IsReadable(string path)
@@ -464,8 +481,25 @@ internal sealed class SecretFileRuntime
         Guard("EnvFileReadFailed", path, () =>
             new FileInfo(path) is { LinkTarget: not null } link ? link.ResolveLinkTarget(returnFinalTarget: true)!.FullName : path);
 
-    private Task<FileLock> EnterAsync(CancellationToken cancellationToken, string? path = null) =>
-        FileLock.EnterAsync(Path.GetDirectoryName(FollowLink(path ?? ActivePath))!, _fileOptions.LockTimeout, _fileOptions.LockRetryDelay, cancellationToken);
+    private Task<FileLock> EnterAsync(CancellationToken cancellationToken, string? path = null)
+    {
+        string file = FollowLink(path ?? ActivePath);
+        return FileLock.EnterAsync(Path.GetDirectoryName(file)!, LockMode(file), _fileOptions.LockTimeout, _fileOptions.LockRetryDelay, cancellationToken);
+    }
+
+    /// <summary>
+    /// The rights of a new lock file. An account that can open it can keep the app waiting, so only those that may write
+    /// the settings get it.
+    /// </summary>
+    private static UnixFileMode LockMode(string file)
+    {
+        const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        UnixFileMode mode = Guard("EnvFileReadFailed", file, () =>
+            OperatingSystem.IsWindows() || !File.Exists(file) ? owner : File.GetUnixFileMode(file));
+        return owner |
+            (mode.HasFlag(UnixFileMode.GroupWrite) ? UnixFileMode.GroupRead | UnixFileMode.GroupWrite : 0) |
+            (mode.HasFlag(UnixFileMode.OtherWrite) ? UnixFileMode.OtherRead | UnixFileMode.OtherWrite : 0);
+    }
 
     /// <summary>Reads a file, or its template when it's missing or empty. Nothing is written yet.</summary>
     private async Task<OpenedFile> OpenOrTemplateAsync(string path, string templateName, bool recover, CancellationToken cancellationToken)
@@ -640,7 +674,14 @@ internal sealed class SecretFileRuntime
                     : EnvValueCipher.Encrypt(name, value, key));
                 if (keep is not null && !SecretFileProtectionCodec.IsEnvelope(keep.Content))
                     keep = keep with { Content = SecretFileProtectionCodec.Encrypt(keep.Content, key) };
+                bool hasOtherName = previous.WasPlain && InstallationKeys.NameCountOf(FollowLink(path)) > 1;
                 await InstallAsync(path, Encoding.UTF8.GetBytes(text), keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
+                if (hasOtherName)
+                {
+                    _options.Notify(new SupprocomSecretsNotice(
+                        "ReadableCopies", $"The plain text of '{path}' is still in another place, because the file had a second name (a hard link). Delete that one too."));
+                }
+
                 if (previous.WasPlain)
                 {
                     _options.Notify(new SupprocomSecretsNotice(

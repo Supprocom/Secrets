@@ -54,7 +54,10 @@ internal static class EnvValueCipher
             byte[] plain = new byte[sealedValue.Length - NonceSize - TagSize];
             using var aes = new AesGcm(key, TagSize);
             aes.Decrypt(sealedValue.AsSpan(0, NonceSize), sealedValue.AsSpan(NonceSize, plain.Length), sealedValue.AsSpan(NonceSize + plain.Length), plain, Name(name));
-            string value = Encoding.UTF8.GetString(plain.AsSpan(0, plain.AsSpan().LastIndexOf(EndOfValue)));
+            int length = plain.AsSpan().LastIndexOf(EndOfValue);
+            if (length < 0)
+                throw Damaged(name);
+            string value = Encoding.UTF8.GetString(plain, 0, length);
             CryptographicOperations.ZeroMemory(plain);
             return value;
         }

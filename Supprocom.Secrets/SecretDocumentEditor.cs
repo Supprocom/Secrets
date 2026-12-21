@@ -37,7 +37,7 @@ internal static class SecretDocumentEditor
             lines.Add("");
         }
 
-        return string.Join('\n', lines);
+        return Join(lines, document);
     }
 
     /// <summary>
@@ -66,7 +66,14 @@ internal static class SecretDocumentEditor
         }
 
         Rewrite(lines, known);
-        return string.Join('\n', lines);
+        return Join(lines, document);
+    }
+
+    /// <summary>The text with the byte-order mark and the line endings that the document had.</summary>
+    private static string Join(List<string> lines, string document)
+    {
+        int first = document.IndexOf('\n');
+        return (document.StartsWith('\uFEFF') ? "\uFEFF" : "") + string.Join(first > 0 && document[first - 1] == '\r' ? "\r\n" : "\n", lines);
     }
 
     private static void Rewrite(List<string> lines, List<(EnvValue Span, string? Value)> known)
