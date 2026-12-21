@@ -84,6 +84,7 @@ internal static class ProviderRuntime
         SecretStoreFailure.SignInFailed => "ProviderSignInFailed",
         SecretStoreFailure.AccessDenied => "ProviderAccessDenied",
         SecretStoreFailure.NotFound => "ProviderNotFound",
-        _ => "ProviderUnreachable"
+        SecretStoreFailure.Unreachable => "ProviderUnreachable",
+        _ => "ProviderRequestFailed"
     };
 }

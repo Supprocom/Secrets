@@ -60,7 +60,7 @@ public sealed class SupprocomSecretsTests
         using var directory = new TemporaryDirectory();
         Write(directory.Path, ".env.template", "Template__Value=from-template\n");
 
-        var options = new SupprocomSecretFileOptions { Directory = directory.Path };
+        var options = new SupprocomSecretFileOptions { Directory = directory.Path, Protection = SecretFileProtection.None };
         IReadOnlyDictionary<string, string> values =
             await new SupprocomSecretFileStore(options).LoadAsync();
 
@@ -270,6 +270,7 @@ public sealed class SupprocomSecretsTests
             .AddSupprocomSecrets(configurationOptions =>
             {
                 configurationOptions.File.Directory = directory.Path;
+                configurationOptions.File.Protection = SecretFileProtection.None;
                 configurationOptions.File.Import = SecretFileImport.JsonWithCommentsOnce;
                 configurationOptions.FileOverridesProcessEnvironment = true;
             })
@@ -278,7 +279,7 @@ public sealed class SupprocomSecretsTests
         AssertConfigurationProjection(actual, expected);
 
         IReadOnlyDictionary<string, string> restartedValues = await new SupprocomSecretFileStore(
-                new SupprocomSecretFileOptions { Directory = directory.Path })
+                new SupprocomSecretFileOptions { Directory = directory.Path, Protection = SecretFileProtection.None })
             .LoadAsync();
         Assert.That(restartedValues.Keys, Is.EquivalentTo(expected.Keys));
         foreach (KeyValuePair<string, string> item in expected)
@@ -288,6 +289,7 @@ public sealed class SupprocomSecretsTests
             .AddSupprocomSecrets(configurationOptions =>
             {
                 configurationOptions.File.Directory = directory.Path;
+                configurationOptions.File.Protection = SecretFileProtection.None;
                 configurationOptions.FileOverridesProcessEnvironment = true;
             })
             .Build();
@@ -335,7 +337,7 @@ public sealed class SupprocomSecretsTests
         string original = "Api__Url=https://before.test\nSUPPROCOM_LOCAL_OPTIONS={\n  \"Tenant\": \"before\"\n}\n";
         string replacement = "Api__Url=https://after.test\nSUPPROCOM_LOCAL_OPTIONS={\n  \"Tenant\": \"after\"\n}\n";
         Write(directory.Path, ".env", original);
-        var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions { Directory = directory.Path });
+        var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions { Directory = directory.Path, Protection = SecretFileProtection.None });
 
         Assert.That(await store.ReadDocumentAsync(), Is.EqualTo("Api__Url=https://before.test\nTenant=\"before\"\n"));
         await store.ReplaceDocumentAsync(replacement);
@@ -535,6 +537,7 @@ public sealed class SupprocomSecretsTests
         Write(directory.Path, ".env", "# vault\nSUPPROCOM_SECRET_SOURCE=fixture://provider\nPort=1\nSUPPROCOM_LOCAL_OPTIONS={\n  \"Tenant\": \"local\"\n}\n");
         var options = new SupprocomSecretsOptions();
         options.File.Directory = directory.Path;
+        options.File.Protection = SecretFileProtection.None;
         options.ProviderAdapters.Add(new FixtureProvider());
         await new SupprocomSecretFileStore(options).UpdateDocumentAsync(settings =>
             [.. settings.Where(setting => setting.Key != "Port"), new SupprocomSecretSetting("Added", "yes")]);
@@ -1206,7 +1209,7 @@ public sealed class SupprocomSecretsTests
             }
             """);
 
-        var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions { Directory = directory.Path });
+        var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions { Directory = directory.Path, Protection = SecretFileProtection.None });
         await store.SetAsync("nested:value", "after");
         Assert.That(
             File.ReadAllText(Path.Combine(directory.Path, ".env")),
@@ -1423,6 +1426,7 @@ public sealed class SupprocomSecretsTests
         var options = new SupprocomSecretFileOptions
         {
             Directory = directory.Path,
+            Protection = SecretFileProtection.None,
             Recovery = SecretFileRecovery.QuarantineAndRestoreTemplate
         };
 

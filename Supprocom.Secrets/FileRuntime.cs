@@ -11,10 +11,12 @@ public sealed class SupprocomSecretFileStore :
     ISecretFileProtectionManager
 {
     private readonly SecretFileRuntime _runtime;
+    private readonly SupprocomSecretsOptions _options;
 
     public SupprocomSecretFileStore(SupprocomSecretsOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+        _options = options;
         _runtime = new SecretFileRuntime(options);
     }
 
@@ -26,8 +28,19 @@ public sealed class SupprocomSecretFileStore :
             EnvironmentName = environmentName
         };
         CopyFileOptions(options, root.File);
+        _options = root;
         _runtime = new SecretFileRuntime(root);
     }
+
+    /// <summary>What happened to the files so far, such as an import or a reset.</summary>
+    public IReadOnlyList<SupprocomSecretsNotice> Notices => _options.Notices;
+
+    /// <summary>
+    /// Reads a copy that was kept when a file was imported, upgraded or reset, such as <c>.pre-supprocom-import-…</c>.
+    /// The copies are encrypted, and this returns their original text.
+    /// </summary>
+    public Task<string> ReadKeptCopyAsync(string fileName, CancellationToken cancellationToken = default) =>
+        _runtime.ReadKeptCopyAsync(fileName, cancellationToken);
 
     public async Task<IReadOnlyDictionary<string, string>> LoadAsync(
         CancellationToken cancellationToken = default)
@@ -91,7 +104,7 @@ public sealed class SupprocomSecretFileStore :
         target.Import = source.Import;
         target.DevelopmentComposition = source.DevelopmentComposition;
         target.Recovery = source.Recovery;
-        target.ChosenProtection = source.ChosenProtection;
+        target.Protection = source.Protection;
         target.Optional = source.Optional;
         target.LockTimeout = source.LockTimeout;
         target.LockRetryDelay = source.LockRetryDelay;
@@ -115,7 +128,7 @@ internal sealed class SecretFileRuntime
     {
         _options = options;
         _fileOptions = options.File;
-        _keys = new InstallationKeys(_fileOptions, DirectoryPath, options.Warning);
+        _keys = new InstallationKeys(_fileOptions, DirectoryPath, options.Notify);
     }
 
     public string DirectoryPath => Path.GetFullPath(
@@ -123,11 +136,15 @@ internal sealed class SecretFileRuntime
 
     private string ActivePath => Path.Combine(DirectoryPath, _fileOptions.ActiveName);
 
-    private bool IsProtected =>
-        (_fileOptions.ChosenProtection ?? DefaultProtection) == SecretFileProtection.InstallationBoundAesGcm;
+    /// <summary>
+    /// Whether a file's values are to be encrypted. In Development a plain file stays plain, so that a developer and
+    /// their tools can read it, but an encrypted file isn't opened up by starting in Development.
+    /// </summary>
+    private bool Protects(bool alreadyEncrypted) => _fileOptions.Protection is { } chosen
+        ? chosen == SecretFileProtection.InstallationBoundAesGcm
+        : alreadyEncrypted || !IsDevelopment;
 
-    /// <summary>What applies when the app didn't choose.</summary>
-    private static SecretFileProtection DefaultProtection => SecretFileProtection.None;
+    private bool IsDevelopment => string.Equals(GetEnvironmentName(), "Development", StringComparison.OrdinalIgnoreCase);
 
     public async Task<FileLoadResult> LoadAsync(CancellationToken cancellationToken)
     {
@@ -146,7 +163,7 @@ internal sealed class SecretFileRuntime
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach ((string name, string template) in names)
         {
-            OpenedFile file = await LoadFileAsync(name, template, cancellationToken).ConfigureAwait(false);
+            OpenedFile file = await LoadFileAsync(name, template, recover: true, cancellationToken).ConfigureAwait(false);
             anyFile |= file.Exists;
             if (file.Document.SourceDirective is { } directive)
             {
@@ -171,7 +188,7 @@ internal sealed class SecretFileRuntime
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidateFileNames();
-        OpenedFile file = await LoadFileAsync(_fileOptions.ActiveName, _fileOptions.TemplateName, cancellationToken)
+        OpenedFile file = await LoadFileAsync(_fileOptions.ActiveName, _fileOptions.TemplateName, recover: false, cancellationToken)
             .ConfigureAwait(false);
         return file.Document.RawText;
     }
@@ -185,10 +202,12 @@ internal sealed class SecretFileRuntime
         ValidateDocumentSemantics(SecretDocumentParser.Parse(document, ActivePath));
         CreateDirectory();
         using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
-        string? keyId = IsProtected && File.Exists(ActivePath)
-            ? KeyIdOf(await ReadFileAsync(ActivePath, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false))
-            : null;
-        await SaveAsync(ActivePath, document, OpenedFile.Missing(ActivePath) with { KeyId = keyId }, cancellationToken).ConfigureAwait(false);
+        byte[] current = File.Exists(ActivePath)
+            ? await ReadFileAsync(ActivePath, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false)
+            : [];
+        string? keyId = KeyIdOf(current);
+        bool protect = Protects(keyId is not null || SecretFileProtectionCodec.IsEnvelope(current));
+        await SaveAsync(ActivePath, document, OpenedFile.Missing(ActivePath, protect) with { KeyId = keyId }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<SecretFileProtectionState> GetStateAsync(CancellationToken cancellationToken)
@@ -205,7 +224,7 @@ internal sealed class SecretFileRuntime
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidateFileNames();
-        if (!IsProtected)
+        if (_fileOptions.Protection == SecretFileProtection.None)
         {
             throw new SupprocomSecretsException(
                 "ProtectionConfigurationMismatch",
@@ -297,34 +316,69 @@ internal sealed class SecretFileRuntime
         ValidateFileNames();
         CreateDirectory();
         using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
-        OpenedFile file = await OpenOrTemplateAsync(ActivePath, _fileOptions.TemplateName, cancellationToken).ConfigureAwait(false);
+        OpenedFile file = await OpenOrTemplateAsync(ActivePath, _fileOptions.TemplateName, recover: false, cancellationToken).ConfigureAwait(false);
         string changed = change(file.Document);
         cancellationToken.ThrowIfCancellationRequested();
         await RefuseProviderKeysAsync(file.Document, SecretDocumentParser.Parse(changed, ActivePath), cancellationToken).ConfigureAwait(false);
         await SaveAsync(ActivePath, changed, file, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<OpenedFile> LoadFileAsync(string name, string templateName, CancellationToken cancellationToken)
+    private async Task<OpenedFile> LoadFileAsync(string name, string templateName, bool recover, CancellationToken cancellationToken)
     {
         string path = Path.Combine(DirectoryPath, name);
         using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
-        OpenedFile file = await OpenOrTemplateAsync(path, templateName, cancellationToken).ConfigureAwait(false);
-        if (file.NeedsSaving || (IsProtected && file.Exists && _keys.MustRetireOldKey))
+        OpenedFile file = await OpenOrTemplateAsync(path, templateName, recover, cancellationToken).ConfigureAwait(false);
+        if (file.NeedsSaving || (file.IsProtected && file.Exists && (_keys.MustRetireOldKey || HasPlainKeptCopy())))
         {
-            try
+            // Asked first, so that a folder that can't be written doesn't get a new key on every start.
+            bool canWrite = CanWriteFolder();
+            if (!canWrite && !file.CanStayAsItIs && file.WasPlain)
             {
-                await SaveAsync(path, file.Document.RawText, file, cancellationToken).ConfigureAwait(false);
+                throw new SupprocomSecretsException(
+                    "EnvFileNotEncrypted",
+                    $"The values in '{path}' can't be encrypted, because this account can't write to its folder. Make it writable, or keep a plain file with {InstallationKeys.PlainFileLine}");
             }
-            catch (SupprocomSecretsException exception) when (
-                file.CanStayAsItIs && exception.Code is "EnvFileWriteFailed" or "UpgradePreservationFailed" or "OldKeyNotRemoved")
+
+            if (!canWrite && file.CanStayAsItIs)
             {
-                _options.Warning(exception.Message);
+                _options.Notify(new SupprocomSecretsNotice(
+                    "FolderNotWritable", $"'{path}' and the copies beside it weren't updated, because this account can't write to their folder."));
+            }
+            else
+            {
+                await SaveOnLoadAsync(path, file, cancellationToken).ConfigureAwait(false);
             }
         }
 
-        if (IsProtected && file.Exists)
+        if (file.IsProtected && file.Exists)
             _keys.WarnAboutKeyInFolder();
         return file;
+    }
+
+    private async Task SaveOnLoadAsync(string path, OpenedFile file, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await SaveAsync(path, file.Document.RawText, file, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SupprocomSecretsException exception) when (file.CanStayAsItIs && exception.Code == "OldKeyNotRemoved")
+        {
+            _options.Notify(new SupprocomSecretsNotice(exception.Code, exception.Message));
+        }
+    }
+
+    private bool CanWriteFolder()
+    {
+        string probe = Path.Combine(DirectoryPath, $".supprocom-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+                return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -359,7 +413,7 @@ internal sealed class SecretFileRuntime
         FileLock.EnterAsync(DirectoryPath, _fileOptions.LockTimeout, _fileOptions.LockRetryDelay, cancellationToken);
 
     /// <summary>Reads a file, or its template when it's missing or empty. Nothing is written yet.</summary>
-    private async Task<OpenedFile> OpenOrTemplateAsync(string path, string templateName, CancellationToken cancellationToken)
+    private async Task<OpenedFile> OpenOrTemplateAsync(string path, string templateName, bool recover, CancellationToken cancellationToken)
     {
         string templatePath = Path.Combine(DirectoryPath, templateName);
         var info = new FileInfo(path);
@@ -368,8 +422,8 @@ internal sealed class SecretFileRuntime
             if (Directory.Exists(path))
                 throw new SupprocomSecretsException("EnvFileReadFailed", $"'{path}' is a folder, not a file.");
             return File.Exists(templatePath)
-                ? new OpenedFile(await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false), true, NeedsSaving: true)
-                : OpenedFile.Missing(path) with { Exists = info.Exists };
+                ? new OpenedFile(await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false), Protects(false), true, NeedsSaving: true)
+                : OpenedFile.Missing(path, Protects(false)) with { Exists = info.Exists };
         }
 
         byte[] content = await ReadFileAsync(path, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
@@ -378,7 +432,7 @@ internal sealed class SecretFileRuntime
             return await OpenAsync(content, path, cancellationToken).ConfigureAwait(false);
         }
         catch (SupprocomSecretsException exception) when (
-            _fileOptions.Recovery == SecretFileRecovery.QuarantineAndRestoreTemplate &&
+            recover && _fileOptions.Recovery == SecretFileRecovery.QuarantineAndRestoreTemplate &&
             exception.Code is not ("InstallationKeyReadFailed" or "KeyLocationUnavailable"))
         {
             if (!File.Exists(templatePath))
@@ -390,9 +444,10 @@ internal sealed class SecretFileRuntime
             }
 
             ParsedSecretDocument template = await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false);
-            return new OpenedFile(template, true, NeedsSaving: true)
+            return new OpenedFile(template, Protects(false), true, NeedsSaving: true)
             {
-                Keep = new KeptOriginal(content, ".unreadable-", "RecoveryQuarantineFailed", $"{exception.Message} The settings were reset to the template.")
+                Keep = new KeptOriginal(content, ".unreadable-", "RecoveryQuarantineFailed", new SupprocomSecretsNotice(
+                    "FileReset", $"{exception.Message} ALL SETTINGS WERE RESET to the template '{templatePath}'."))
             };
         }
     }
@@ -403,7 +458,6 @@ internal sealed class SecretFileRuntime
         string text;
         if (legacy)
         {
-            RequireProtection(path);
             text = await _keys.OpenOldFileAsync(content, path, cancellationToken).ConfigureAwait(false);
         }
         else
@@ -413,7 +467,8 @@ internal sealed class SecretFileRuntime
 
         // The kept original is encrypted again, because its own key may be about to go.
         KeptOriginal? keep = legacy
-            ? new KeptOriginal(Encoding.UTF8.GetBytes(text), ".pre-supprocom-upgrade-", "UpgradePreservationFailed", null)
+            ? new KeptOriginal(Encoding.UTF8.GetBytes(text), ".pre-supprocom-upgrade-", "UpgradePreservationFailed", new SupprocomSecretsNotice(
+                "FileUpgraded", $"'{path}' was converted from the format of 0.1.x."))
             : null;
         string modern;
         try
@@ -425,33 +480,29 @@ internal sealed class SecretFileRuntime
             SecretDocumentParser.TryParseJsonObject(text, path, out _, out _))
         {
             modern = JsonWithCommentsImporter.Import(text, path);
-            keep = new KeptOriginal(Encoding.UTF8.GetBytes(text), ".pre-supprocom-import-", "ImportPreservationFailed", null);
+            keep = new KeptOriginal(Encoding.UTF8.GetBytes(text), ".pre-supprocom-import-", "ImportPreservationFailed", new SupprocomSecretsNotice(
+                "FileImported", $"The JSON settings in '{path}' were converted to .env lines."));
         }
 
         ParsedSecretDocument stored = SecretDocumentParser.Parse(modern, path);
         ValidateDocumentSemantics(stored);
 
-        var sealedValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        string? keyId = null;
-        foreach ((string name, string value) in stored.Values)
-        {
-            if (EnvValueCipher.IsEncrypted(value))
-            {
-                sealedValues[name] = value;
-                keyId ??= EnvValueCipher.KeyIdOf(name, value);
-            }
-        }
-
+        string? keyId = stored.Values
+            .Where(item => EnvValueCipher.IsEncrypted(item.Value))
+            .Select(item => EnvValueCipher.KeyIdOf(item.Key, item.Value))
+            .FirstOrDefault();
+        var sealedValues = new Dictionary<(string Name, string Value), string>();
         ParsedSecretDocument document = stored;
-        if (keyId is not null)
+        byte[]? key = keyId is not null
+            ? await _keys.ReadAsync(keyId, cancellationToken).ConfigureAwait(false)
+            : await ReadCommentKeyAsync(stored, cancellationToken).ConfigureAwait(false);
+        if (key is not null)
         {
-            RequireProtection(path);
-            byte[] key = await _keys.ReadAsync(keyId, cancellationToken).ConfigureAwait(false);
             try
             {
+                keyId ??= EnvValueCipher.KeyId(key);
                 document = SecretDocumentParser.Parse(
-                    SecretDocumentEditor.Apply(modern, path, sealedValues.Select(item =>
-                        new KeyValuePair<string, string?>(item.Key, EnvValueCipher.Decrypt(item.Key, item.Value, key)))),
+                    SecretDocumentEditor.Transform(modern, path, (name, value) => Open(name, value, stored.Values.ContainsValue(value))),
                     path);
             }
             finally
@@ -460,24 +511,53 @@ internal sealed class SecretFileRuntime
             }
         }
 
-        bool needsSaving = keep is not null || (IsProtected && sealedValues.Count != stored.Values.Count) || modern != text;
-        return new OpenedFile(document, true, needsSaving)
+        string? Open(string name, string value, bool required)
+        {
+            if (!EnvValueCipher.IsEncrypted(value))
+                return null;
+            try
+            {
+                string plain = EnvValueCipher.Decrypt(name, value, key);
+                sealedValues[(name.ToUpperInvariant(), plain)] = value;
+                return plain;
+            }
+            catch (SupprocomSecretsException) when (!required)
+            {
+                return null; // A comment has no effect, so one that can't be opened stays as it is.
+            }
+        }
+
+        int plainValues = stored.Values.Values.Concat(stored.Comments.Select(item => item.Value.Text))
+            .Count(value => !EnvValueCipher.IsEncrypted(value));
+        bool encrypted = legacy || keyId is not null;
+        bool protect = Protects(encrypted);
+        bool everyValueIsRight = protect ? plainValues == 0 : keyId is null;
+        return new OpenedFile(document, protect, true, keep is not null || modern != text || !everyValueIsRight)
         {
             SealedValues = sealedValues,
             KeyId = keyId,
             Keep = keep,
-            CanStayAsItIs = legacy || (keep is null && (!IsProtected || sealedValues.Count == stored.Values.Count))
+            WasPlain = !encrypted && keep is null && plainValues != 0,
+            CanStayAsItIs = legacy || (keep is null && (!protect || everyValueIsRight))
         };
     }
 
-    private void RequireProtection(string path)
+    /// <summary>The key of the switched-off values when no active value names one, if this account has it.</summary>
+    private async Task<byte[]?> ReadCommentKeyAsync(ParsedSecretDocument document, CancellationToken cancellationToken)
     {
-        if (!IsProtected)
+        foreach ((string name, EnvValue value) in document.Comments.Where(item => EnvValueCipher.IsEncrypted(item.Value.Text)))
         {
-            throw new SupprocomSecretsException(
-                "ProtectedFileRequiresProtection",
-                $"Active file '{path}' is protected and requires installation-bound AES-GCM configuration.");
+            try
+            {
+                return await _keys.ReadAsync(EnvValueCipher.KeyIdOf(name, value.Text), cancellationToken).ConfigureAwait(false);
+            }
+            catch (SupprocomSecretsException)
+            {
+                // Another account's value stays as it is.
+            }
         }
+
+        return null;
     }
 
     /// <summary>Encrypts what has to be encrypted and swaps the new file in. Unchanged values keep their encrypted text.</summary>
@@ -493,21 +573,28 @@ internal sealed class SecretFileRuntime
         }
 
         KeptOriginal? keep = previous.Keep;
-        if (IsProtected && (document.Values.Count != 0 || keep is not null || _keys.MustRetireOldKey))
+        if (previous.IsProtected && (document.Values.Count != 0 || document.Comments.Count != 0 || keep is not null || _keys.MustRetireOldKey || HasPlainKeptCopy()))
         {
             byte[] key = await _keys.ReadForWritingAsync(previous.KeyId, cancellationToken).ConfigureAwait(false);
             try
             {
                 bool sameKey = EnvValueCipher.KeyId(key) == previous.KeyId;
-                text = SecretDocumentEditor.Apply(text, path, document.Values.Select(item =>
-                    new KeyValuePair<string, string?>(
-                        item.Key,
-                        sameKey && previous.SealedValues.TryGetValue(item.Key, out string? old) && previous.Document.Values[item.Key] == item.Value
-                            ? old
-                            : EnvValueCipher.Encrypt(item.Key, item.Value, key))));
-                if (keep is { Reset: null })
-                    keep = keep with { Content = SecretFileProtectionCodec.Encrypt(Encoding.UTF8.GetString(keep.Content), key) };
+                text = SecretDocumentEditor.Transform(text, path, (name, value) =>
+                    EnvValueCipher.IsEncrypted(value) ? null
+                    : sameKey && previous.SealedValues.TryGetValue((name.ToUpperInvariant(), value), out string? old) ? old
+                    : EnvValueCipher.Encrypt(name, value, key));
+                if (keep is not null && !SecretFileProtectionCodec.IsEnvelope(keep.Content))
+                    keep = keep with { Content = SecretFileProtectionCodec.Encrypt(keep.Content, key) };
                 await InstallAsync(path, Encoding.UTF8.GetBytes(text), keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
+                if (previous.WasPlain)
+                {
+                    _options.Notify(new SupprocomSecretsNotice(
+                        "FileEncrypted",
+                        $"THE VALUES IN '{path}' ARE NOW ENCRYPTED, so other programs can't read them. That includes values in commented-out lines. Other comments and all names stay readable. " +
+                        $"The key is {_keys.Describe(key)}. For a plain file, set {InstallationKeys.PlainFileLine}"));
+                }
+
+                await EncryptKeptCopiesAsync(key, cancellationToken).ConfigureAwait(false);
                 await _keys.RetireOldKeyAsync(
                     key,
                     (other, content) => InstallAsync(other, content, null, null, "EnvFileWriteFailed", cancellationToken),
@@ -521,6 +608,49 @@ internal sealed class SecretFileRuntime
         }
 
         await InstallAsync(path, Encoding.UTF8.GetBytes(text), keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
+        if (!previous.IsProtected && previous.KeyId is not null)
+        {
+            _options.Notify(new SupprocomSecretsNotice(
+                "FileDecrypted", $"The values in '{path}' are plain text now, because the app sets {InstallationKeys.PlainFileLine}"));
+        }
+    }
+
+    /// <summary>0.1.x kept imported and unreadable files as they were, often in plain text.</summary>
+    private async Task EncryptKeptCopiesAsync(byte[] key, CancellationToken cancellationToken)
+    {
+        foreach (string path in KeptCopies())
+        {
+            byte[] content = await ReadFileAsync(path, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
+            if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content))
+                continue;
+            await InstallAsync(path, SecretFileProtectionCodec.Encrypt(content, key), null, null, "EnvFileWriteFailed", cancellationToken)
+                .ConfigureAwait(false);
+            _options.Notify(new SupprocomSecretsNotice(
+                "KeptCopyEncrypted", $"'{path}' held settings in plain text and is encrypted now. ReadKeptCopyAsync reads it."));
+        }
+    }
+
+    private bool HasPlainKeptCopy() => KeptCopies().Any(path =>
+    {
+        using FileStream file = Guard("KeptCopyReadFailed", path, () => File.OpenRead(path));
+        return file.ReadByte() is not (-1 or 1);
+    });
+
+    private IEnumerable<string> KeptCopies() => Directory.Exists(DirectoryPath)
+        ? Guard("KeptCopyReadFailed", DirectoryPath, () => Directory.GetFiles(DirectoryPath, ".*"))
+            .Where(path => Path.GetFileName(path) is { } name &&
+                (name.StartsWith(".pre-supprocom-", StringComparison.Ordinal) || name.StartsWith(".unreadable-", StringComparison.Ordinal)))
+        : [];
+
+    public async Task<string> ReadKeptCopyAsync(string fileName, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
+        ValidateFileName(fileName, nameof(fileName));
+        string path = Path.Combine(DirectoryPath, fileName);
+        byte[] content = await ReadFileAsync(path, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
+        return SecretFileProtectionCodec.IsEnvelope(content)
+            ? await _keys.OpenOldFileAsync(content, path, cancellationToken).ConfigureAwait(false)
+            : DecodeText(content, path, "InvalidDocumentEncoding");
     }
 
     private async Task InstallAsync(
@@ -547,8 +677,8 @@ internal sealed class SecretFileRuntime
             if (beforeInstall is not null)
                 await beforeInstall(cancellationToken).ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
-        if (keep?.Reset is { } reset)
-            _options.Warning($"{reset} The old file is '{keptAt}'.");
+        if (keep is not null)
+            _options.Notify(keep.Notice with { Message = $"{keep.Notice.Message} The old file is '{keptAt}'." });
     }
 
     /// <summary>Writes a complete file beside the target and renames it, so a reader never sees half a file.</summary>
@@ -678,7 +808,8 @@ internal sealed class SecretFileRuntime
     {
         try
         {
-            return SecretDocumentParser.Parse(Encoding.UTF8.GetString(content), "").Values.Values;
+            ParsedSecretDocument document = SecretDocumentParser.Parse(Encoding.UTF8.GetString(content), "");
+            return [.. document.Values.Values, .. document.Comments.Select(item => item.Value.Text)];
         }
         catch (SupprocomSecretsException)
         {
@@ -706,7 +837,7 @@ internal sealed class SecretFileRuntime
 
     private DevelopmentSelection? SelectDevelopment()
     {
-        if (!string.Equals(GetEnvironmentName(), "Development", StringComparison.OrdinalIgnoreCase))
+        if (!IsDevelopment)
             return null;
 
         string overlayTemplate = Path.Combine(DirectoryPath, _fileOptions.DevelopmentTemplateName);
@@ -836,25 +967,31 @@ internal sealed class SecretFileRuntime
         SecretFileComposition Composition);
 
     /// <summary>The bytes of a file that is about to be replaced and must stay recoverable.</summary>
-    /// <param name="Content">Its bytes. Unless they couldn't be read, they are encrypted when the file is protected.</param>
+    /// <param name="Content">Its bytes. They are encrypted when the file is protected.</param>
     /// <param name="Prefix">The start of the name the original is kept under.</param>
     /// <param name="FailureCode">The error code when it can't be kept.</param>
-    /// <param name="Reset">Why the settings were reset, or <see langword="null"/> when they weren't.</param>
-    private sealed record KeptOriginal(byte[] Content, string Prefix, string FailureCode, string? Reset);
+    /// <param name="Notice">What the app is told once it is kept.</param>
+    private sealed record KeptOriginal(byte[] Content, string Prefix, string FailureCode, SupprocomSecretsNotice Notice);
 
     /// <summary>A file's settings in plain text, with what is needed to save them again.</summary>
-    private sealed record OpenedFile(ParsedSecretDocument Document, bool Exists, bool NeedsSaving)
+    private sealed record OpenedFile(ParsedSecretDocument Document, bool IsProtected, bool Exists, bool NeedsSaving)
     {
-        public IReadOnlyDictionary<string, string> SealedValues { get; init; } = new Dictionary<string, string>();
+        /// <summary>The encrypted text of each value, by upper-case name and plain value, so that unchanged values stay the same.</summary>
+        public IReadOnlyDictionary<(string Name, string Value), string> SealedValues { get; init; } =
+            new Dictionary<(string Name, string Value), string>();
 
         public string? KeyId { get; init; }
 
         public KeptOriginal? Keep { get; init; }
 
+        /// <summary>Whether the file existed with settings, all of them in plain text.</summary>
+        public bool WasPlain { get; init; }
+
         /// <summary>Whether the app may start when saving fails, as on a read-only disk: nothing is less safe than before.</summary>
         public bool CanStayAsItIs { get; init; }
 
-        public static OpenedFile Missing(string path) => new(new ParsedSecretDocument(path, string.Empty), false, false);
+        public static OpenedFile Missing(string path, bool isProtected) =>
+            new(new ParsedSecretDocument(path, string.Empty), isProtected, false, false);
     }
 }
 

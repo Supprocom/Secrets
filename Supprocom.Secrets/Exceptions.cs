@@ -23,7 +23,8 @@ public enum SecretStoreFailure
     SignInFailed,
     AccessDenied,
     NotFound,
-    Unreachable
+    Unreachable,
+    RequestFailed
 }
 
 /// <summary>

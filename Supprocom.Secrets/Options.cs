@@ -38,13 +38,35 @@ public sealed class SupprocomSecretsOptions
 
     public CancellationToken StartupCancellationToken { get; set; }
 
-    /// <summary>
-    /// Receives one message for each problem that doesn't stop the app. It writes to the standard error stream unless
-    /// you pass your own, for example <c>message => logger.LogWarning("{Message}", message)</c>.
-    /// </summary>
-    public Action<string> Warning { get; set; } = WriteWarning;
+    private readonly List<SupprocomSecretsNotice> _notices = [];
 
-    internal static void WriteWarning(string message) => Console.Error.WriteLine($"Supprocom.Secrets: {message}");
+    /// <summary>
+    /// Receives each notice once: a file was encrypted, imported or reset, a key was created or couldn't be moved, or the
+    /// provider has the same settings as the file. It writes to the standard error stream unless you replace it.
+    /// </summary>
+    public Action<SupprocomSecretsNotice> OnNotice { get; set; } = SupprocomSecretsNotice.Write;
+
+    /// <summary>Every notice so far, for an app that shows or logs them after it has started.</summary>
+    public IReadOnlyList<SupprocomSecretsNotice> Notices
+    {
+        get
+        {
+            lock (_notices)
+                return [.. _notices];
+        }
+    }
+
+    internal void Notify(SupprocomSecretsNotice notice)
+    {
+        lock (_notices)
+        {
+            if (_notices.Any(known => known.Code == notice.Code && known.Message == notice.Message))
+                return;
+            _notices.Add(notice);
+        }
+
+        OnNotice(notice);
+    }
 
     /// <summary>
     /// The names of settings in the environment files that aren't used, because the selected provider has them too.
@@ -78,14 +100,11 @@ public sealed class SupprocomSecretFileOptions
 
     public SecretFileRecovery Recovery { get; set; } = SecretFileRecovery.None;
 
-    public SecretFileProtection Protection
-    {
-        get => ChosenProtection ?? SecretFileProtection.None;
-        set => ChosenProtection = value;
-    }
-
-    /// <summary>The app's own choice, or <see langword="null"/> when it made none.</summary>
-    internal SecretFileProtection? ChosenProtection { get; set; }
+    /// <summary>
+    /// Whether the values are encrypted. Without a choice they are, except that in the Development environment a plain
+    /// file stays plain. <see cref="SecretFileProtection.None"/> keeps, or makes, a plain file in every environment.
+    /// </summary>
+    public SecretFileProtection? Protection { get; set; }
 
     /// <summary>
     /// Whether the app may start without any environment file. Otherwise a missing file is an error, unless a

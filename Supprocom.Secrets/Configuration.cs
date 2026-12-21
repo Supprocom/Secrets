@@ -147,8 +147,9 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
                 data[key] = value;
             if (_options.OverriddenKeys.Count != 0)
             {
-                _options.Warning(
-                    $"The environment file also sets {string.Join(", ", _options.OverriddenKeys)}, but the app uses the values from '{ProviderResolver.SafeLabel(source)}'.");
+                _options.Notify(new SupprocomSecretsNotice(
+                    "KeysOverriddenByProvider",
+                    $"The environment file also sets {string.Join(", ", _options.OverriddenKeys)}, but the app uses the values from '{ProviderResolver.SafeLabel(source)}'.") { Keys = _options.OverriddenKeys });
             }
         }
 

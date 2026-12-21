@@ -25,6 +25,9 @@ internal sealed class ParsedSecretDocument
     public (int First, int Last) OldBlockLines { get; set; }
 
     public string? SourceDirective { get; set; }
+
+    /// <summary>Switched-off assignments, such as <c>#OLD_PASSWORD=…</c>. They have no effect but may hold secrets.</summary>
+    public List<(string Name, EnvValue Value)> Comments { get; } = [];
 }
 
 internal static class SecretDocumentParser
@@ -58,8 +61,18 @@ internal static class SecretDocumentParser
         {
             string line = lines[index];
             int start = line.Length - line.TrimStart().Length;
-            if (start == line.Length || line[start] == '#')
+            if (start == line.Length)
                 continue;
+            if (line[start] == '#')
+            {
+                if (ReadComment(lines, index, path, legacy) is { } comment)
+                {
+                    result.Comments.Add(comment);
+                    index = comment.Value.LastLine;
+                }
+
+                continue;
+            }
 
             if (line.AsSpan(start).StartsWith("export", StringComparison.Ordinal) &&
                 start + 6 < line.Length && line[start + 6] is ' ' or '\t')
@@ -114,6 +127,64 @@ internal static class SecretDocumentParser
         }
 
         return result;
+    }
+
+    /// <summary>What comes before the text of a comment line; empty for any other line.</summary>
+    internal static string CommentPrefix(string line)
+    {
+        int length = 0;
+        while (length < line.Length && (line[length] == '#' || char.IsWhiteSpace(line[length])))
+            length++;
+        return line.AsSpan(0, length).Contains('#') ? line[..length] : "";
+    }
+
+    /// <summary>
+    /// Reads a comment line as the assignment it would be without its '#', or returns <see langword="null"/> for a
+    /// sentence. A quoted value may go on over the following lines if they are commented out in the same way.
+    /// </summary>
+    private static (string Name, EnvValue Value)? ReadComment(string[] lines, int index, string path, bool legacy)
+    {
+        string line = lines[index];
+        string prefix = CommentPrefix(line);
+        string text = line[prefix.Length..];
+        int equals = text.IndexOf('=');
+        if (equals < 0)
+            return null;
+        string key = text[..equals].Trim();
+        if (key.StartsWith("export ", StringComparison.Ordinal))
+            key = key[7..].TrimStart();
+        if (!IsValidKey(key) || !key.Any(char.IsAsciiLetter) || key.Equals(SourceKey, StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        string rest = text[(equals + 1)..].TrimEnd();
+        string value = rest.TrimStart();
+        if (value.Length == 0)
+            return null;
+
+        // Without a well-formed value the rest of the line is taken as it is, because it may still be a secret.
+        int start = equals + 1 + rest.Length - value.Length;
+        EnvValue read = (legacy ? TryRead(() => EnvGrammar.ReadLegacyValue([text], 0, equals + 1, path)) : null)
+            ?? TryRead(() => EnvGrammar.ReadValue(value[0] is '"' or '\'' ? Block() : [text], 0, equals + 1, path))
+            ?? new EnvValue(value, 0, start, 0, start + value.Length);
+        if (read.Text.Length == 0)
+            return null;
+        return (NormalizeConfigurationKey(key), new EnvValue(
+            read.Text, index, read.Start + prefix.Length, index + read.LastLine, read.End + prefix.Length));
+
+        string[] Block() =>
+            [.. lines.Skip(index).TakeWhile(item => item.StartsWith(prefix, StringComparison.Ordinal)).Select(item => item[prefix.Length..])];
+
+        static EnvValue? TryRead(Func<EnvValue> action)
+        {
+            try
+            {
+                return action();
+            }
+            catch (SupprocomSecretsException)
+            {
+                return null;
+            }
+        }
     }
 
     public static Dictionary<string, string> FlattenJsonObject(

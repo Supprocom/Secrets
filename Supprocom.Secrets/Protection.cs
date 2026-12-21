@@ -13,16 +13,16 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private readonly string _path;
-    private readonly Action<string> _warn;
+    private readonly Action<SupprocomSecretsNotice> _warn;
 
     internal static Func<CancellationToken, Task>? LegacyKeyMigrationBeforeInstallHook { get; set; }
 
     public FileInstallationKeyStore(string path)
-        : this(path, SupprocomSecretsOptions.WriteWarning)
+        : this(path, SupprocomSecretsNotice.Write)
     {
     }
 
-    internal FileInstallationKeyStore(string path, Action<string> warn)
+    internal FileInstallationKeyStore(string path, Action<SupprocomSecretsNotice> warn)
     {
         if (string.IsNullOrWhiteSpace(path))
             throw new ArgumentException("A key path is required.", nameof(path));
@@ -196,7 +196,9 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         }
         catch (Exception exception) when (exception is SupprocomSecretsException or IOException or UnauthorizedAccessException)
         {
-            _warn($"Other accounts may be able to read the key '{_path}', and its permissions can't be changed.");
+            _warn(new SupprocomSecretsNotice(
+                "KeyPermissionsNotRestricted",
+                $"Other accounts may be able to read the key '{_path}', and its permissions can't be changed."));
         }
     }
 
@@ -361,10 +363,13 @@ internal static class SecretFileProtectionCodec
     public static bool HasEnvelopeMarker(ReadOnlySpan<byte> bytes) =>
         bytes.Length != 0 && bytes[0] == Version;
 
-    public static byte[] Encrypt(string plaintext, ReadOnlySpan<byte> key)
+    public static byte[] Encrypt(string plaintext, ReadOnlySpan<byte> key) =>
+        Encrypt(Encoding.UTF8.GetBytes(plaintext), key);
+
+    /// <summary>Encrypts the bytes and clears them.</summary>
+    public static byte[] Encrypt(byte[] plainBytes, ReadOnlySpan<byte> key)
     {
         ValidateKey(key);
-        byte[] plainBytes = Encoding.UTF8.GetBytes(plaintext);
         byte[] nonce = RandomNumberGenerator.GetBytes(NonceSize);
         byte[] cipher = new byte[plainBytes.Length];
         byte[] tag = new byte[TagSize];

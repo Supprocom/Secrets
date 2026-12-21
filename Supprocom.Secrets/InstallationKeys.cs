@@ -12,9 +12,10 @@ namespace Supprocom.Secrets;
 internal sealed class InstallationKeys(
     SupprocomSecretFileOptions options,
     string environmentDirectory,
-    Action<string> warn)
+    Action<SupprocomSecretsNotice> warn)
 {
     internal const string Variable = "SUPPROCOM_SECRETS_KEY";
+    internal const string PlainFileLine = "options.File.Protection = SecretFileProtection.None;";
 
     private string OldPath => Path.Combine(environmentDirectory, ".installation.key");
 
@@ -77,6 +78,14 @@ internal sealed class InstallationKeys(
             $"'{path}' is encrypted, and its key isn't available to this account.");
     }
 
+    /// <summary>Where a key is, in words for a message.</summary>
+    public string Describe(byte[] key) =>
+        options.InstallationKeyStore is not null ? "in the app's own key store"
+        : KeyFromVariable() is not null ? $"in the {Variable} variable"
+        : options.InstallationKeyPath is { } path ? $"'{path}'"
+        : HasOldKey && !CanRetireOldKey ? $"'{OldPath}'"
+        : $"'{Path.Combine(OwnDirectory(), $"{EnvValueCipher.KeyId(key)}.key")}'";
+
     /// <summary>Whether the key that 0.1.x kept beside the file is still there and can go.</summary>
     public bool MustRetireOldKey => HasOldKey && CanRetireOldKey;
 
@@ -85,12 +94,16 @@ internal sealed class InstallationKeys(
     {
         if (HasOldKey && !CanRetireOldKey)
         {
-            warn($"'{OldPath}' belongs to another account, so it wasn't moved. Until that account starts the app, a copy of this folder can be read.");
+            warn(new SupprocomSecretsNotice("OldKeyNotMoved", $"'{OldPath}' belongs to another account, so it wasn't moved. Until that account starts the app, a copy of this folder can be read."));
+        }
+        else if (HasOldKey)
+        {
+            warn(new SupprocomSecretsNotice("OldKeyNotMoved", $"The key '{OldPath}' can't be moved, because this account can't write to its folder. A copy of the folder can be read while it's there."));
         }
         else if (options.InstallationKeyStore is null && KeyFromVariable() is null &&
                  options.InstallationKeyPath is { } path && Path.GetDirectoryName(Path.GetFullPath(path)) == environmentDirectory)
         {
-            warn($"InstallationKeyPath '{path}' is in the folder it protects, so a copy of the folder can be read.");
+            warn(new SupprocomSecretsNotice("KeyInProtectedFolder", $"InstallationKeyPath '{path}' is in the folder it protects, so a copy of the folder can be read."));
         }
     }
 
@@ -106,8 +119,10 @@ internal sealed class InstallationKeys(
 
         string own = OwnDirectory();
         byte[] key = await FileInstallationKeyStore.CreateInDirectoryAsync(own, cancellationToken).ConfigureAwait(false);
-        warn($"Created the key '{Path.Combine(own, $"{EnvValueCipher.KeyId(key)}.key")}'. Without it, the values in '{environmentDirectory}' can't be read. " +
-             $"IF THIS IS A CONTAINER, the key is lost with it: set {Variable}, or InstallationKeyPath to a mounted file.");
+        warn(new SupprocomSecretsNotice(
+            "KeyCreated",
+            $"Created the key '{Path.Combine(own, $"{EnvValueCipher.KeyId(key)}.key")}'. Without it, the values in '{environmentDirectory}' can't be read. " +
+            $"IF THIS IS A CONTAINER, the key is lost with it: set {Variable}, or InstallationKeyPath to a mounted file."));
         return key;
     }
 
@@ -175,14 +190,11 @@ internal sealed class InstallationKeys(
 
             string text = Encoding.UTF8.GetString(content);
             string oldId = EnvValueCipher.KeyId(old);
-            KeyValuePair<string, string?>[] changes =
-            [
-                .. SecretDocumentParser.Parse(text, path).Values
-                    .Where(item => EnvValueCipher.IsEncrypted(item.Value) && EnvValueCipher.KeyIdOf(item.Key, item.Value) == oldId)
-                    .Select(item => new KeyValuePair<string, string?>(
-                        item.Key, EnvValueCipher.Encrypt(item.Key, EnvValueCipher.Decrypt(item.Key, item.Value, old), key)))
-            ];
-            return changes.Length == 0 ? null : Encoding.UTF8.GetBytes(SecretDocumentEditor.Apply(text, path, changes));
+            string changed = SecretDocumentEditor.Transform(text, path, (name, value) =>
+                EnvValueCipher.IsEncrypted(value) && EnvValueCipher.KeyIdOf(name, value) == oldId
+                    ? EnvValueCipher.Encrypt(name, EnvValueCipher.Decrypt(name, value, old), key)
+                    : null);
+            return changed == text ? null : Encoding.UTF8.GetBytes(changed);
         }
         catch (SupprocomSecretsException)
         {
@@ -243,7 +255,7 @@ internal sealed class InstallationKeys(
 
     private static string OwnDirectory() => OwnDirectoryOrNull() ?? throw new SupprocomSecretsException(
         "KeyLocationUnavailable",
-        $"There is no lasting place for a key: this is a container, or an account without a data folder. Set the {Variable} variable, or InstallationKeyPath to a mounted file.");
+        $"There is no lasting place for a key: this is a container, or an account without a data folder. Set the {Variable} variable, or InstallationKeyPath to a mounted file, or keep a plain file with {PlainFileLine}.");
 
     private static byte[]? KeyFromVariable()
     {

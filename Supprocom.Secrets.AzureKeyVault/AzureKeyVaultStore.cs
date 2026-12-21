@@ -1,0 +1,102 @@
+using System.Collections.Concurrent;
+using System.Net.Sockets;
+using System.Text.RegularExpressions;
+using Azure;
+using Azure.Identity;
+using Azure.Security.KeyVault.Secrets;
+
+namespace Supprocom.Secrets.AzureKeyVault;
+
+/// <summary>The secrets of one vault, under the names the app uses.</summary>
+internal sealed partial class AzureKeyVaultStore(SecretClient client, int parallelRequests) : ISecretStore
+{
+    /// <summary>Loads every enabled secret. A secret that can't be read fails the whole load.</summary>
+    public async Task<IReadOnlyDictionary<string, string>> LoadAsync(CancellationToken cancellationToken = default)
+    {
+        var names = new List<string>();
+        await RunAsync(null, async () =>
+        {
+            await foreach (SecretProperties secret in client.GetPropertiesOfSecretsAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (secret.Enabled != false)
+                    names.Add(secret.Name);
+            }
+        }).ConfigureAwait(false);
+
+        var settings = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var options = new ParallelOptions { MaxDegreeOfParallelism = parallelRequests, CancellationToken = cancellationToken };
+        await Parallel.ForEachAsync(names, options, async (name, token) =>
+            await RunAsync(name, async () =>
+            {
+                KeyVaultSecret secret = await client.GetSecretAsync(name, cancellationToken: token).ConfigureAwait(false);
+                settings[VaultNames.ToKey(name)] = secret.Value;
+            }).ConfigureAwait(false)).ConfigureAwait(false);
+        return settings;
+    }
+
+    public Task SetAsync(string key, string value, CancellationToken cancellationToken = default)
+    {
+        string name = VaultNames.ToVault(key);
+        return RunAsync(name, () => client.SetSecretAsync(name, value, cancellationToken));
+    }
+
+    public Task DeleteAsync(string key, CancellationToken cancellationToken = default)
+    {
+        string name = VaultNames.ToVault(key);
+        return RunAsync(name, () => client.StartDeleteSecretAsync(name, cancellationToken));
+    }
+
+    /// <summary>Runs one request and names the cause when it fails. The service's own text isn't passed on.</summary>
+    private static async Task RunAsync(string? secret, Func<Task> request)
+    {
+        string what = secret is null ? "listing the secrets" : $"the secret '{secret}'";
+        try
+        {
+            await request().ConfigureAwait(false);
+        }
+        catch (AuthenticationFailedException exception)
+        {
+            string code = EntraError().Match(exception.Message) is { Success: true } match ? $" ({match.Value})" : "";
+            throw new SecretStoreException(
+                SecretStoreFailure.SignInFailed, $"no Azure sign-in worked on this machine{code}.", exception);
+        }
+        catch (RequestFailedException exception)
+        {
+            throw Explain(exception, secret, what);
+        }
+        catch (AggregateException exception) when (exception.InnerExceptions.OfType<RequestFailedException>().FirstOrDefault() is { } last)
+        {
+            throw Explain(last, secret, what); // The client gave up after its retries.
+        }
+    }
+
+    private static SecretStoreException Explain(RequestFailedException exception, string? secret, string what)
+    {
+        string answer = $"{exception.Status}{(exception.ErrorCode is { } code ? $" {code}" : "")}";
+        return exception.Status switch
+        {
+            0 when HasUnknownHost(exception) =>
+                new(SecretStoreFailure.NotFound, "there is no vault with this name, or this machine can't look it up.", exception),
+            0 => new(SecretStoreFailure.Unreachable, "the vault didn't answer.", exception),
+            401 => new(SecretStoreFailure.SignInFailed, $"the vault didn't accept the sign-in ({answer}).", exception),
+            403 => new(SecretStoreFailure.AccessDenied, $"the signed-in account has no access to {what} ({answer}).", exception),
+            404 when secret is not null => new(SecretStoreFailure.NotFound, $"there is no secret '{secret}' in the vault.", exception),
+            404 => new(SecretStoreFailure.NotFound, $"there is no vault at this address ({answer}).", exception),
+            _ => new(SecretStoreFailure.RequestFailed, $"{what} failed ({answer}).", exception)
+        };
+    }
+
+    private static bool HasUnknownHost(Exception? exception)
+    {
+        for (; exception is not null; exception = exception.InnerException)
+        {
+            if (exception is SocketException { SocketErrorCode: SocketError.HostNotFound or SocketError.NoData })
+                return true;
+        }
+
+        return false;
+    }
+
+    [GeneratedRegex(@"AADSTS\d+")]
+    private static partial Regex EntraError();
+}
