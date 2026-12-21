@@ -76,7 +76,7 @@ public sealed class SupprocomSecretDocument
 
     private static void RejectReservedDirectives(ParsedSecretDocument document)
     {
-        if (document.SourceDirective is not null || document.HasLocalOptions)
+        if (document.SourceDirective is not null || document.OldBlock is not null)
         {
             throw new SupprocomSecretsException(
                 "DetachedStructuredEditingUnsupported",

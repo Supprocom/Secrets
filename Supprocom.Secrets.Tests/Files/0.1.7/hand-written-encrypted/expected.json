@@ -1,0 +1,10 @@
+{
+  "Api:Key": "a\u002Bb\nc",
+  "Dollar": "pa$$word",
+  "Empty": "",
+  "Hash": "abc#def",
+  "Mail:Password": "made-up=x",
+  "Noted": "abc # note",
+  "Path": "C:\\new\\temp",
+  "Quoted": "\u0027abc\u0027"
+}

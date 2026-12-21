@@ -1,7 +1,5 @@
-using System.Globalization;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 
 namespace Supprocom.Secrets;
 
@@ -19,21 +17,21 @@ internal sealed class ParsedSecretDocument
 
     public Dictionary<string, string> Values { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-    public Dictionary<string, (int First, int Last)> Spans { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, EnvValue> Spans { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-    public Dictionary<string, string> LocalOptions { get; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>The settings of a SUPPROCOM_LOCAL_OPTIONS block, which only files from 0.1.x contain.</summary>
+    public Dictionary<string, string>? OldBlock { get; set; }
 
-    public bool HasLocalOptions { get; set; }
-
-    public JsonElement? LocalOptionsElement { get; set; }
-
-    public JsonNode? LocalOptionsNode { get; set; }
+    public (int First, int Last) OldBlockLines { get; set; }
 
     public string? SourceDirective { get; set; }
 }
 
 internal static class SecretDocumentParser
 {
+    internal const string SourceKey = "SUPPROCOM_SECRET_SOURCE";
+    internal const string OldBlockKey = "SUPPROCOM_LOCAL_OPTIONS";
+
     private static readonly JsonDocumentOptions JsonOptions = new()
     {
         CommentHandling = JsonCommentHandling.Skip,
@@ -48,25 +46,21 @@ internal static class SecretDocumentParser
         MaxDepth = 128
     };
 
-    public static ParsedSecretDocument Parse(string text, string path)
+    public static ParsedSecretDocument Parse(string text, string path, bool legacy = false)
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(path);
 
-        string normalized = NormalizeNewlines(text);
-        string[] lines = normalized.TrimStart('\uFEFF').Split('\n');
+        string[] lines = SplitLines(text);
         var result = new ParsedSecretDocument(path, text);
 
         for (int index = 0; index < lines.Length; index++)
         {
             string line = lines[index];
-            string trimmed = line.Trim();
-
-            if (trimmed.Length == 0 || trimmed.StartsWith('#'))
+            int start = line.Length - line.TrimStart().Length;
+            if (start == line.Length || line[start] == '#')
                 continue;
 
-            int firstLine = index;
-            int start = line.Length - line.TrimStart().Length;
             if (line.AsSpan(start).StartsWith("export", StringComparison.Ordinal) &&
                 start + 6 < line.Length && line[start + 6] is ' ' or '\t')
             {
@@ -79,59 +73,44 @@ internal static class SecretDocumentParser
 
             string key = line[start..equalsIndex].Trim();
             ValidateKey(key, path, index);
-            string value = line[(equalsIndex + 1)..];
 
-            if (key.Equals("SUPPROCOM_LOCAL_OPTIONS", StringComparison.OrdinalIgnoreCase))
+            if (key.Equals(OldBlockKey, StringComparison.OrdinalIgnoreCase))
             {
-                if (result.HasLocalOptions)
-                    throw Error(
-                        "DuplicateLocalOptions",
-                        $"Duplicate SUPPROCOM_LOCAL_OPTIONS assignment in '{path}' at line {index + 1}.");
+                if (result.OldBlock is not null)
+                    throw EnvGrammar.Error("DuplicateLocalOptions", path, index, $"{OldBlockKey} is already set.");
 
-                LocalOptionsRead local = ReadLocalOptions(value, lines, index, path);
-                result.LocalOptions.Clear();
-                foreach (KeyValuePair<string, string> item in FlattenJsonObject(
-                             local.Json,
-                             path,
-                             "SUPPROCOM_LOCAL_OPTIONS"))
-                {
-                    result.LocalOptions.Add(item.Key, item.Value);
-                }
-
-                result.LocalOptionsElement = local.Element;
-                result.LocalOptionsNode = local.Node;
-                result.HasLocalOptions = true;
-                index = local.FinalLine;
+                LocalOptionsRead block = ReadLocalOptions(line[(equalsIndex + 1)..], lines, index, path);
+                result.OldBlock = FlattenJsonObject(block.Json, path, OldBlockKey);
+                result.OldBlockLines = (index, block.FinalLine);
+                index = block.FinalLine;
                 continue;
             }
 
-            if (key.Equals("SUPPROCOM_SECRET_SOURCE", StringComparison.OrdinalIgnoreCase))
+            EnvValue value = legacy
+                ? EnvGrammar.ReadLegacyValue(lines, index, equalsIndex + 1, path)
+                : EnvGrammar.ReadValue(lines, index, equalsIndex + 1, path);
+            index = value.LastLine;
+
+            if (key.Equals(SourceKey, StringComparison.OrdinalIgnoreCase))
             {
                 if (result.SourceDirective is not null)
-                    throw Error(
-                        "DuplicateSecretSource",
-                        $"Duplicate SUPPROCOM_SECRET_SOURCE assignment in '{path}' at line {index + 1}.");
+                    throw EnvGrammar.Error("DuplicateSecretSource", path, value.FirstLine, $"{SourceKey} is already set.");
+                if (value.Text.Length == 0)
+                    throw EnvGrammar.Error("EmptySecretSource", path, value.FirstLine, $"{SourceKey} is empty.");
 
-                string source = EnvGrammar.ReadValue(lines, ref index, equalsIndex + 1, path);
-                if (source.Length == 0)
-                    throw Error(
-                        "EmptySecretSource",
-                        $"SUPPROCOM_SECRET_SOURCE is empty in '{path}' at line {index + 1}.");
-
-                result.SourceDirective = source;
+                result.SourceDirective = value.Text;
                 continue;
             }
 
             string configurationKey = NormalizeConfigurationKey(key);
-            string scalar = EnvGrammar.ReadValue(lines, ref index, equalsIndex + 1, path);
-            if (!result.Values.TryAdd(configurationKey, scalar))
+            if (!result.Values.TryAdd(configurationKey, value.Text))
             {
                 throw EnvGrammar.Error(
-                    "DuplicateDotenvKey", path, firstLine,
-                    $"'{key}' is already set on line {result.Spans[configurationKey].First + 1}.");
+                    "DuplicateDotenvKey", path, value.FirstLine,
+                    $"'{key}' is already set on line {result.Spans[configurationKey].FirstLine + 1}.");
             }
 
-            result.Spans.Add(configurationKey, (firstLine, index));
+            result.Spans.Add(configurationKey, value);
         }
 
         return result;
@@ -162,15 +141,6 @@ internal static class SecretDocumentParser
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         FlattenObject(element, prefix: null, values, path, context);
         return values;
-    }
-
-    internal static Dictionary<string, string> FlattenJsonNode(
-        JsonNode node,
-        string path,
-        string context)
-    {
-        ArgumentNullException.ThrowIfNull(node);
-        return FlattenJsonObject(node.ToJsonString(), path, context);
     }
 
     public static bool TryParseJsonObject(
@@ -208,18 +178,6 @@ internal static class SecretDocumentParser
             throw Error("InvalidJsonObject", $"{context} in '{path}' must be a JSON object.");
 
         return document.RootElement.Clone();
-    }
-
-    internal static JsonNode ParseJsonObjectNode(string json, string path, string context)
-    {
-        using JsonDocument document = ParseJsonDocument(json, path, context);
-        if (document.RootElement.ValueKind != JsonValueKind.Object)
-            throw Error("InvalidJsonObject", $"{context} in '{path}' must be a JSON object.");
-
-        return JsonNode.Parse(
-                   document.RootElement.GetRawText(),
-                   documentOptions: JsonOptions)
-               ?? new JsonObject();
     }
 
     private static LocalOptionsRead ReadLocalOptions(
@@ -309,21 +267,7 @@ internal static class SecretDocumentParser
         string suffix = Encoding.UTF8.GetString(bytes.AsSpan(checked((int)consumed)));
         ValidateLocalOptionsSuffix(suffix, path, startLine);
 
-        JsonElement element;
-        try
-        {
-            element = ParseJsonObjectElement(json, path, "SUPPROCOM_LOCAL_OPTIONS");
-        }
-        catch (SupprocomSecretsException exception)
-        {
-            throw WithLine(exception, startLine + 1);
-        }
-
-        return new LocalOptionsRead(
-            json,
-            element,
-            JsonNode.Parse(json, documentOptions: JsonOptions) ?? new JsonObject(),
-            startLine + CountNewlines(json));
+        return new LocalOptionsRead(json, startLine + json.Count(character => character == '\n'));
     }
 
     private static void ValidateLocalOptionsSuffix(string suffix, string path, int startLine)
@@ -368,10 +312,13 @@ internal static class SecretDocumentParser
         }
     }
 
+    internal static bool IsValidKey(string key) =>
+        key.Length != 0 && key.All(character => char.IsAsciiLetterOrDigit(character) || character is '_' or '.' or '-');
+
     private static void ValidateKey(string key, string path, int line)
     {
         // The rejected text may be part of a secret (a wrapped key, a pasted token), so it is never printed.
-        if (key.Any(character => !char.IsAsciiLetterOrDigit(character) && character is not ('_' or '.' or '-')))
+        if (!IsValidKey(key))
         {
             throw EnvGrammar.Error(
                 "InvalidDotenvKey", path, line, "A name may contain only ASCII letters, digits, '_', '.' and '-'.");
@@ -478,18 +425,8 @@ internal static class SecretDocumentParser
         return Error(code, $"{context} in '{path}' is invalid at line {line}, column {column}.");
     }
 
-    private static SupprocomSecretsException WithLine(SupprocomSecretsException exception, int line)
-    {
-        if (!exception.Message.Contains("line", StringComparison.OrdinalIgnoreCase))
-            return Error(exception.Code, $"{exception.Message} At line {line}.");
-
-        return exception;
-    }
-
-    private static int CountNewlines(string value) => value.Count(character => character == '\n');
-
-    private static int CountNewlines(string value, int start, int length) =>
-        value.AsSpan(start, length).Count('\n');
+    /// <summary>The lines of a document, without its byte-order mark, whatever its line endings are.</summary>
+    internal static string[] SplitLines(string text) => NormalizeNewlines(text).TrimStart('\uFEFF').Split('\n');
 
     private static string NormalizeNewlines(string text) =>
         text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
@@ -501,15 +438,11 @@ internal static class SecretDocumentParser
         key.Replace("__", ":", StringComparison.Ordinal);
 
     internal static bool IsReservedConfigurationKey(string key) =>
-        key.Equals("SUPPROCOM_SECRET_SOURCE", StringComparison.OrdinalIgnoreCase) ||
-        key.Equals("SUPPROCOM_LOCAL_OPTIONS", StringComparison.OrdinalIgnoreCase);
+        key.Equals(SourceKey, StringComparison.OrdinalIgnoreCase) ||
+        key.Equals(OldBlockKey, StringComparison.OrdinalIgnoreCase);
 
     private static SupprocomSecretsException Error(string code, string message) =>
         new(code, message);
 
-    private readonly record struct LocalOptionsRead(
-        string Json,
-        JsonElement Element,
-        JsonNode Node,
-        int FinalLine);
+    private readonly record struct LocalOptionsRead(string Json, int FinalLine);
 }

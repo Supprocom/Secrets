@@ -1,8 +1,6 @@
-using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json.Nodes;
 
 namespace Supprocom.Secrets;
 
@@ -39,7 +37,7 @@ public sealed class SupprocomSecretFileStore :
         {
             throw new SupprocomSecretsException(
                 "ExternalProviderPointer",
-                "The local file contains SUPPROCOM_SECRET_SOURCE and is not itself the selected secret store.");
+                "The local file contains SUPPROCOM_SECRET_SOURCE, so it doesn't hold all settings. Read them from IConfiguration, or read this file with ReadDocumentAsync.");
         }
 
         return new ReadOnlyDictionary<string, string>(
@@ -53,13 +51,13 @@ public sealed class SupprocomSecretFileStore :
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
         ArgumentNullException.ThrowIfNull(value);
-        await _runtime.MutateAsync(key, value, delete: false, cancellationToken).ConfigureAwait(false);
+        await _runtime.MutateAsync(key, value, cancellationToken).ConfigureAwait(false);
     }
 
     public Task DeleteAsync(string key, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
-        return _runtime.MutateAsync(key, value: null, delete: true, cancellationToken);
+        return _runtime.MutateAsync(key, value: null, cancellationToken);
     }
 
     public Task<string> ReadDocumentAsync(CancellationToken cancellationToken = default) =>
@@ -93,123 +91,87 @@ public sealed class SupprocomSecretFileStore :
         target.Import = source.Import;
         target.DevelopmentComposition = source.DevelopmentComposition;
         target.Recovery = source.Recovery;
-        target.Protection = source.Protection;
+        target.ChosenProtection = source.ChosenProtection;
+        target.Optional = source.Optional;
+        target.LockTimeout = source.LockTimeout;
+        target.LockRetryDelay = source.LockRetryDelay;
         target.InstallationKeyPath = source.InstallationKeyPath;
         target.InstallationKeyStore = source.InstallationKeyStore;
     }
 }
 
+/// <summary>Reads and changes the files of one environment folder.</summary>
 internal sealed class SecretFileRuntime
 {
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> WriterLocks =
-        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-
     internal static Func<CancellationToken, Task>? ImportPreservationBeforeInstallHook { get; set; }
 
     internal static Func<CancellationToken, Task>? UnprotectBeforeInstallHook { get; set; }
 
     private readonly SupprocomSecretsOptions _options;
     private readonly SupprocomSecretFileOptions _fileOptions;
+    private readonly InstallationKeys _keys;
 
     public SecretFileRuntime(SupprocomSecretsOptions options)
     {
         _options = options;
         _fileOptions = options.File;
+        _keys = new InstallationKeys(_fileOptions, DirectoryPath, options.Warning);
     }
 
     public string DirectoryPath => Path.GetFullPath(
         _fileOptions.Directory ?? Path.Combine(AppContext.BaseDirectory, "Environment"));
 
+    private string ActivePath => Path.Combine(DirectoryPath, _fileOptions.ActiveName);
+
+    private bool IsProtected =>
+        (_fileOptions.ChosenProtection ?? DefaultProtection) == SecretFileProtection.InstallationBoundAesGcm;
+
+    /// <summary>What applies when the app didn't choose.</summary>
+    private static SecretFileProtection DefaultProtection => SecretFileProtection.None;
+
     public async Task<FileLoadResult> LoadAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidateFileNames();
-        Directory.CreateDirectory(DirectoryPath);
         DevelopmentSelection? development = SelectDevelopment();
 
-        var files = new List<PhysicalFile>();
-        if (development.HasValue && development.Value.Composition == SecretFileComposition.Replace)
-        {
-            files.Add(await LoadPhysicalAsync(
-                    development.Value.Name,
-                    development.Value.TemplateName,
-                    cancellationToken)
-                .ConfigureAwait(false));
-        }
-        else
-        {
-            PhysicalFile baseFile = await LoadPhysicalAsync(
-                    _fileOptions.ActiveName,
-                    _fileOptions.TemplateName,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            files.Add(baseFile);
-            if (development.HasValue)
-            {
-                files.Add(await LoadPhysicalAsync(
-                        development.Value.Name,
-                        development.Value.TemplateName,
-                        cancellationToken)
-                    .ConfigureAwait(false));
-            }
-        }
+        var names = new List<(string Name, string Template)>();
+        if (development is not { Composition: SecretFileComposition.Replace })
+            names.Add((_fileOptions.ActiveName, _fileOptions.TemplateName));
+        if (development is { } selected)
+            names.Add((selected.Name, selected.TemplateName));
 
         string? source = null;
+        bool anyFile = false;
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (PhysicalFile file in files)
+        foreach ((string name, string template) in names)
         {
-            if (file.Document.SourceDirective is not null)
+            OpenedFile file = await LoadFileAsync(name, template, cancellationToken).ConfigureAwait(false);
+            anyFile |= file.Exists;
+            if (file.Document.SourceDirective is { } directive)
             {
                 if (source is not null)
                 {
                     throw new SupprocomSecretsException(
                         "DuplicateSecretSource",
-                        $"SUPPROCOM_SECRET_SOURCE is declared more than once across the composed files.");
+                        "SUPPROCOM_SECRET_SOURCE is declared more than once across the composed files.");
                 }
 
-                source = file.Document.SourceDirective;
+                source = directive;
             }
 
-            foreach (KeyValuePair<string, string> item in file.Document.Values)
-                values[item.Key] = item.Value;
+            foreach ((string key, string value) in file.Document.Values)
+                values[key] = value;
         }
 
-        if (source is not null && values.Count != 0)
-        {
-            throw new SupprocomSecretsException(
-                "PointerFileContainsConfiguration",
-                "When SUPPROCOM_SECRET_SOURCE is selected, the composed dotenv files may contain only that directive, SUPPROCOM_LOCAL_OPTIONS, comments, and blank lines.");
-        }
-
-        var localOptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (PhysicalFile file in files)
-        {
-            foreach (KeyValuePair<string, string> item in file.Document.LocalOptions)
-                localOptions[item.Key] = item.Value;
-        }
-
-        foreach (KeyValuePair<string, string> item in localOptions)
-            values[item.Key] = item.Value;
-
-        if (source is not null)
-            ValidateSourceDirective(source);
-
-        return new FileLoadResult(
-            values,
-            source,
-            localOptions,
-            files.Count == 0 ? null : files[^1].Document);
+        return new FileLoadResult(values, source, anyFile);
     }
 
     public async Task<string> ReadDocumentAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidateFileNames();
-        Directory.CreateDirectory(DirectoryPath);
-        PhysicalFile file = await LoadPhysicalAsync(
-                _fileOptions.ActiveName,
-                _fileOptions.TemplateName,
-                cancellationToken)
+        OpenedFile file = await LoadFileAsync(_fileOptions.ActiveName, _fileOptions.TemplateName, cancellationToken)
             .ConfigureAwait(false);
         return file.Document.RawText;
     }
@@ -219,522 +181,278 @@ internal sealed class SecretFileRuntime
         ArgumentNullException.ThrowIfNull(document);
         cancellationToken.ThrowIfCancellationRequested();
         ValidateFileNames();
-        Directory.CreateDirectory(DirectoryPath);
-        string activePath = Path.Combine(DirectoryPath, _fileOptions.ActiveName);
-        ParsedSecretDocument parsed = SecretDocumentParser.Parse(document, activePath);
-        ValidateDocumentSemantics(parsed);
-        SemaphoreSlim writerLock = GetWriterLock(activePath);
-        await writerLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            await WriteAtomicAsync(activePath, document, null, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            writerLock.Release();
-        }
+        document = SecretDocumentEditor.Modernize(document, ActivePath, legacy: false);
+        ValidateDocumentSemantics(SecretDocumentParser.Parse(document, ActivePath));
+        CreateDirectory();
+        using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        string? keyId = IsProtected && File.Exists(ActivePath)
+            ? KeyIdOf(await ReadFileAsync(ActivePath, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false))
+            : null;
+        await SaveAsync(ActivePath, document, OpenedFile.Missing(ActivePath) with { KeyId = keyId }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<SecretFileProtectionState> GetStateAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidateFileNames();
-        string activePath = Path.Combine(DirectoryPath, _fileOptions.ActiveName);
-        SemaphoreSlim writerLock = GetWriterLock(activePath);
-        await writerLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (!File.Exists(activePath))
-                return SecretFileProtectionState.Missing;
-
-            byte[] bytes;
-            try
-            {
-                bytes = await File.ReadAllBytesAsync(activePath, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception exception) when (
-                exception is IOException or UnauthorizedAccessException or InvalidOperationException)
-            {
-                throw new SupprocomSecretsException(
-                    "ProtectionFileReadFailed",
-                    $"Unable to read the protection state of active file '{activePath}'.",
-                    exception);
-            }
-
-            try
-            {
-                return ClassifyProtectionState(bytes, activePath);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(bytes);
-            }
-        }
-        finally
-        {
-            writerLock.Release();
-        }
+        using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        return File.Exists(ActivePath)
+            ? Classify(await ReadFileAsync(ActivePath, "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false), ActivePath)
+            : SecretFileProtectionState.Missing;
     }
 
     public async Task UnprotectAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidateFileNames();
-        if (_fileOptions.Protection != SecretFileProtection.InstallationBoundAesGcm)
+        if (!IsProtected)
         {
             throw new SupprocomSecretsException(
                 "ProtectionConfigurationMismatch",
                 "Unprotect requires installation-bound AES-GCM protection to be configured.");
         }
 
-        string activePath = Path.Combine(DirectoryPath, _fileOptions.ActiveName);
-        SemaphoreSlim writerLock = GetWriterLock(activePath);
-        await writerLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        if (!File.Exists(ActivePath))
         {
-            if (!File.Exists(activePath))
-            {
-                throw new SupprocomSecretsException(
-                    "ProtectionFileMissing",
-                    $"Cannot unprotect active file '{activePath}' because it does not exist.");
-            }
-
-            byte[] envelope;
-            try
-            {
-                envelope = await File.ReadAllBytesAsync(activePath, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception exception) when (
-                exception is IOException or UnauthorizedAccessException or InvalidOperationException)
-            {
-                throw new SupprocomSecretsException(
-                    "ProtectionFileReadFailed",
-                    $"Unable to read active file '{activePath}' for unprotect.",
-                    exception);
-            }
-
-            try
-            {
-                SecretFileProtectionState state = ClassifyProtectionState(envelope, activePath);
-                if (state == SecretFileProtectionState.Plaintext)
-                {
-                    throw new SupprocomSecretsException(
-                        "ProtectionFileAlreadyPlaintext",
-                        $"Active file '{activePath}' is already plaintext.");
-                }
-
-                byte[] key = await GetExistingInstallationKeyAsync(cancellationToken).ConfigureAwait(false);
-                string plaintext;
-                try
-                {
-                    plaintext = SecretFileProtectionCodec.Decrypt(envelope, key, activePath);
-                }
-                finally
-                {
-                    CryptographicOperations.ZeroMemory(key);
-                }
-
-                await WritePlaintextAtomicAsync(activePath, plaintext, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(envelope);
-            }
+            throw new SupprocomSecretsException(
+                "ProtectionFileMissing",
+                $"Cannot unprotect active file '{ActivePath}' because it does not exist.");
         }
-        finally
+
+        byte[] content = await ReadFileAsync(ActivePath, "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false);
+        if (Classify(content, ActivePath) == SecretFileProtectionState.Plaintext && KeyIdOf(content) is null)
         {
-            writerLock.Release();
+            throw new SupprocomSecretsException(
+                "ProtectionFileAlreadyPlaintext",
+                $"Active file '{ActivePath}' is already plaintext.");
         }
+
+        string text = SecretFileProtectionCodec.IsEnvelope(content)
+            ? await OpenOldTextAsync(content, cancellationToken).ConfigureAwait(false)
+            : (await OpenAsync(content, ActivePath, cancellationToken).ConfigureAwait(false)).Document.RawText;
+        await InstallAsync(
+                ActivePath,
+                Encoding.UTF8.GetBytes(text),
+                keep: null,
+                UnprotectBeforeInstallHook,
+                "ProtectionUnprotectWriteFailed",
+                cancellationToken)
+            .ConfigureAwait(false);
     }
 
-    public async Task MutateAsync(
-        string key,
-        string? value,
-        bool delete,
-        CancellationToken cancellationToken)
+    /// <summary>The settings of a file from 0.1.x, or its exact text when it isn't a .env, such as JSON.</summary>
+    private async Task<string> OpenOldTextAsync(byte[] content, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        ValidateFileNames();
-        string normalizedKey = NormalizeMutationKey(key);
-        Directory.CreateDirectory(DirectoryPath);
-        string activePath = Path.Combine(DirectoryPath, _fileOptions.ActiveName);
-        SemaphoreSlim writerLock = GetWriterLock(activePath);
-        await writerLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        string text = await _keys.OpenOldFileAsync(content, ActivePath, cancellationToken).ConfigureAwait(false);
         try
         {
-            PhysicalFile physical = await LoadPhysicalCoreAsync(
-                    _fileOptions.ActiveName,
-                    _fileOptions.TemplateName,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            ParsedSecretDocument document = physical.Document;
-
-            if (document.SourceDirective is not null)
-            {
-                throw new SupprocomSecretsException(
-                    "ExternalProviderPointer",
-                    "The pointer file cannot be mutated through the built-in local store.");
-            }
-
-            bool isLocal = document.LocalOptions.ContainsKey(normalizedKey);
-            if (isLocal)
-            {
-                JsonNode local = document.LocalOptionsNode
-                    ?? throw new SupprocomSecretsException(
-                        "InvalidLocalOptions",
-                        "The local-options document structure is unavailable for mutation.");
-                if (!MutateLocalNode(local, normalizedKey, value, delete))
-                {
-                    throw new SupprocomSecretsException(
-                        "InvalidLocalOptions",
-                        "The local-options document structure does not match its flattened configuration paths.");
-                }
-
-                document.LocalOptions.Clear();
-                foreach (KeyValuePair<string, string> item in SecretDocumentParser.FlattenJsonNode(
-                             local,
-                             activePath,
-                             "SUPPROCOM_LOCAL_OPTIONS"))
-                {
-                    document.LocalOptions[item.Key] = item.Value;
-                }
-
-                document.HasLocalOptions = local is JsonObject localObject && localObject.Count != 0;
-            }
-            else
-            {
-                if (delete)
-                    document.Values.Remove(normalizedKey);
-                else
-                    document.Values[normalizedKey] = value!;
-            }
-
-            string serialized = isLocal
-                ? SecretDocumentSerializer.Serialize(document)
-                : SecretDocumentEditor.Set(document.RawText, activePath, normalizedKey, delete ? null : value);
-            ParsedSecretDocument validated = SecretDocumentParser.Parse(serialized, activePath);
-            ValidateDocumentSemantics(validated);
-            await WriteAtomicAsync(activePath, serialized, null, cancellationToken).ConfigureAwait(false);
+            return SecretDocumentEditor.Modernize(text, ActivePath, legacy: true);
         }
-        finally
+        catch (SupprocomSecretsException)
         {
-            writerLock.Release();
+            return text;
         }
     }
 
-    public async Task UpdateDocumentAsync(
+    public Task MutateAsync(string key, string? value, CancellationToken cancellationToken)
+    {
+        string name = NormalizeMutationKey(key);
+        return ChangeAsync(
+            document => SecretDocumentEditor.Set(document.RawText, ActivePath, name, value),
+            cancellationToken);
+    }
+
+    public Task UpdateDocumentAsync(
         Func<IReadOnlyList<SupprocomSecretSetting>, IReadOnlyList<SupprocomSecretSetting>> update,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(update);
-        cancellationToken.ThrowIfCancellationRequested();
-        ValidateFileNames();
-        Directory.CreateDirectory(DirectoryPath);
-
-        string activePath = Path.Combine(DirectoryPath, _fileOptions.ActiveName);
-        SemaphoreSlim writerLock = GetWriterLock(activePath);
-        await writerLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-
-        byte[] originalBytes = Array.Empty<byte>();
-        bool originalExists = false;
-        FilePermissionSnapshot? originalPermissions = null;
-        try
-        {
-            originalExists = File.Exists(activePath);
-            if (originalExists)
+        return ChangeAsync(
+            document =>
             {
-                originalBytes = await ReadUpdateSnapshotAsync(
-                        activePath,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-                originalPermissions = FilePermissionSnapshot.Capture(activePath);
-            }
-
-            try
-            {
-                PhysicalFile physical = await LoadPhysicalCoreAsync(
-                        _fileOptions.ActiveName,
-                        _fileOptions.TemplateName,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-                ParsedSecretDocument document = physical.Document;
-
-                if (document.SourceDirective is not null)
-                {
-                    throw new SupprocomSecretsException(
-                        "ExternalProviderPointer",
-                        "The pointer file cannot be atomically updated through the built-in local store.");
-                }
-
-                if (document.HasLocalOptions)
-                {
-                    throw new SupprocomSecretsException(
-                        "LocalOptionsUpdateUnsupported",
-                        "Atomic structured updates cannot edit SUPPROCOM_LOCAL_OPTIONS documents.");
-                }
-
-                var snapshot = document.Values
-                    .Select(item => new SupprocomSecretSetting(item.Key, item.Value))
-                    .ToArray();
-                IReadOnlyList<SupprocomSecretSetting> transformed =
-                    update(Array.AsReadOnly(snapshot));
-                if (transformed is null)
-                {
-                    throw new SupprocomSecretsException(
+                SupprocomSecretSetting[] before =
+                    [.. document.Values.Select(item => new SupprocomSecretSetting(item.Key, item.Value))];
+                IReadOnlyList<SupprocomSecretSetting> after = update(Array.AsReadOnly(before))
+                    ?? throw new SupprocomSecretsException(
                         "DocumentUpdateResultMissing",
                         "The atomic document update callback returned no settings.");
-                }
-
-                string serialized = SecretDocumentSerializer.Serialize(
-                    transformed.Select(setting =>
-                        new KeyValuePair<string, string>(setting.Key, setting.Value)));
-                ParsedSecretDocument validated = SecretDocumentParser.Parse(serialized, activePath);
-                ValidateDocumentSemantics(validated);
-                cancellationToken.ThrowIfCancellationRequested();
-                await WriteAtomicAsync(activePath, serialized, null, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception exception)
-            {
-                try
-                {
-                    await RestoreUpdateSnapshotAsync(
-                            activePath,
-                            originalExists,
-                            originalBytes,
-                            originalPermissions)
-                        .ConfigureAwait(false);
-                }
-                catch (Exception rollbackException)
-                {
-                    throw new SupprocomSecretsException(
-                        "DocumentUpdateRollbackFailed",
-                        "Unable to restore the active file after an atomic document update failed.",
-                        new AggregateException(exception, rollbackException));
-                }
-
-                throw;
-            }
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(originalBytes);
-            writerLock.Release();
-        }
+                Dictionary<string, string> wanted = SecretDocumentSerializer.Normalize(
+                    after.Select(setting => new KeyValuePair<string, string>(setting.Key, setting.Value)));
+                var changes = document.Values.Keys
+                    .Where(name => !wanted.ContainsKey(name))
+                    .Select(name => new KeyValuePair<string, string?>(name, null))
+                    .Concat(wanted
+                        .Where(item => !document.Values.TryGetValue(item.Key, out string? old) || old != item.Value)
+                        .Select(item => new KeyValuePair<string, string?>(item.Key, item.Value)));
+                return SecretDocumentEditor.Apply(document.RawText, ActivePath, changes);
+            },
+            cancellationToken);
     }
 
-    private async Task<PhysicalFile> LoadPhysicalAsync(
-        string name,
-        string templateName,
-        CancellationToken cancellationToken)
-    {
-        string activePath = Path.Combine(DirectoryPath, name);
-        SemaphoreSlim writerLock = GetWriterLock(activePath);
-        await writerLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            return await LoadPhysicalCoreAsync(name, templateName, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            writerLock.Release();
-        }
-    }
-
-    private async Task<PhysicalFile> LoadPhysicalCoreAsync(
-        string name,
-        string templateName,
-        CancellationToken cancellationToken)
-    {
-        string activePath = Path.Combine(DirectoryPath, name);
-        string templatePath = Path.Combine(DirectoryPath, templateName);
-
-        if (!File.Exists(activePath) || new FileInfo(activePath).Length == 0)
-        {
-            if (!File.Exists(templatePath))
-                return new PhysicalFile(
-                    new ParsedSecretDocument(activePath, string.Empty),
-                    activePath);
-
-            return await CreateFromTemplateAsync(activePath, templatePath, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        byte[] originalBytes = await File.ReadAllBytesAsync(activePath, cancellationToken).ConfigureAwait(false);
-        string plaintext;
-        try
-        {
-            plaintext = await ReadPlaintextAsync(originalBytes, activePath, cancellationToken).ConfigureAwait(false);
-        }
-        catch (SupprocomSecretsException)
-        {
-            if (_fileOptions.Recovery != SecretFileRecovery.QuarantineAndRestoreTemplate)
-                throw;
-
-            return await RecoverAsync(activePath, templatePath, originalBytes, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        try
-        {
-            ParsedSecretDocument parsed = SecretDocumentParser.Parse(plaintext, activePath);
-            ValidateDocumentSemantics(parsed);
-            await EnsureProtectedAsync(activePath, originalBytes, plaintext, cancellationToken).ConfigureAwait(false);
-            return new PhysicalFile(parsed, activePath);
-        }
-        catch (SupprocomSecretsException parseException)
-        {
-            if (_fileOptions.Import != SecretFileImport.JsonWithCommentsOnce)
-            {
-                if (_fileOptions.Recovery != SecretFileRecovery.QuarantineAndRestoreTemplate)
-                    throw;
-
-                return await RecoverAsync(activePath, templatePath, originalBytes, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            if (SecretDocumentParser.TryParseJsonObject(plaintext, activePath, out _, out _))
-            {
-                ParsedSecretDocument imported = JsonWithCommentsImporter.Import(plaintext, activePath);
-                ValidateDocumentSemantics(imported);
-                string canonical = SecretDocumentSerializer.Serialize(imported);
-                ParsedSecretDocument reparsed = SecretDocumentParser.Parse(canonical, activePath);
-                ValidateDocumentSemantics(reparsed);
-                await PreserveOriginalAsync(activePath, originalBytes, cancellationToken).ConfigureAwait(false);
-                await WriteAtomicAsync(activePath, canonical, null, cancellationToken).ConfigureAwait(false);
-                return new PhysicalFile(reparsed, activePath);
-            }
-
-            if (_fileOptions.Recovery != SecretFileRecovery.QuarantineAndRestoreTemplate)
-                throw new SupprocomSecretsException(
-                    parseException.Code,
-                    parseException.Message,
-                    parseException);
-
-            return await RecoverAsync(activePath, templatePath, originalBytes, cancellationToken)
-                .ConfigureAwait(false);
-        }
-    }
-
-    private async Task<PhysicalFile> CreateFromTemplateAsync(
-        string activePath,
-        string templatePath,
-        CancellationToken cancellationToken)
-    {
-        byte[] templateBytes = await File.ReadAllBytesAsync(templatePath, cancellationToken).ConfigureAwait(false);
-        ParsedSecretDocument template = ValidateTemplate(templateBytes, templatePath);
-        await WriteAtomicAsync(activePath, template.RawText, templateBytes, cancellationToken).ConfigureAwait(false);
-        ParsedSecretDocument active = SecretDocumentParser.Parse(template.RawText, activePath);
-        return new PhysicalFile(active, activePath);
-    }
-
-    private async Task<PhysicalFile> RecoverAsync(
-        string activePath,
-        string templatePath,
-        byte[] originalBytes,
-        CancellationToken cancellationToken)
-    {
-        if (!File.Exists(templatePath))
-        {
-            throw new SupprocomSecretsException(
-                "RecoveryTemplateMissing",
-                $"Cannot recover '{activePath}' because template '{templatePath}' does not exist.");
-        }
-
-        byte[] templateBytes = await File.ReadAllBytesAsync(templatePath, cancellationToken).ConfigureAwait(false);
-        ParsedSecretDocument template = ValidateTemplate(templateBytes, templatePath);
-        FilePermissionSnapshot? permissions = FilePermissionSnapshot.Capture(activePath);
-        string? temporary = await PrepareAtomicFileAsync(
-                activePath,
-                template.RawText,
-                templateBytes,
-                cancellationToken,
-                permissions)
-            .ConfigureAwait(false);
-
-        string quarantinePath = CreateUniqueSibling(activePath, ".unreadable-");
-        bool quarantined = false;
-        try
-        {
-            File.Move(activePath, quarantinePath);
-            quarantined = true;
-        }
-        catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            DeleteTemporaryFile(temporary);
-            throw new SupprocomSecretsException(
-                "RecoveryQuarantineFailed",
-                $"Unable to quarantine unreadable active file '{activePath}'.",
-                exception);
-        }
-
-        try
-        {
-            File.Move(temporary!, activePath);
-            temporary = null;
-            ParsedSecretDocument restored = SecretDocumentParser.Parse(template.RawText, activePath);
-            return new PhysicalFile(restored, activePath);
-        }
-        catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            if (quarantined && !File.Exists(activePath) && File.Exists(quarantinePath))
-            {
-                try
-                {
-                    File.Move(quarantinePath, activePath);
-                }
-                catch (Exception rollbackException) when (
-                    rollbackException is IOException or UnauthorizedAccessException or ArgumentException or
-                    NotSupportedException)
-                {
-                    throw new SupprocomSecretsException(
-                        "RecoveryRollbackFailed",
-                        $"Unable to restore unreadable active file '{activePath}' after recovery failed.",
-                        rollbackException);
-                }
-            }
-
-            throw new SupprocomSecretsException(
-                "RecoveryReplacementFailed",
-                $"Unable to install the validated recovery file '{activePath}'.",
-                exception);
-        }
-        finally
-        {
-            DeleteTemporaryFile(temporary);
-        }
-    }
-
-    private async Task<string> ReadPlaintextAsync(
-        byte[] bytes,
-        string path,
-        CancellationToken cancellationToken)
+    /// <summary>Opens the active file, changes its text and saves it once, so a failure leaves the file untouched.</summary>
+    private async Task ChangeAsync(Func<ParsedSecretDocument, string> change, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (SecretFileProtectionCodec.IsEnvelope(bytes))
-        {
-            if (_fileOptions.Protection != SecretFileProtection.InstallationBoundAesGcm)
-            {
-                throw new SupprocomSecretsException(
-                    "ProtectedFileRequiresProtection",
-                    $"Active file '{path}' is protected and requires installation-bound AES-GCM configuration.");
-            }
+        ValidateFileNames();
+        CreateDirectory();
+        using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        OpenedFile file = await OpenOrTemplateAsync(ActivePath, _fileOptions.TemplateName, cancellationToken).ConfigureAwait(false);
+        string changed = change(file.Document);
+        cancellationToken.ThrowIfCancellationRequested();
+        await RefuseProviderKeysAsync(file.Document, SecretDocumentParser.Parse(changed, ActivePath), cancellationToken).ConfigureAwait(false);
+        await SaveAsync(ActivePath, changed, file, cancellationToken).ConfigureAwait(false);
+    }
 
-            byte[] key = await GetExistingInstallationKeyAsync(cancellationToken).ConfigureAwait(false);
+    private async Task<OpenedFile> LoadFileAsync(string name, string templateName, CancellationToken cancellationToken)
+    {
+        string path = Path.Combine(DirectoryPath, name);
+        using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        OpenedFile file = await OpenOrTemplateAsync(path, templateName, cancellationToken).ConfigureAwait(false);
+        if (file.NeedsSaving || (IsProtected && file.Exists && _keys.MustRetireOldKey))
+        {
             try
             {
-                return SecretFileProtectionCodec.Decrypt(bytes, key, path);
+                await SaveAsync(path, file.Document.RawText, file, cancellationToken).ConfigureAwait(false);
+            }
+            catch (SupprocomSecretsException exception) when (
+                file.CanStayAsItIs && exception.Code is "EnvFileWriteFailed" or "UpgradePreservationFailed" or "OldKeyNotRemoved")
+            {
+                _options.Warning(exception.Message);
+            }
+        }
+
+        if (IsProtected && file.Exists)
+            _keys.WarnAboutKeyInFolder();
+        return file;
+    }
+
+    /// <summary>
+    /// A setting that the provider has too would never be used, so saving it here is refused. The names come from the
+    /// app's own start, or from the provider when the configuration wasn't loaded with these options.
+    /// </summary>
+    private async Task RefuseProviderKeysAsync(ParsedSecretDocument before, ParsedSecretDocument after, CancellationToken cancellationToken)
+    {
+        string[] saved =
+        [
+            .. after.Values
+                .Where(item => !before.Values.TryGetValue(item.Key, out string? old) || old != item.Value)
+                .Select(item => item.Key)
+        ];
+        if (saved.Length == 0 || ProviderRuntime.SelectSource(_options, before.SourceDirective) is not { } source)
+            return;
+
+        IReadOnlySet<string> provided = _options.ProviderKeys ??
+            (await ProviderRuntime.LoadAsync(source, _options, [], cancellationToken).ConfigureAwait(false)).Keys
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (saved.FirstOrDefault(provided.Contains) is { } key)
+        {
+            throw new SupprocomSecretsException(
+                "KeyComesFromProvider",
+                $"'{key}' wasn't saved, because the app reads it from '{ProviderResolver.SafeLabel(source)}'. Change it there.");
+        }
+    }
+
+    private void CreateDirectory() => Guard("EnvDirectoryCreateFailed", DirectoryPath, () => Directory.CreateDirectory(DirectoryPath));
+
+    private Task<FileLock> EnterAsync(CancellationToken cancellationToken) =>
+        FileLock.EnterAsync(DirectoryPath, _fileOptions.LockTimeout, _fileOptions.LockRetryDelay, cancellationToken);
+
+    /// <summary>Reads a file, or its template when it's missing or empty. Nothing is written yet.</summary>
+    private async Task<OpenedFile> OpenOrTemplateAsync(string path, string templateName, CancellationToken cancellationToken)
+    {
+        string templatePath = Path.Combine(DirectoryPath, templateName);
+        var info = new FileInfo(path);
+        if (!info.Exists || info.Length == 0)
+        {
+            if (Directory.Exists(path))
+                throw new SupprocomSecretsException("EnvFileReadFailed", $"'{path}' is a folder, not a file.");
+            return File.Exists(templatePath)
+                ? new OpenedFile(await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false), true, NeedsSaving: true)
+                : OpenedFile.Missing(path) with { Exists = info.Exists };
+        }
+
+        byte[] content = await ReadFileAsync(path, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await OpenAsync(content, path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SupprocomSecretsException exception) when (
+            _fileOptions.Recovery == SecretFileRecovery.QuarantineAndRestoreTemplate &&
+            exception.Code is not ("InstallationKeyReadFailed" or "KeyLocationUnavailable"))
+        {
+            if (!File.Exists(templatePath))
+            {
+                throw new SupprocomSecretsException(
+                    "RecoveryTemplateMissing",
+                    $"Cannot recover '{path}' because template '{templatePath}' does not exist.",
+                    exception);
+            }
+
+            ParsedSecretDocument template = await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false);
+            return new OpenedFile(template, true, NeedsSaving: true)
+            {
+                Keep = new KeptOriginal(content, ".unreadable-", "RecoveryQuarantineFailed", $"{exception.Message} The settings were reset to the template.")
+            };
+        }
+    }
+
+    private async Task<OpenedFile> OpenAsync(byte[] content, string path, CancellationToken cancellationToken)
+    {
+        bool legacy = SecretFileProtectionCodec.IsEnvelope(content);
+        string text;
+        if (legacy)
+        {
+            RequireProtection(path);
+            text = await _keys.OpenOldFileAsync(content, path, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            text = DecodeText(content, path, "InvalidDocumentEncoding");
+        }
+
+        // The kept original is encrypted again, because its own key may be about to go.
+        KeptOriginal? keep = legacy
+            ? new KeptOriginal(Encoding.UTF8.GetBytes(text), ".pre-supprocom-upgrade-", "UpgradePreservationFailed", null)
+            : null;
+        string modern;
+        try
+        {
+            modern = SecretDocumentEditor.Modernize(text, path, legacy);
+        }
+        catch (SupprocomSecretsException) when (
+            _fileOptions.Import == SecretFileImport.JsonWithCommentsOnce &&
+            SecretDocumentParser.TryParseJsonObject(text, path, out _, out _))
+        {
+            modern = JsonWithCommentsImporter.Import(text, path);
+            keep = new KeptOriginal(Encoding.UTF8.GetBytes(text), ".pre-supprocom-import-", "ImportPreservationFailed", null);
+        }
+
+        ParsedSecretDocument stored = SecretDocumentParser.Parse(modern, path);
+        ValidateDocumentSemantics(stored);
+
+        var sealedValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        string? keyId = null;
+        foreach ((string name, string value) in stored.Values)
+        {
+            if (EnvValueCipher.IsEncrypted(value))
+            {
+                sealedValues[name] = value;
+                keyId ??= EnvValueCipher.KeyIdOf(name, value);
+            }
+        }
+
+        ParsedSecretDocument document = stored;
+        if (keyId is not null)
+        {
+            RequireProtection(path);
+            byte[] key = await _keys.ReadAsync(keyId, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                document = SecretDocumentParser.Parse(
+                    SecretDocumentEditor.Apply(modern, path, sealedValues.Select(item =>
+                        new KeyValuePair<string, string?>(item.Key, EnvValueCipher.Decrypt(item.Key, item.Value, key)))),
+                    path);
             }
             finally
             {
@@ -742,346 +460,248 @@ internal sealed class SecretFileRuntime
             }
         }
 
-        try
+        bool needsSaving = keep is not null || (IsProtected && sealedValues.Count != stored.Values.Count) || modern != text;
+        return new OpenedFile(document, true, needsSaving)
         {
-            return new UTF8Encoding(false, true).GetString(bytes);
-        }
-        catch (DecoderFallbackException exception)
+            SealedValues = sealedValues,
+            KeyId = keyId,
+            Keep = keep,
+            CanStayAsItIs = legacy || (keep is null && (!IsProtected || sealedValues.Count == stored.Values.Count))
+        };
+    }
+
+    private void RequireProtection(string path)
+    {
+        if (!IsProtected)
         {
             throw new SupprocomSecretsException(
-                "InvalidDocumentEncoding",
-                $"Active file '{path}' is not valid UTF-8.",
-                exception);
+                "ProtectedFileRequiresProtection",
+                $"Active file '{path}' is protected and requires installation-bound AES-GCM configuration.");
         }
     }
 
-    private static SecretFileProtectionState ClassifyProtectionState(byte[] bytes, string path)
+    /// <summary>Encrypts what has to be encrypted and swaps the new file in. Unchanged values keep their encrypted text.</summary>
+    private async Task SaveAsync(string path, string text, OpenedFile previous, CancellationToken cancellationToken)
     {
-        if (SecretFileProtectionCodec.IsEnvelope(bytes))
-            return SecretFileProtectionState.Protected;
+        ParsedSecretDocument document = SecretDocumentParser.Parse(text, path);
+        ValidateDocumentSemantics(document);
+        if (document.Values.FirstOrDefault(item => EnvValueCipher.IsEncrypted(item.Value)).Key is { } reserved)
+        {
+            throw new SupprocomSecretsException(
+                "ReservedValue",
+                $"The value of '{reserved}' starts with '{EnvValueCipher.Prefix}', which only this package may write.");
+        }
 
-        if (SecretFileProtectionCodec.HasEnvelopeMarker(bytes))
+        KeptOriginal? keep = previous.Keep;
+        if (IsProtected && (document.Values.Count != 0 || keep is not null || _keys.MustRetireOldKey))
+        {
+            byte[] key = await _keys.ReadForWritingAsync(previous.KeyId, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                bool sameKey = EnvValueCipher.KeyId(key) == previous.KeyId;
+                text = SecretDocumentEditor.Apply(text, path, document.Values.Select(item =>
+                    new KeyValuePair<string, string?>(
+                        item.Key,
+                        sameKey && previous.SealedValues.TryGetValue(item.Key, out string? old) && previous.Document.Values[item.Key] == item.Value
+                            ? old
+                            : EnvValueCipher.Encrypt(item.Key, item.Value, key))));
+                if (keep is { Reset: null })
+                    keep = keep with { Content = SecretFileProtectionCodec.Encrypt(Encoding.UTF8.GetString(keep.Content), key) };
+                await InstallAsync(path, Encoding.UTF8.GetBytes(text), keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
+                await _keys.RetireOldKeyAsync(
+                    key,
+                    (other, content) => InstallAsync(other, content, null, null, "EnvFileWriteFailed", cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key);
+            }
+        }
+
+        await InstallAsync(path, Encoding.UTF8.GetBytes(text), keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task InstallAsync(
+        string path,
+        byte[] content,
+        KeptOriginal? keep,
+        Func<CancellationToken, Task>? beforeInstall,
+        string failureCode,
+        CancellationToken cancellationToken)
+    {
+        string? keptAt = keep is null ? null : CreateUniqueSibling(path, keep.Prefix);
+        FilePermissionSnapshot? permissions = Guard(failureCode, path, () => FilePermissionSnapshot.Capture(path));
+        await WriteBesideAsync(path, content, permissions, failureCode, async () =>
+        {
+            if (keep is not null)
+            {
+                await WriteBesideAsync(keptAt!, keep.Content, null, keep.FailureCode, async () =>
+                {
+                    if (ImportPreservationBeforeInstallHook is { } hook)
+                        await hook(cancellationToken).ConfigureAwait(false);
+                }, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (beforeInstall is not null)
+                await beforeInstall(cancellationToken).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
+        if (keep?.Reset is { } reset)
+            _options.Warning($"{reset} The old file is '{keptAt}'.");
+    }
+
+    /// <summary>Writes a complete file beside the target and renames it, so a reader never sees half a file.</summary>
+    private static async Task WriteBesideAsync(
+        string path,
+        byte[] content,
+        FilePermissionSnapshot? permissions,
+        string failureCode,
+        Func<Task> beforeInstall,
+        CancellationToken cancellationToken)
+    {
+        string temporary = Path.Combine(Path.GetDirectoryName(path)!, $".supprocom-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                Options = FileOptions.Asynchronous | FileOptions.WriteThrough
+            };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            await using (var stream = new FileStream(temporary, options))
+            {
+                permissions?.Apply(temporary);
+                await stream.WriteAsync(content, cancellationToken).ConfigureAwait(false);
+                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await beforeInstall().ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temporary, path, overwrite: true);
+        }
+        catch (Exception exception)
+        {
+            DeleteTemporaryFile(temporary, exception);
+            if (exception is IOException or UnauthorizedAccessException)
+            {
+                throw new SupprocomSecretsException(
+                    failureCode, $"Unable to write '{path}' ({exception.GetType().Name}).", exception);
+            }
+
+            throw;
+        }
+    }
+
+    // The temporary file may hold secrets, so leaving it behind is an error of its own.
+    private static void DeleteTemporaryFile(string path, Exception cause)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (DirectoryNotFoundException)
+        {
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SupprocomSecretsException(
+                "TemporaryFileLeftBehind",
+                $"Delete '{path}' by hand: it may hold secrets, and it couldn't be removed.",
+                new AggregateException(cause, exception));
+        }
+    }
+
+    private static T Guard<T>(string code, string path, Func<T> action)
+    {
+        try
+        {
+            return action();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SupprocomSecretsException(code, $"Unable to use '{path}' ({exception.GetType().Name}).", exception);
+        }
+    }
+
+    private static async Task<byte[]> ReadFileAsync(string path, string failureCode, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SupprocomSecretsException(
+                failureCode, $"Unable to read '{path}' ({exception.GetType().Name}).", exception);
+        }
+    }
+
+    private static string DecodeText(byte[] content, string path, string failureCode)
+    {
+        try
+        {
+            return new UTF8Encoding(false, true).GetString(content);
+        }
+        catch (DecoderFallbackException exception)
+        {
+            throw new SupprocomSecretsException(failureCode, $"'{path}' is not valid UTF-8.", exception);
+        }
+    }
+
+    private static SecretFileProtectionState Classify(byte[] content, string path)
+    {
+        if (SecretFileProtectionCodec.IsEnvelope(content))
+            return SecretFileProtectionState.Protected;
+        if (SecretFileProtectionCodec.HasEnvelopeMarker(content))
         {
             throw new SupprocomSecretsException(
                 "InvalidProtectedDocument",
                 $"Active file '{path}' contains an incomplete protection envelope.");
         }
 
-        return SecretFileProtectionState.Plaintext;
+        IReadOnlyCollection<string> values = StoredValues(content);
+        return values.Count != 0 && values.All(EnvValueCipher.IsEncrypted)
+            ? SecretFileProtectionState.Protected
+            : SecretFileProtectionState.Plaintext;
     }
 
-    private async Task WritePlaintextAtomicAsync(
-        string path,
-        string plaintext,
-        CancellationToken cancellationToken)
+    private static string? KeyIdOf(byte[] content) =>
+        StoredValues(content).FirstOrDefault(EnvValueCipher.IsEncrypted) is { } value
+            ? EnvValueCipher.KeyIdOf("value", value)
+            : null;
+
+    private static IReadOnlyCollection<string> StoredValues(byte[] content)
     {
-        byte[] payload = Encoding.UTF8.GetBytes(plaintext);
-        string? temporary = null;
         try
         {
-            FilePermissionSnapshot? permissions = FilePermissionSnapshot.Capture(path);
-            temporary = await PreparePayloadFileAsync(
-                    path,
-                    payload,
-                    permissions,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            if (UnprotectBeforeInstallHook is { } hook)
-                await hook(cancellationToken).ConfigureAwait(false);
-
-            cancellationToken.ThrowIfCancellationRequested();
-            File.Move(temporary, path, overwrite: true);
-            temporary = null;
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
+            return SecretDocumentParser.Parse(Encoding.UTF8.GetString(content), "").Values.Values;
         }
         catch (SupprocomSecretsException)
         {
-            throw;
-        }
-        catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            throw new SupprocomSecretsException(
-                "ProtectionUnprotectWriteFailed",
-                $"Unable to install the plaintext active file '{path}'.",
-                exception);
-        }
-        finally
-        {
-            DeleteTemporaryFile(temporary);
-            CryptographicOperations.ZeroMemory(payload);
+            return []; // Unreadable text holds nothing that is known to be encrypted.
         }
     }
 
-    private async Task EnsureProtectedAsync(
-        string path,
-        byte[] originalBytes,
-        string plaintext,
-        CancellationToken cancellationToken)
+    /// <summary>Reads a template as the first content of <paramref name="path"/>.</summary>
+    private static async Task<ParsedSecretDocument> ReadTemplateAsync(string templatePath, string path, CancellationToken cancellationToken)
     {
-        if (_fileOptions.Protection != SecretFileProtection.InstallationBoundAesGcm ||
-            SecretFileProtectionCodec.IsEnvelope(originalBytes))
-        {
-            return;
-        }
-
-        await WriteAtomicAsync(path, plaintext, null, cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task WriteAtomicAsync(
-        string path,
-        string plaintext,
-        byte[]? originalPlaintextBytes,
-        CancellationToken cancellationToken)
-    {
-        FilePermissionSnapshot? permissions = FilePermissionSnapshot.Capture(path);
-        string temporary = await PrepareAtomicFileAsync(
-                path,
-                plaintext,
-                originalPlaintextBytes,
-                cancellationToken,
-                permissions)
-            .ConfigureAwait(false);
-        try
-        {
-            File.Move(temporary, path, overwrite: true);
-            temporary = string.Empty;
-        }
-        finally
-        {
-            DeleteTemporaryFile(temporary);
-        }
-    }
-
-    private async Task<string> PrepareAtomicFileAsync(
-        string path,
-        string plaintext,
-        byte[]? originalPlaintextBytes,
-        CancellationToken cancellationToken,
-        FilePermissionSnapshot? permissions)
-    {
-        byte[] payload;
-        if (_fileOptions.Protection == SecretFileProtection.InstallationBoundAesGcm)
-        {
-            byte[] key = await GetInstallationKeyAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                payload = SecretFileProtectionCodec.Encrypt(plaintext, key);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(key);
-            }
-        }
-        else
-        {
-            payload = originalPlaintextBytes?.ToArray() ?? Encoding.UTF8.GetBytes(plaintext);
-        }
-
-        try
-        {
-            return await PreparePayloadFileAsync(path, payload, permissions, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            if (_fileOptions.Protection == SecretFileProtection.InstallationBoundAesGcm)
-                CryptographicOperations.ZeroMemory(payload);
-        }
-    }
-
-    private static async Task<string> PreparePayloadFileAsync(
-        string path,
-        byte[] payload,
-        FilePermissionSnapshot? permissions,
-        CancellationToken cancellationToken)
-    {
-        string directory = Path.GetDirectoryName(path) ?? throw new InvalidOperationException("Missing file directory.");
-        Directory.CreateDirectory(directory);
-        string temporary = Path.Combine(directory, $".supprocom-{Guid.NewGuid():N}.tmp");
-        try
-        {
-            await using (FileStream stream = new(
-                             temporary,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 81920,
-                             options: FileOptions.Asynchronous | FileOptions.WriteThrough))
-            {
-                permissions?.Apply(temporary);
-                await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
-                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
-            return temporary;
-        }
-        catch
-        {
-            DeleteTemporaryFile(temporary);
-            throw;
-        }
-    }
-
-    private static void DeleteTemporaryFile(string? path)
-    {
-        if (string.IsNullOrEmpty(path))
-            return;
-
-        try
-        {
-            if (File.Exists(path))
-                File.Delete(path);
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-    }
-
-    private static async Task<byte[]> ReadUpdateSnapshotAsync(
-        string activePath,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await File.ReadAllBytesAsync(activePath, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException or InvalidOperationException)
-        {
-            throw new SupprocomSecretsException(
-                "DocumentUpdateReadFailed",
-                $"Unable to read active file '{activePath}' before an atomic document update.",
-                exception);
-        }
-    }
-
-    private static async Task RestoreUpdateSnapshotAsync(
-        string activePath,
-        bool originalExists,
-        byte[] originalBytes,
-        FilePermissionSnapshot? originalPermissions)
-    {
-        if (!originalExists)
-        {
-            if (File.Exists(activePath))
-                File.Delete(activePath);
-            return;
-        }
-
-        string temporary = await PreparePayloadFileAsync(
-                activePath,
-                originalBytes,
-                originalPermissions,
-                CancellationToken.None)
-            .ConfigureAwait(false);
-        try
-        {
-            File.Move(temporary, activePath, overwrite: true);
-            temporary = string.Empty;
-        }
-        finally
-        {
-            DeleteTemporaryFile(temporary);
-        }
-    }
-
-    private async Task PreserveOriginalAsync(
-        string activePath,
-        byte[] originalBytes,
-        CancellationToken cancellationToken)
-    {
-        string sibling = CreateUniqueSibling(activePath, ".pre-supprocom-import-");
-        string temporary = CreateUniqueSibling(activePath, ".pre-supprocom-import-tmp-");
-        FilePermissionSnapshot? permissions = FilePermissionSnapshot.Capture(activePath);
-        try
-        {
-            await using (FileStream stream = new(
-                             temporary,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 81920,
-                             options: FileOptions.Asynchronous | FileOptions.WriteThrough))
-            {
-                permissions?.Apply(temporary);
-                await stream.WriteAsync(originalBytes, cancellationToken).ConfigureAwait(false);
-                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-                if (stream.Length != originalBytes.Length)
-                {
-                    throw new SupprocomSecretsException(
-                        "ImportPreservationFailed",
-                        "The preserved import source did not contain the complete original document.");
-                }
-            }
-
-            if (ImportPreservationBeforeInstallHook is { } hook)
-                await hook(cancellationToken).ConfigureAwait(false);
-
-            File.Move(temporary, sibling);
-            temporary = string.Empty;
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (SupprocomSecretsException)
-        {
-            throw;
-        }
-        catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            throw new SupprocomSecretsException(
-                "ImportPreservationFailed",
-                "Unable to preserve the exact original import document.",
-                exception);
-        }
-        finally
-        {
-            DeleteTemporaryFile(temporary);
-        }
-    }
-
-    private ParsedSecretDocument ValidateTemplate(byte[] bytes, string templatePath)
-    {
-        if (bytes.Length == 0)
+        byte[] content = await ReadFileAsync(templatePath, "TemplateReadFailed", cancellationToken).ConfigureAwait(false);
+        if (content.Length == 0)
             throw new SupprocomSecretsException("InvalidTemplate", $"Template '{templatePath}' is empty.");
-        if (SecretFileProtectionCodec.IsEnvelope(bytes))
+        if (SecretFileProtectionCodec.IsEnvelope(content))
         {
             throw new SupprocomSecretsException(
                 "EncryptedTemplate",
                 $"Template '{templatePath}' must be plaintext canonical dotenv.");
         }
 
-        string text;
-        try
-        {
-            text = new UTF8Encoding(false, true).GetString(bytes);
-        }
-        catch (DecoderFallbackException exception)
-        {
-            throw new SupprocomSecretsException(
-                "InvalidTemplate",
-                $"Template '{templatePath}' is not valid UTF-8.",
-                exception);
-        }
-
-        ParsedSecretDocument document = SecretDocumentParser.Parse(text, templatePath);
-        if (document.RawText.Length == 0)
-            throw new SupprocomSecretsException("InvalidTemplate", $"Template '{templatePath}' is empty.");
-        ValidateDocumentSemantics(document);
-        return document;
+        string text = SecretDocumentEditor.Modernize(DecodeText(content, templatePath, "InvalidTemplate"), templatePath, legacy: false);
+        ValidateDocumentSemantics(SecretDocumentParser.Parse(text, templatePath));
+        return SecretDocumentParser.Parse(text, path);
     }
 
     private DevelopmentSelection? SelectDevelopment()
@@ -1159,13 +779,6 @@ internal sealed class SecretFileRuntime
 
     internal static void ValidateDocumentSemantics(ParsedSecretDocument document)
     {
-        if (document.SourceDirective is not null && document.Values.Count != 0)
-        {
-            throw new SupprocomSecretsException(
-                "PointerFileContainsConfiguration",
-                "When SUPPROCOM_SECRET_SOURCE is selected, the dotenv document may contain only that directive, SUPPROCOM_LOCAL_OPTIONS, comments, and blank lines.");
-        }
-
         if (document.SourceDirective is not null)
             ValidateSourceDirective(document.SourceDirective);
     }
@@ -1192,111 +805,12 @@ internal sealed class SecretFileRuntime
         }
     }
 
-    private static bool MutateLocalNode(
-        JsonNode root,
-        string normalizedKey,
-        string? value,
-        bool delete)
-    {
-        string[] segments = normalizedKey.Split(':', StringSplitOptions.None);
-        JsonNode? current = root;
-        for (int index = 0; index < segments.Length - 1; index++)
-        {
-            if (current is JsonObject objectNode)
-            {
-                if (!TryGetJsonProperty(objectNode, segments[index], out _, out current))
-                    return false;
-            }
-            else if (current is JsonArray arrayNode &&
-                     int.TryParse(segments[index], out int arrayIndex) &&
-                     arrayIndex >= 0 && arrayIndex < arrayNode.Count)
-            {
-                current = arrayNode[arrayIndex];
-            }
-            else
-            {
-                return false;
-            }
-
-            if (current is null)
-                return false;
-        }
-
-        string leaf = segments[^1];
-        switch (current)
-        {
-            case JsonObject objectNode when TryGetJsonProperty(objectNode, leaf, out string propertyName, out _):
-                if (delete)
-                    objectNode.Remove(propertyName);
-                else
-                    objectNode[propertyName] = JsonValue.Create(value);
-                return true;
-            case JsonArray arrayNode when int.TryParse(leaf, out int arrayIndex) &&
-                arrayIndex >= 0 && arrayIndex < arrayNode.Count:
-                if (delete)
-                    arrayNode.RemoveAt(arrayIndex);
-                else
-                    arrayNode[arrayIndex] = JsonValue.Create(value);
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    private static bool TryGetJsonProperty(
-        JsonObject objectNode,
-        string name,
-        out string propertyName,
-        out JsonNode? value)
-    {
-        foreach (KeyValuePair<string, JsonNode?> property in objectNode)
-        {
-            if (property.Key.Equals(name, StringComparison.OrdinalIgnoreCase))
-            {
-                propertyName = property.Key;
-                value = property.Value;
-                return true;
-            }
-        }
-
-        propertyName = string.Empty;
-        value = null;
-        return false;
-    }
-
     private static string NormalizeMutationKey(string key)
     {
         string normalized = SecretDocumentParser.NormalizeConfigurationKey(key.Trim());
         if (normalized.Length == 0)
             throw new SupprocomSecretsException("InvalidMutationKey", "Secret mutation key cannot be empty.");
         return normalized;
-    }
-
-    private static SemaphoreSlim GetWriterLock(string activePath) =>
-        WriterLocks.GetOrAdd(Path.GetFullPath(activePath), _ => new SemaphoreSlim(1, 1));
-
-    private async Task<byte[]> GetInstallationKeyAsync(CancellationToken cancellationToken)
-    {
-        if (_fileOptions.InstallationKeyStore is not null)
-            return await _fileOptions.InstallationKeyStore.GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false);
-
-        string path = _fileOptions.InstallationKeyPath ?? Path.Combine(DirectoryPath, ".installation.key");
-        return await new FileInstallationKeyStore(path).GetOrCreateKeyAsync(cancellationToken)
-            .ConfigureAwait(false);
-    }
-
-    private async Task<byte[]> GetExistingInstallationKeyAsync(CancellationToken cancellationToken)
-    {
-        string path = _fileOptions.InstallationKeyPath ?? Path.Combine(DirectoryPath, ".installation.key");
-
-        if (_fileOptions.InstallationKeyStore is not null)
-        {
-            return await _fileOptions.InstallationKeyStore.ReadExistingKeyAsync(cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        return await new FileInstallationKeyStore(path).ReadExistingKeyAsync(cancellationToken)
-            .ConfigureAwait(false);
     }
 
     private static string CreateUniqueSibling(string activePath, string prefix)
@@ -1321,11 +835,31 @@ internal sealed class SecretFileRuntime
         string TemplateName,
         SecretFileComposition Composition);
 
-    private sealed record PhysicalFile(ParsedSecretDocument Document, string Path);
+    /// <summary>The bytes of a file that is about to be replaced and must stay recoverable.</summary>
+    /// <param name="Content">Its bytes. Unless they couldn't be read, they are encrypted when the file is protected.</param>
+    /// <param name="Prefix">The start of the name the original is kept under.</param>
+    /// <param name="FailureCode">The error code when it can't be kept.</param>
+    /// <param name="Reset">Why the settings were reset, or <see langword="null"/> when they weren't.</param>
+    private sealed record KeptOriginal(byte[] Content, string Prefix, string FailureCode, string? Reset);
+
+    /// <summary>A file's settings in plain text, with what is needed to save them again.</summary>
+    private sealed record OpenedFile(ParsedSecretDocument Document, bool Exists, bool NeedsSaving)
+    {
+        public IReadOnlyDictionary<string, string> SealedValues { get; init; } = new Dictionary<string, string>();
+
+        public string? KeyId { get; init; }
+
+        public KeptOriginal? Keep { get; init; }
+
+        /// <summary>Whether the app may start when saving fails, as on a read-only disk: nothing is less safe than before.</summary>
+        public bool CanStayAsItIs { get; init; }
+
+        public static OpenedFile Missing(string path) => new(new ParsedSecretDocument(path, string.Empty), false, false);
+    }
 }
 
-internal sealed record FileLoadResult(
-    Dictionary<string, string> Values,
-    string? SourceDirective,
-    Dictionary<string, string> LocalOptions,
-    ParsedSecretDocument? LastDocument);
+/// <summary>What the files of one environment folder say.</summary>
+/// <param name="Values">The settings.</param>
+/// <param name="SourceDirective">The provider address, if a file names one.</param>
+/// <param name="AnyFile">Whether any of the files exists.</param>
+internal sealed record FileLoadResult(Dictionary<string, string> Values, string? SourceDirective, bool AnyFile);

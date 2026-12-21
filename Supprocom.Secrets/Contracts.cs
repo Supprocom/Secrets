@@ -32,10 +32,8 @@ public interface ISecretDocumentUpdater
 {
     /// <summary>
     /// Invokes a synchronous, non-reentrant transform exactly once with an immutable normalized snapshot while
-    /// the package writer gate is held. Pointer and local-options documents are rejected, and the transformed
-    /// output is parsed, validated, serialized canonically, and installed atomically. Callback, output,
-    /// cancellation, or write failure restores the prior active state; if restoration fails, the package reports
-    /// <c>DocumentUpdateRollbackFailed</c> with the original failure retained as evidence.
+    /// the package writer gate is held. The result is written once, atomically; lines that didn't change keep their
+    /// place and comments. A callback, output, cancellation or write failure leaves the file as it was.
     /// </summary>
     /// <param name="update">
     /// A synchronous transform that must not call this store or re-enter the update operation. Throwing aborts the

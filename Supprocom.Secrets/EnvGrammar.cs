@@ -1,22 +1,28 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 
 namespace Supprocom.Secrets;
+
+/// <summary>A value and where it stands: from a column on its first line up to a column on its last line.</summary>
+internal readonly record struct EnvValue(string Text, int FirstLine, int Start, int LastLine, int End);
 
 /// <summary>Reads and writes one value of an ordinary .env file. Errors name a line, never its content.</summary>
 internal static class EnvGrammar
 {
     /// <summary>Reads the value that starts at <paramref name="column"/>; a quoted value may end on a later line.</summary>
-    public static string ReadValue(string[] lines, ref int line, int column, string path)
+    public static EnvValue ReadValue(string[] lines, int line, int column, string path)
     {
         string text = lines[line];
+        int start = column;
         while (column < text.Length && char.IsWhiteSpace(text[column]))
             column++;
 
         if (column == text.Length || text[column] is not ('"' or '\''))
-            return ReadUnquoted(text, column);
+            return ReadUnquoted(text, line, start, column);
 
         int firstLine = line;
+        start = column;
         char quote = text[column++];
         var value = new StringBuilder();
         while (true)
@@ -43,7 +49,30 @@ internal static class EnvGrammar
         string rest = text[column..].TrimStart();
         if (rest.Length != 0 && rest[0] != '#')
             throw Error("InvalidQuotedValue", path, line, "Only a comment may follow the closing quote.");
-        return value.ToString();
+        return new EnvValue(value.ToString(), firstLine, start, line, column);
+    }
+
+    /// <summary>
+    /// Reads a value by the rules of 0.1.x: the rest of the line, or one JSON string. Only text that 0.1.x encrypted is
+    /// read this way, because there it already had that meaning.
+    /// </summary>
+    public static EnvValue ReadLegacyValue(string[] lines, int line, int column, string path)
+    {
+        string text = lines[line];
+        string value = text[column..].Trim();
+        if (value.StartsWith('"'))
+        {
+            try
+            {
+                value = JsonSerializer.Deserialize<string>(value) ?? throw new JsonException();
+            }
+            catch (JsonException)
+            {
+                throw Error("InvalidQuotedValue", path, line, "The quoted value is not a valid JSON string.");
+            }
+        }
+
+        return new EnvValue(value, line, column, line, text.Length);
     }
 
     /// <summary>Writes a value so that every common .env reader returns the same text.</summary>
@@ -72,15 +101,22 @@ internal static class EnvGrammar
         return text.Append('"').ToString();
     }
 
-    private static string ReadUnquoted(string text, int start)
+    private static EnvValue ReadUnquoted(string text, int line, int start, int column)
     {
-        for (int index = start; index < text.Length; index++)
+        int end = text.Length;
+        for (int index = column; index < text.Length; index++)
         {
             if (text[index] == '#' && index > 0 && char.IsWhiteSpace(text[index - 1]))
-                return text[start..index].Trim();
+            {
+                end = index;
+                break;
+            }
         }
 
-        return text[start..].Trim();
+        string value = text[column..end].TrimEnd();
+        return value.Length == 0
+            ? new EnvValue(value, line, start, line, start)
+            : new EnvValue(value, line, column, line, column + value.Length);
     }
 
     private static int ReadSingleQuotedEscape(string text, int column, StringBuilder value)

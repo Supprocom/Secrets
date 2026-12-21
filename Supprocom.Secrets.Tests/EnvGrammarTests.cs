@@ -1,12 +1,11 @@
 using NUnit.Framework;
 using System.Security.Cryptography;
-using System.Text.Json;
 using Supprocom.Secrets;
 
 namespace Supprocom.Secrets.Tests;
 
 [TestFixture]
-public sealed class EnvGrammarPrototypeTests
+public sealed class EnvGrammarTests
 {
     private const string Pem = "-----BEGIN PRIVATE KEY-----\nTUFERS1VUC1OT1QtQS1LRVk=\n-----END PRIVATE KEY-----";
 
@@ -58,23 +57,6 @@ public sealed class EnvGrammarPrototypeTests
     }
 
     [Test]
-    public void EveryFileWrittenByVersion017ReadsTheSame()
-    {
-        string folder = Environment.GetEnvironmentVariable("SUPPROCOM_017_FILES") ?? throw new InvalidOperationException("SUPPROCOM_017_FILES is not set.");
-        int count = 0;
-        foreach (string file in Directory.GetFiles(folder, "*.env"))
-        {
-            var expected = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(Path.ChangeExtension(file, ".json")))!;
-            Dictionary<string, string> actual = SecretDocumentParser.Parse(File.ReadAllText(file), file).Values;
-            Assert.That(actual, Is.EquivalentTo(expected), file);
-            count += expected.Count;
-        }
-
-        TestContext.Out.WriteLine($"{count} values compared");
-        Assert.That(count, Is.GreaterThan(0));
-    }
-
-    [Test]
     public void WrittenValuesRoundTrip()
     {
         var random = new Random(1);
@@ -89,37 +71,27 @@ public sealed class EnvGrammarPrototypeTests
     [Test]
     public void AnEditKeepsCommentsAndOrder()
     {
-        const string before = "# Payment provider\nZ_KEY='old\nvalue' # rotate monthly\n\n# Mail\nA_KEY=2\n";
-        Assert.That(SecretDocumentEditor.Set(before, "x", "Z_KEY", "p&w"), Is.EqualTo("# Payment provider\nZ_KEY=\"p&w\"\n\n# Mail\nA_KEY=2\n"));
+        const string before = "# Payment provider\nexport Z_KEY = 'old\nvalue' # rotate monthly\n\n# Mail\nA_KEY=2\n";
+        Assert.That(SecretDocumentEditor.Set(before, "x", "Z_KEY", "p&w"), Is.EqualTo("# Payment provider\nexport Z_KEY = \"p&w\" # rotate monthly\n\n# Mail\nA_KEY=2\n"));
         Assert.That(SecretDocumentEditor.Set(before, "x", "New:Key", "1"), Is.EqualTo(before + "New__Key=\"1\"\n"));
         Assert.That(SecretDocumentEditor.Set(before, "x", "A_KEY", null), Does.EndWith("# Mail\n"));
+        Assert.That(Read(SecretDocumentEditor.Set("KEY= # empty", "x", "KEY", "v")), Is.EqualTo("v"));
+        Assert.That(Read(SecretDocumentEditor.Set("A=1\rKEY=2\rB=3", "x", "KEY", "v")), Is.EqualTo("v"));
     }
 
     [Test]
-    public void EncryptedValuesKeepTheFileReadableAndRefuseTampering()
+    public void AnEncryptedValueOpensOnlyUnderItsOwnNameAndKey()
     {
-        byte[] oldKey = RandomNumberGenerator.GetBytes(32), newKey = RandomNumberGenerator.GetBytes(32);
-        const string plain = "# Mail server\nSMTP__USER=robot\nSMTP__PASSWORD='FAKE-p$ss'\n";
-        string file = EnvValueCipher.Protect(plain, "x", [oldKey]);
-        TestContext.Out.WriteLine(file);
-        Assert.That(file, Does.StartWith("# Mail server\nSMTP__USER=\"encrypted:v1:").And.Not.Contain("FAKE").And.Not.Contain("robot"));
-        Assert.That(EnvValueCipher.Protect(file, "x", [oldKey]), Is.EqualTo(file), "nothing to do on the second start");
+        byte[] key = RandomNumberGenerator.GetBytes(32);
+        string sealedValue = EnvValueCipher.Encrypt("SMTP:PASSWORD", "made-up", key);
+        Assert.That(EnvValueCipher.Decrypt("smtp:password", sealedValue, key), Is.EqualTo("made-up"));
 
-        // An administrator types a new value over the encrypted one.
-        string edited = SecretDocumentEditor.Set(file, "x", "SMTP:PASSWORD", "typed-by-hand");
-        string again = EnvValueCipher.Protect(edited, "x", [oldKey]);
-        Assert.That(again, Does.Not.Contain("typed-by-hand"));
-        Assert.That(EnvValueCipher.Decrypt("SMTP:PASSWORD", Read(again, "SMTP:PASSWORD"), [oldKey]), Is.EqualTo("typed-by-hand"));
-
-        // Rotation: the new key writes, the old one still reads until every value is rewritten.
-        string rotated = EnvValueCipher.Protect(file, "x", [newKey, oldKey]);
-        Assert.That(EnvValueCipher.Decrypt("SMTP:PASSWORD", Read(rotated, "SMTP:PASSWORD"), [newKey]), Is.EqualTo("FAKE-p$ss"));
-        Assert.That(Assert.Throws<SupprocomSecretsException>(() => EnvValueCipher.Decrypt("SMTP:PASSWORD", Read(rotated, "SMTP:PASSWORD"), [oldKey]))!.Code, Is.EqualTo("ValueKeyUnavailable"));
-
-        // A ciphertext moved to another name, or changed, is refused.
-        string user = Read(file, "SMTP:USER");
-        Assert.That(Assert.Throws<SupprocomSecretsException>(() => EnvValueCipher.Decrypt("SMTP:PASSWORD", user, [oldKey]))!.Code, Is.EqualTo("ValueAuthenticationFailed"));
-        string changed = user[..^6] + (user[^6] == 'A' ? 'B' : 'A') + user[^5..];
-        Assert.That(Assert.Throws<SupprocomSecretsException>(() => EnvValueCipher.Decrypt("SMTP:USER", changed, [oldKey]))!.Code, Is.EqualTo("ValueAuthenticationFailed"));
+        string changed = sealedValue[..^6] + (sealedValue[^6] == 'A' ? 'B' : 'A') + sealedValue[^5..];
+        string Failure(string name, string value, byte[] with) =>
+            Assert.Throws<SupprocomSecretsException>(() => EnvValueCipher.Decrypt(name, value, with))!.Code;
+        Assert.That(Failure("SMTP:USER", sealedValue, key), Is.EqualTo("ValueAuthenticationFailed"));
+        Assert.That(Failure("SMTP:PASSWORD", changed, key), Is.EqualTo("ValueAuthenticationFailed"));
+        Assert.That(Failure("SMTP:PASSWORD", "encrypted:v1:typo", key), Is.EqualTo("ValueAuthenticationFailed"));
+        Assert.That(Failure("SMTP:PASSWORD", sealedValue, RandomNumberGenerator.GetBytes(32)), Is.EqualTo("ValueKeyUnavailable"));
     }
 }
