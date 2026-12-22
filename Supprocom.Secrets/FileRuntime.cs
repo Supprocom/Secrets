@@ -1051,7 +1051,8 @@ internal sealed class SecretFileRuntime
                 options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             await using (var stream = new FileStream(temporary, options))
             {
-                permissions?.Apply(temporary);
+                Disk.CreatedHook?.Invoke(temporary);
+                permissions?.Apply(stream);
                 await stream.WriteAsync(content, cancellationToken).ConfigureAwait(false);
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
             }

@@ -1,5 +1,6 @@
 using System.Text;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Win32.SafeHandles;
 using NUnit.Framework;
 
 #pragma warning disable CA1416 // The Unix file modes are used only on Unix.
@@ -38,6 +39,7 @@ public sealed class PromiseTests
         Disk.ErrorHook = null;
         Disk.SyncedHook = null;
         Disk.BeforeNewNameHook = null;
+        Disk.CreatedHook = null;
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(_app, (UnixFileMode)0b111_111_101);
         Directory.Delete(_root, recursive: true);
@@ -1513,6 +1515,33 @@ public sealed class PromiseTests
         Assert.That(notices.Select(item => item.Code), Is.EqualTo(new[] { "KeyPermissionsNotRestricted" }));
     }
 
+    // Whoever can write to the folder sees a new file appear and puts a link in its place.
+    [Test]
+    public void RightsAreNeverSetThroughALinkPutInPlaceOfANewFile()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Unix file modes.");
+        string target = Path.Combine(_root, "somebody's file");
+        File.WriteAllText(target, "made-up");
+        SetMode(target, (UnixFileMode)0b110_000_000);
+        Write("Password=" + Secret + "\n");
+        SetMode(Env, (UnixFileMode)0b110_110_110);
+        int swapped = 0;
+        Disk.CreatedHook = path =>
+        {
+            if (swapped != 0 || Path.GetDirectoryName(path) != _app)
+                return;
+            swapped++;
+            File.Move(path, path + ".away");
+            File.CreateSymbolicLink(path, target);
+        };
+
+        Start();
+
+        Assert.That(swapped, Is.EqualTo(1));
+        Assert.That(ModeOf(target), Is.EqualTo((UnixFileMode)0b110_000_000));
+    }
+
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
     private SupprocomSecretsOptions WithRecovery(SupprocomSecretsOptions options)
     {
@@ -1587,7 +1616,7 @@ public sealed class PromiseTests
         const UnixFileMode shared = owner | UnixFileMode.GroupRead | UnixFileMode.GroupWrite;
         File.SetUnixFileMode(Env, shared);
         var options = Options();
-        Func<string, uint, uint, bool> change = FilePermissionSnapshot.ChangeOwner;
+        Func<SafeFileHandle, uint, uint, bool> change = FilePermissionSnapshot.ChangeOwner;
         try
         {
             if (!canChange)

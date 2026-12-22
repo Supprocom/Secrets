@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -540,15 +541,25 @@ internal sealed class InstallationKeys(
     /// <summary>The group ID of a file, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? GroupOf(string path) => FileFact(path, wanted: 0x10, offset: 24);
 
+    /// <summary>The group ID of an open file, or <see langword="null"/> when that can't be found out.</summary>
+    internal static uint? GroupOf(SafeFileHandle file) => Fact(result => StatxOpen(file, "", EmptyPath, 0x10, result), offset: 24);
+
+    private const int EmptyPath = 0x1000; // The handle itself, not a name under it.
+
     private static uint? FileFact(string path, uint wanted, int offset, int flags = 0)
     {
         const int currentDirectory = -100;
+        return Fact(result => Statx(currentDirectory, path, flags, wanted, result), offset);
+    }
+
+    private static uint? Fact(Func<byte[], int> statx, int offset)
+    {
         if (!OperatingSystem.IsLinux())
             return null;
         byte[] result = new byte[256];
         try
         {
-            return Statx(currentDirectory, path, flags, wanted, result) == 0 ? BitConverter.ToUInt32(result, offset) : null;
+            return statx(result) == 0 ? BitConverter.ToUInt32(result, offset) : null;
         }
         catch (EntryPointNotFoundException)
         {
@@ -558,4 +569,7 @@ internal sealed class InstallationKeys(
 
     [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
     private static extern int Statx(int directory, string path, int flags, uint mask, byte[] result);
+
+    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
+    private static extern int StatxOpen(SafeFileHandle file, string path, int flags, uint mask, byte[] result);
 }

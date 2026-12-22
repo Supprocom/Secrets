@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -190,7 +191,8 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         if (!OperatingSystem.IsWindows())
             options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         await using var stream = new FileStream(path, options);
-        RestrictKeyPermissions(path);
+        Disk.CreatedHook?.Invoke(path);
+        RestrictKeyPermissions(path, stream.SafeFileHandle);
         await stream.WriteAsync(key, cancellationToken).ConfigureAwait(false);
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
@@ -362,7 +364,8 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         }
     }
 
-    private static void RestrictKeyPermissions(string path)
+    // With an open file, Linux changes that file, whatever has its name by now.
+    private static void RestrictKeyPermissions(string path, SafeFileHandle? file = null)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -396,7 +399,11 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         {
             try
             {
-                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                if (file is null)
+                    File.SetUnixFileMode(path, owner);
+                else
+                    File.SetUnixFileMode(file, owner);
             }
             catch (Exception exception) when (
                 exception is IOException or UnauthorizedAccessException or InvalidOperationException or
