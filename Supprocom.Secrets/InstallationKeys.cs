@@ -499,7 +499,19 @@ internal sealed class InstallationKeys(
             return path;
         string real = Path.Combine(RealPath(parent), Path.GetFileName(path));
         FileSystemInfo item = Directory.Exists(real) ? new DirectoryInfo(real) : new FileInfo(real);
-        return item.Exists && item.LinkTarget is not null ? RealPath(item.ResolveLinkTarget(returnFinalTarget: true)!.FullName) : real;
+        if (!item.Exists || item.LinkTarget is null)
+            return real;
+        FileSystemInfo target;
+        try
+        {
+            target = item.ResolveLinkTarget(returnFinalTarget: true)!;
+        }
+        catch (IOException)
+        {
+            return real; // A link that leads to itself leads nowhere. Whoever opens it gets the error.
+        }
+
+        return RealPath(target.FullName);
     }
 
     private static bool IsContainer() =>
