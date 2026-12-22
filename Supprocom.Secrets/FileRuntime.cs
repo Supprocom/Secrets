@@ -1403,22 +1403,9 @@ internal sealed class SecretFileRuntime
         return normalized;
     }
 
-    private static string CreateUniqueSibling(string activePath, string prefix)
-    {
-        string directory = Path.GetDirectoryName(activePath) ?? throw new InvalidOperationException("Missing file directory.");
-        for (int attempt = 0; attempt < 10; attempt++)
-        {
-            string candidate = Path.Combine(
-                directory,
-                $"{prefix}{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}");
-            if (!File.Exists(candidate))
-                return candidate;
-        }
-
-        throw new SupprocomSecretsException(
-            "UniqueSiblingFailed",
-            $"Unable to allocate a unique recovery sibling for '{activePath}'.");
-    }
+    // The new GUID in the name makes it one that no file has.
+    private static string CreateUniqueSibling(string activePath, string prefix) =>
+        Path.Combine(Disk.FolderOf(activePath), $"{prefix}{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}");
 
     private readonly record struct DevelopmentSelection(
         string Name,
