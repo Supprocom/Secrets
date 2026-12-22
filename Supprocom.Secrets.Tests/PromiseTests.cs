@@ -3077,6 +3077,38 @@ public sealed class PromiseTests
         Assert.That(Start()["A"], Is.Null);
     }
 
+    [Test]
+    public void AFileWhoseRightsCannotBeReadIsNamedAndTheAppStarts()
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            Assert.Ignore("Closes a folder to this account, so it needs Unix file modes and an ordinary account.");
+        Write("Password=" + Secret + "\n");
+        string closed = Directory.CreateDirectory(Path.Combine(_root, "closed")).FullName;
+        File.WriteAllText(Path.Combine(closed, "copy"), "Password=" + Secret + "\n");
+        string copy = Path.Combine(_app, ".unreadable-made-up");
+        File.CreateSymbolicLink(copy, Path.Combine(closed, "copy"));
+        File.SetUnixFileMode(closed, UnixFileMode.None);
+        try
+        {
+            var options = Options();
+            options.File.Protection = SecretFileProtection.None;
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+            string[] notices = [.. options.Notices.Where(item => item.Code == "EnvFileReadersUnknown").Select(item => item.Message)];
+            Assert.That(notices, Has.Length.EqualTo(1));
+            Assert.That(notices[0], Does.Contain(copy).And.Contain("UnauthorizedAccessException").And.Not.Contain(Secret));
+
+            // A notice that can't be written doesn't stop the start either.
+            options = Options();
+            options.File.Protection = SecretFileProtection.None;
+            options.OnNotice = _ => throw new IOException("closed");
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        }
+        finally
+        {
+            File.SetUnixFileMode(closed, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
     [TestCase("Users may read", true)]
     [TestCase("only Users may read", true)]
     [TestCase("only Users may read and write", true)]

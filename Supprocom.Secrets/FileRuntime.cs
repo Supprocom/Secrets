@@ -592,44 +592,67 @@ internal sealed class SecretFileRuntime
 
     /// <summary>
     /// Says, on every load, that every account on the machine can read a file with settings in plain text. The file's
-    /// rights are the owner's choice, so they stay. It never stops a start.
+    /// rights are the owner's choice, so they stay. It says so too when that can't be checked. It never stops a start.
     /// </summary>
     private void WarnIfEveryoneCanRead(string path, Func<string, bool> isPlain)
     {
-        // UGG override: UGG3106
-        // Why: a warning that cannot be given must not stop the start.
+        SupprocomSecretsNotice? notice;
         try
         {
-            string real = InstallationKeys.RealPath(path);
-            string who;
-            string close;
-            if (OperatingSystem.IsWindows())
-            {
-                IReadOnlyList<(string Name, string Sid, bool CanWrite)> groups = SecretFolder.GroupsThatCanRead(real);
-                if (groups.Count == 0 || !isPlain(real))
-                    return;
-                who = $"Every account in {string.Join(" or ", groups.Select(group => $"'{group.Name}'"))}";
-                // The account that runs the app may have its access only through one of these groups, so it gets the same
-                // access of its own: M to change the file, or R to read it.
-                using WindowsIdentity account = WindowsIdentity.GetCurrent();
-                string access = groups.Any(group => group.CanWrite) ? "M" : "R";
-                close = $"icacls \"{path}\" /inheritance:d /grant *{account.User}:{access} /remove:g {string.Join(" ", groups.Select(group => "*" + group.Sid))}";
-            }
-            else
-            {
-                if (!SecretFolder.EveryoneCanRead(real) || !isPlain(real))
-                    return;
-                who = "Every account on this machine";
-                close = "chmod o-rwx '" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
-            }
-
-            _options.Notify(new SupprocomSecretsNotice(
-                "EnvFileReadableByAll", $"{who} can read '{path}', and it holds settings in plain text. To close it: {close}"));
+            notice = ReadableByEveryone(path, isPlain);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ObjectDisposedException or SupprocomSecretsException)
+        catch (Exception exception) when (
+            // Windows answers with the last two when it can't tell the access rules of a file.
+            exception is IOException or UnauthorizedAccessException or SupprocomSecretsException or InvalidOperationException or NotSupportedException)
         {
-            // A right or a file that can't be read, or a closed standard error, must not stop the start.
+            string error = exception is SupprocomSecretsException { Code: var code } ? code : exception.GetType().Name;
+            notice = new SupprocomSecretsNotice(
+                "EnvFileReadersUnknown",
+                $"It couldn't be checked whether other accounts can read '{path}' ({error}). If it holds settings in plain text, make sure that only the app's account can read it.");
         }
+
+        if (notice is null)
+            return;
+        // UGG override: UGG3106
+        // Why: a notice that cannot be delivered must not stop the start.
+        try
+        {
+            _options.Notify(notice);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // Standard error is closed. The notice is still in the options.
+        }
+    }
+
+    /// <summary>The warning for a plain file that every account can read, or null when there is nothing to warn about.</summary>
+    private static SupprocomSecretsNotice? ReadableByEveryone(string path, Func<string, bool> isPlain)
+    {
+        string real = InstallationKeys.RealPath(path);
+        string who;
+        string close;
+        if (OperatingSystem.IsWindows())
+        {
+            IReadOnlyList<(string Name, string Sid, bool CanWrite)> groups = SecretFolder.GroupsThatCanRead(real);
+            if (groups.Count == 0 || !isPlain(real))
+                return null;
+            who = $"Every account in {string.Join(" or ", groups.Select(group => $"'{group.Name}'"))}";
+            // The account that runs the app may have its access only through one of these groups, so it gets the same
+            // access of its own: M to change the file, or R to read it.
+            using WindowsIdentity account = WindowsIdentity.GetCurrent();
+            string access = groups.Any(group => group.CanWrite) ? "M" : "R";
+            close = $"icacls \"{path}\" /inheritance:d /grant *{account.User}:{access} /remove:g {string.Join(" ", groups.Select(group => "*" + group.Sid))}";
+        }
+        else
+        {
+            if (!SecretFolder.EveryoneCanRead(real) || !isPlain(real))
+                return null;
+            who = "Every account on this machine";
+            close = "chmod o-rwx '" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+        }
+
+        return new SupprocomSecretsNotice(
+            "EnvFileReadableByAll", $"{who} can read '{path}', and it holds settings in plain text. To close it: {close}");
     }
 
     /// <summary>Whether a .env on the disk has a value, active or commented out, that isn't encrypted.</summary>
