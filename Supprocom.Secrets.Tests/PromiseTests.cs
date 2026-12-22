@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -2972,6 +2973,33 @@ public sealed class PromiseTests
         Assert.That(exception.Code, Is.EqualTo("EnvFileWriteFailed"));
         Assert.That(exception.Message, Does.Not.Contain(NothingSaved));
         Assert.That(Start()["New"], Is.EqualTo("2"));
+    }
+
+    [TestCase("Users may read", true)]
+    [TestCase("only this account may read", false)]
+    [TestCase("Users may read, and are denied", false)]
+    public void OnWindowsAPlainFileThatEveryAccountCanReadIsNamed(string rules, bool named)
+    {
+        if (!OperatingSystem.IsWindows() || NativeLibrary.TryGetExport(NativeLibrary.Load("ntdll.dll"), "wine_get_version", out _))
+            Assert.Ignore("Windows keeps the access rules of a file; Wine doesn't.");
+        Write("Password=" + Secret + "\n");
+        var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+        var security = new FileSecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl, AccessControlType.Allow));
+        if (rules.StartsWith("Users", StringComparison.Ordinal))
+            security.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.Read, AccessControlType.Allow));
+        if (rules.EndsWith("denied", StringComparison.Ordinal))
+            security.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.ReadData, AccessControlType.Deny));
+        new FileInfo(Env).SetAccessControl(security);
+
+        var options = Options();
+        options.File.Protection = SecretFileProtection.None;
+        Start(options);
+        string[] notices = ReadableByAll(options.Notices);
+        Assert.That(notices, Has.Length.EqualTo(named ? 1 : 0));
+        if (named)
+            Assert.That(notices[0], Does.Contain(Env).And.Contain("/inheritance:d /remove:g *S-1-5-32-545").And.Not.Contain(Secret));
     }
 
     private string Env => Path.Combine(_app, ".env");

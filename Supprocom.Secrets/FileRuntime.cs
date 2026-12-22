@@ -547,19 +547,31 @@ internal sealed class SecretFileRuntime
     /// </summary>
     private void WarnIfEveryoneCanRead(string path, Func<string, bool> isPlain)
     {
-        if (OperatingSystem.IsWindows())
-            return;
         // UGG override: UGG3106
         // Why: a warning that cannot be given must not stop the start.
         try
         {
             string real = InstallationKeys.RealPath(path);
-            if (!SecretFolder.EveryoneCanRead(real) || !isPlain(real))
-                return;
-            string quoted = "'" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+            string who;
+            string close;
+            if (OperatingSystem.IsWindows())
+            {
+                IReadOnlyList<(string Name, string Sid)> groups = SecretFolder.GroupsThatCanRead(real);
+                if (groups.Count == 0 || !isPlain(real))
+                    return;
+                who = $"Every account in {string.Join(" or ", groups.Select(group => $"'{group.Name}'"))}";
+                close = $"icacls \"{path}\" /inheritance:d /remove:g {string.Join(" ", groups.Select(group => "*" + group.Sid))}";
+            }
+            else
+            {
+                if (!SecretFolder.EveryoneCanRead(real) || !isPlain(real))
+                    return;
+                who = "Every account on this machine";
+                close = "chmod o-rwx '" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+            }
+
             _options.Notify(new SupprocomSecretsNotice(
-                "EnvFileReadableByAll",
-                $"Every account on this machine can read '{path}', and it holds settings in plain text. To close it: chmod o-rwx {quoted}"));
+                "EnvFileReadableByAll", $"{who} can read '{path}', and it holds settings in plain text. To close it: {close}"));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ObjectDisposedException or SupprocomSecretsException)
         {
@@ -648,7 +660,11 @@ internal sealed class SecretFileRuntime
             }
 
             if (OperatingSystem.IsWindows())
+            {
+                WarnIfEveryoneCanRead(path, IsPlainCopy);
                 continue;
+            }
+
             try
             {
                 if (folder.LinkTarget(name) is not null)

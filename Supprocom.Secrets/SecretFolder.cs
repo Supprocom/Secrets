@@ -625,6 +625,27 @@ internal sealed class SecretFolder : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Windows only. The groups that every account is in and whose members the access rules of a file let read it, each
+    /// with its name in English. A rule that denies the same group wins.
+    /// </summary>
+    public static IReadOnlyList<(string Name, string Sid)> GroupsThatCanRead(string path)
+    {
+        FileSystemAccessRule[] rules =
+        [
+            .. new FileInfo(path).GetAccessControl()
+                .GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>()
+        ];
+        (string Name, string Sid)[] everybody =
+            [("Everyone", "S-1-1-0"), ("Authenticated Users", "S-1-5-11"), ("Users", "S-1-5-32-545")];
+        return [.. everybody.Where(group => Says(group.Sid, AccessControlType.Allow) && !Says(group.Sid, AccessControlType.Deny))];
+
+        bool Says(string sid, AccessControlType type) => rules.Any(rule =>
+            rule.IdentityReference.Value == sid && rule.AccessControlType == type &&
+            rule.FileSystemRights.HasFlag(FileSystemRights.ReadData) && !rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly));
+    }
+
     /// <summary>The user ID that owns what a path leads to, or null when that can't be found out.</summary>
     public static uint? OwnerOfPath(string path)
     {
