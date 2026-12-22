@@ -1072,7 +1072,7 @@ internal sealed class SecretFileRuntime
         {
             throw new SupprocomSecretsException(
                 "InvalidSecretSource",
-                "SUPPROCOM_SECRET_SOURCE must be a URI-shaped provider pointer without embedded credentials.");
+                "SUPPROCOM_SECRET_SOURCE isn't a valid address. It must look like azure-keyvault://<your-vault>, with your vault's name in place of <your-vault>, and without a password, ? or #.");
         }
 
         if (uri.Scheme.Equals("env", StringComparison.OrdinalIgnoreCase))
