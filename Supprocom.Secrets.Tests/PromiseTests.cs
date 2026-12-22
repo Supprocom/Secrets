@@ -661,7 +661,9 @@ public sealed class PromiseTests
             var exception = Assert.Throws<SupprocomSecretsException>(() => Start(Configured(chosen)))!;
             TestContext.Progress.WriteLine($"MESSAGE [{situation}] {exception.Message}");
             Assert.That(exception.Code, Is.EqualTo(closed is null ? "InstallationKeyUnavailable" : "InstallationKeyReadDenied"));
-            Assert.That(exception.InnerException, closed is null ? Is.Null : Is.TypeOf<UnauthorizedAccessException>());
+            // What the app's own key store said stays reachable.
+            Assert.That(exception.InnerException, situation == "own store with a missing file" ? Is.TypeOf<SupprocomSecretsException>()
+                : closed is null ? Is.Null : Is.TypeOf<UnauthorizedAccessException>());
             Assert.That(exception.Message, Is.EqualTo(expected));
             Assert.That(exception.Message, Does.Not.Contain(Secret).And.Not.Contain(Convert.ToBase64String(key)).And.Not.Contain(Convert.ToHexString(key)));
             Assert.That(File.ReadAllText(Env), Is.EqualTo(encrypted));
@@ -929,6 +931,7 @@ public sealed class PromiseTests
             : Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName, "chosen.key");
         var first = Options();
         first.File.InstallationKeyPath = chosen;
+        Write("Password=" + Secret + "\n");
         Start(first);
         byte[] encrypted = File.ReadAllBytes(Env);
         // Every path through a link that leads to itself fails with "too many levels of symbolic links".
@@ -950,6 +953,7 @@ public sealed class PromiseTests
     public void AnOldFileIsNotResetWhenTheKeyFolderCannotBeListed(string mode)
     {
         OnlyWhereModesStopThisAccount();
+        Write("Password=" + Secret + "\n");
         Start();
         string key = Directory.GetFiles(OwnKeys, "*.key").Single();
         File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", File.ReadAllBytes(key)));
@@ -990,6 +994,7 @@ public sealed class PromiseTests
         var options = Options();
         string chosen = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName, "chosen.key");
         options.File.InstallationKeyStore = new FileInstallationKeyStore(chosen);
+        Write("Password=" + Secret + "\n");
         Start(options);
         File.Delete(chosen);
         options = Options();
