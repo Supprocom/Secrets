@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Unicode;
 
 namespace Supprocom.Secrets;
 
@@ -358,7 +359,7 @@ internal sealed class SecretFileRuntime
 
         if (file.Exists)
             WarnIfEveryoneCanRead(path, HoldsPlainValue);
-        CloseKeptCopies();
+        CheckKeptCopies(file.IsProtected);
         return file;
     }
 
@@ -491,15 +492,33 @@ internal sealed class SecretFileRuntime
         }
     }
 
-    /// <summary>
-    /// Kept copies that stay plain, because nothing is encrypted, are no file that anybody edits, so group and others
-    /// lose their rights to them. Where that fails and everyone can read one, it is said. What a link leads to is never
-    /// changed: whoever can write to the folder could link any file of the app's account there.
-    /// </summary>
-    private void CloseKeptCopies()
+    // Why a plain kept copy isn't encrypted; null when it can be, or isn't plain.
+    private static string? WhyLeftPlain(string path)
     {
-        if (OperatingSystem.IsWindows())
-            return;
+        try
+        {
+            byte[] content = File.ReadAllBytes(path);
+            if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content))
+                return null;
+            if (new FileInfo(path).LinkTarget is not null)
+                return "it is a link"; // Encrypting it would change whatever file somebody linked there.
+            // ReadKeptCopyAsync gives back text, so other content would be lost.
+            return Utf8.IsValid(content) ? null : "it isn't UTF-8 text";
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Says which plain kept copies can't be encrypted. Kept copies that stay plain are no file that anybody edits, so
+    /// group and others lose their rights to them (not on Windows). Where that fails and everyone can read one, it is
+    /// said. What a link leads to is never changed: whoever can write to the folder could link any file of the app's
+    /// account there.
+    /// </summary>
+    private void CheckKeptCopies(bool encrypting)
+    {
         const UnixFileMode groupAndOthers = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
                                             UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
         string[] copies;
@@ -509,6 +528,8 @@ internal sealed class SecretFileRuntime
         }
         catch (SupprocomSecretsException exception)
         {
+            if (OperatingSystem.IsWindows())
+                return;
             _options.Notify(new SupprocomSecretsNotice(
                 "KeptCopiesNotChecked",
                 $"'{DirectoryPath}' can't be searched for old copies with settings in plain text ({exception.InnerException?.GetType().Name})."));
@@ -517,6 +538,15 @@ internal sealed class SecretFileRuntime
 
         foreach (string path in copies)
         {
+            if (encrypting && WhyLeftPlain(path) is { } why)
+            {
+                _options.Notify(new SupprocomSecretsNotice(
+                    "KeptCopyNotEncrypted",
+                    $"'{path}' holds settings in plain text and couldn't be encrypted ({why}). Delete it or move it away."));
+            }
+
+            if (OperatingSystem.IsWindows())
+                continue;
             try
             {
                 if (new FileInfo(path).LinkTarget is not null)
@@ -786,7 +816,7 @@ internal sealed class SecretFileRuntime
                     value.Length == 0 || EnvValueCipher.IsEncrypted(value) ? null // An empty value stays visibly empty, ready to be filled in.
                     : sameKey && previous.SealedValues.TryGetValue((name.ToUpperInvariant(), value), out string? old) ? old
                     : EnvValueCipher.Encrypt(name, value, key));
-                if (keep is not null && !SecretFileProtectionCodec.IsEnvelope(keep.Content))
+                if (keep is not null && !SecretFileProtectionCodec.IsEnvelope(keep.Content) && Utf8.IsValid(keep.Content))
                     keep = keep with { Content = SecretFileProtectionCodec.Encrypt(keep.Content, key) };
                 bool hasOtherName = previous.WasPlain && InstallationKeys.NameCountOf(FollowLink(path)) > 1;
                 await InstallAsync(path, Encoding.UTF8.GetBytes(text), keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
@@ -856,8 +886,10 @@ internal sealed class SecretFileRuntime
     {
         foreach (string path in KeptCopies())
         {
+            if (new FileInfo(path).LinkTarget is not null)
+                continue;
             byte[] content = await ReadFileAsync(path, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
-            if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content))
+            if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content) || !Utf8.IsValid(content))
                 continue;
             await InstallAsync(path, SecretFileProtectionCodec.Encrypt(content, key), null, null, "EnvFileWriteFailed", cancellationToken, ownerOnly: true)
                 .ConfigureAwait(false);
@@ -866,10 +898,13 @@ internal sealed class SecretFileRuntime
         }
     }
 
+    // Only the copies that can be encrypted count, so that the others don't get the file saved on every start.
     private bool HasPlainKeptCopy() => KeptCopies().Any(path =>
     {
+        if (new FileInfo(path).LinkTarget is not null)
+            return false;
         using FileStream file = Guard("KeptCopyReadFailed", path, () => File.OpenRead(path));
-        return file.ReadByte() is not (-1 or 1);
+        return file.ReadByte() is not (-1 or 1) && Utf8.IsValid(Guard("KeptCopyReadFailed", path, () => File.ReadAllBytes(path)));
     });
 
     private IEnumerable<string> KeptCopies() => Directory.Exists(DirectoryPath)
@@ -901,7 +936,8 @@ internal sealed class SecretFileRuntime
         bool ownerOnly = false)
     {
         string? keptAt = keep is null ? null : CreateUniqueSibling(path, keep.Prefix);
-        path = FollowLink(path);
+        if (!ownerOnly) // A kept copy that has just become a link is replaced, not followed.
+            path = FollowLink(path);
         FilePermissionSnapshot? permissions = Guard(failureCode, path, () => FilePermissionSnapshot.Capture(path));
         if (ownerOnly)
             permissions?.CloseToOthers();

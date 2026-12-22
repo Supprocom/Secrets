@@ -1,3 +1,4 @@
+using System.Text;
 using Microsoft.Extensions.Configuration;
 using NUnit.Framework;
 
@@ -1370,6 +1371,61 @@ public sealed class PromiseTests
         Assert.That(
             options.Notices.Where(item => item.Code == "KeptCopiesNotChecked").Select(item => item.Message),
             Is.EqualTo(new[] { $"'{_app}' can't be searched for old copies with settings in plain text (UnauthorizedAccessException)." }));
+    }
+
+    [Test]
+    public void AKeptCopyThatIsALinkIsNotEncrypted()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Making a link needs rights that a Windows account may not have.");
+        string elsewhere = Directory.CreateDirectory(Path.Combine(_root, "elsewhere")).FullName;
+        string outside = Path.Combine(elsewhere, "somebody's file");
+        byte[] content = Encoding.UTF8.GetBytes("Password=" + Secret + "\n");
+        File.WriteAllBytes(outside, content);
+        Write("Password=" + Secret + "\n");
+        Start();
+        string link = Path.Combine(_app, ".unreadable-made-up");
+        File.CreateSymbolicLink(link, outside);
+        for (int start = 0; start < 2; start++)
+        {
+            var options = Options();
+            Start(options);
+            Assert.That(
+                options.Notices.Where(item => item.Code == "KeptCopyNotEncrypted").Select(item => item.Message),
+                Is.EqualTo(new[] { $"'{link}' holds settings in plain text and couldn't be encrypted (it is a link). Delete it or move it away." }));
+        }
+
+        Assert.That(File.ReadAllBytes(outside), Is.EqualTo(content));
+        Assert.That(new FileInfo(link).LinkTarget, Is.EqualTo(outside));
+    }
+
+    [TestCase("an old copy")]
+    [TestCase("the .env that can't be read")]
+    public void ContentThatIsNotUtf8IsKeptByteForByte(string what)
+    {
+        byte[] content = [.. Encoding.Unicode.GetPreamble(), .. Encoding.Unicode.GetBytes("Password=" + Secret + "\n")];
+        SupprocomSecretsOptions options;
+        if (what == "an old copy")
+        {
+            Write("Password=" + Secret + "\n");
+            Start();
+            File.WriteAllBytes(Path.Combine(_app, ".unreadable-made-up"), content);
+            options = Options();
+        }
+        else
+        {
+            options = WithRecovery(Options());
+            File.WriteAllBytes(Env, content);
+        }
+
+        Start(options);
+        string kept = Directory.GetFiles(_app, ".unreadable-*").Single();
+        Assert.That(File.ReadAllBytes(kept), Is.EqualTo(content));
+        if (!OperatingSystem.IsWindows())
+            Assert.That(File.GetUnixFileMode(kept), Is.EqualTo(UnixFileMode.UserRead | UnixFileMode.UserWrite));
+        Assert.That(
+            options.Notices.Where(item => item.Code == "KeptCopyNotEncrypted").Select(item => item.Message),
+            Is.EqualTo(new[] { $"'{kept}' holds settings in plain text and couldn't be encrypted (it isn't UTF-8 text). Delete it or move it away." }));
     }
 
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
