@@ -310,7 +310,7 @@ internal sealed class InstallationKeys(
             return await ReadOwnAsync(known, cancellationToken).ConfigureAwait(false);
 
         if (HasOldKey && !CanRetireOldKey)
-            return await FileStore(OldPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
+            return await FileStore(OldPath).ReadExistingKeyToWriteWithAsync(cancellationToken).ConfigureAwait(false);
 
         string own = OwnDirectory();
         byte[] key = await FileInstallationKeyStore.CreateInDirectoryAsync(own, cancellationToken).ConfigureAwait(false);
@@ -422,6 +422,8 @@ internal sealed class InstallationKeys(
     {
         if (options.InstallationKeyStore is { } store)
         {
+            if (create && store is FileInstallationKeyStore file)
+                return await file.GetOrCreateKeyToWriteWithAsync(cancellationToken).ConfigureAwait(false);
             return create
                 ? await store.GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false)
                 : await store.ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
@@ -432,7 +434,7 @@ internal sealed class InstallationKeys(
         if (options.InstallationKeyPath is not { } path)
             return null;
         return create
-            ? await FileStore(path).GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false)
+            ? await FileStore(path).GetOrCreateKeyToWriteWithAsync(cancellationToken).ConfigureAwait(false)
             : await FileStore(path).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -542,6 +544,18 @@ internal sealed class InstallationKeys(
 
     /// <summary>The user ID that owns a file, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? OwnerOf(string path) => FileFact(path, wanted: 0x8, offset: 20);
+
+    /// <summary>
+    /// In a folder that every account can write to, anybody can put a file or a link. The account that <paramref name="owner"/>
+    /// names is a stranger there unless it's the app's, root or the folder's owner; only a stranger is returned.
+    /// </summary>
+    internal static uint? StrangerIn(string folder, Func<uint?> owner) =>
+        !OperatingSystem.IsWindows() && File.GetUnixFileMode(folder).HasFlag(UnixFileMode.OtherWrite) &&
+        owner() is { } id && id != 0 && id != InstalledProviders.EffectiveUser() &&
+        OwnerOf(folder) is { } holder && id != holder ? id : null;
+
+    /// <summary>The user ID that owns an open key file. The tests replace it.</summary>
+    internal static Func<SafeFileHandle, uint?> KeyOwnerOf { get; set; } = OwnerOf;
 
     /// <summary>The user ID that owns a link itself, not what it leads to. The tests replace it.</summary>
     internal static Func<string, uint?> LinkOwnerOf { get; set; } = path => FileFact(path, wanted: 0x8, offset: 20, flags: 0x100);

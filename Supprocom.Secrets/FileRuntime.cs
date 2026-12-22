@@ -634,14 +634,14 @@ internal sealed class SecretFileRuntime
             RefuseFolder(path);
             if (new FileInfo(path) is not { LinkTarget: not null } link)
                 return path;
-            return OperatingSystem.IsLinux() ? FollowCheckedLinks(path) : link.ResolveLinkTarget(returnFinalTarget: true)!.FullName;
+            return OperatingSystem.IsLinux() ? FollowCheckedLinks(path, RefuseLinkOfAStranger) : link.ResolveLinkTarget(returnFinalTarget: true)!.FullName;
         });
 
     /// <summary>
     /// Resolves a link step by step and checks each link on the way, links to folders included. What comes out has no
     /// link in it, and it's what gets read and written, so a link can't be exchanged between the check and the use.
     /// </summary>
-    private static string FollowCheckedLinks(string path)
+    internal static string FollowCheckedLinks(string path, Action<string, string> check)
     {
         string folder = InstallationKeys.RealPath(Path.GetDirectoryName(path)!);
         var rest = new Stack<string>([Path.GetFileName(path)]);
@@ -658,7 +658,7 @@ internal sealed class SecretFileRuntime
 
             if (++links > 40)
                 throw new IOException("Too many links.");
-            RefuseLinkOfAStranger(next, folder);
+            check(next, folder);
             if (Path.IsPathRooted(target))
                 folder = "/";
             string[] parts = target.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -672,9 +672,7 @@ internal sealed class SecretFileRuntime
     // In a folder that every account can write to, anybody can put a link, so only some owners' links are followed there.
     private static void RefuseLinkOfAStranger(string link, string folder)
     {
-        if (!OperatingSystem.IsWindows() && File.GetUnixFileMode(folder).HasFlag(UnixFileMode.OtherWrite) &&
-            InstallationKeys.LinkOwnerOf(link) is { } owner && owner != 0 && owner != InstalledProviders.EffectiveUser() &&
-            InstallationKeys.OwnerOf(folder) is { } holder && owner != holder)
+        if (InstallationKeys.StrangerIn(folder, () => InstallationKeys.LinkOwnerOf(link)) is { } owner)
         {
             throw new SupprocomSecretsException(
                 "LinkOfAnotherAccount",

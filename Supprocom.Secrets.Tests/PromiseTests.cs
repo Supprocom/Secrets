@@ -1708,6 +1708,71 @@ public sealed class PromiseTests
         }
     }
 
+    [Test]
+    public async Task NothingIsWrittenWithAStrangersKeyWhereEverybodyCanWrite(
+        [Values("InstallationKeyPath", "file store", "old key", "link")] string place)
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("The owner of a file is read on Linux.");
+        byte[] key = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        string shared = place == "old key" ? _app : Directory.CreateDirectory(Path.Combine(_root, "shared")).FullName;
+        string chosen = place == "old key" ? OldKey : Path.Combine(shared, "chosen.key");
+        if (place == "link")
+        {
+            string target = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName, "real.key");
+            File.WriteAllBytes(target, key);
+            File.CreateSymbolicLink(chosen, target);
+        }
+        else
+        {
+            File.WriteAllBytes(chosen, key);
+        }
+
+        SetMode(shared, (UnixFileMode)0b111_111_111);
+        SupprocomSecretsOptions Chosen()
+        {
+            var options = Options();
+            if (place == "file store")
+                options.File.InstallationKeyStore = new FileInstallationKeyStore(chosen);
+            else if (place != "old key")
+                options.File.InstallationKeyPath = chosen;
+            return options;
+        }
+
+        Func<string> data = InstallationKeys.DataFolder;
+        Func<SafeFileHandle, uint?> owner = InstallationKeys.KeyOwnerOf;
+        Func<string, uint?> linkOwner = InstallationKeys.LinkOwnerOf;
+        try
+        {
+            if (place == "old key")
+                InstallationKeys.DataFolder = () => ""; // No better place for a key, so the old one stays in use.
+            Write("Password=" + Secret + "\n");
+            Start(Chosen());
+            byte[] encrypted = File.ReadAllBytes(Env);
+            // The 0.1 form, which a read would rewrite as a file of the app's own.
+            File.WriteAllText(chosen, Convert.ToBase64String(key));
+            if (place == "link")
+                InstallationKeys.LinkOwnerOf = path => path.EndsWith("chosen.key", StringComparison.Ordinal) ? 4242u : linkOwner(path);
+            else
+                InstallationKeys.KeyOwnerOf = _ => 4242u;
+
+            Assert.That(Start(Chosen())["Password"], Is.EqualTo(Secret), "a start that only reads goes on");
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(
+                () => new SupprocomSecretFileStore(Chosen()).SetAsync("Port", "25"))!;
+            Assert.That(exception.Code, Is.EqualTo("KeyOfAnotherAccount"));
+            Assert.That(exception.Message, Does.Contain("chosen.key").Or.Contain(".installation.key"));
+            Assert.That(exception.Message, Does.Contain("belongs to account 4242"));
+            Assert.That(File.ReadAllBytes(Env), Is.EqualTo(encrypted));
+            Assert.That(File.ReadAllText(chosen), Is.EqualTo(Convert.ToBase64String(key)));
+        }
+        finally
+        {
+            InstallationKeys.DataFolder = data;
+            InstallationKeys.KeyOwnerOf = owner;
+            InstallationKeys.LinkOwnerOf = linkOwner;
+        }
+    }
+
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
     private SupprocomSecretsOptions WithRecovery(SupprocomSecretsOptions options)
     {

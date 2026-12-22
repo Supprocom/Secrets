@@ -37,14 +37,27 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         _warn = warn;
     }
 
-    public async Task<byte[]> GetOrCreateKeyAsync(CancellationToken cancellationToken = default)
+    public Task<byte[]> GetOrCreateKeyAsync(CancellationToken cancellationToken = default) =>
+        GetOrCreateAsync(toWriteWith: false, cancellationToken);
+
+    public Task<byte[]> ReadExistingKeyAsync(CancellationToken cancellationToken = default) =>
+        ReadExistingAsync(toWriteWith: false, cancellationToken);
+
+    // New values are never written with a key that a stranger put there.
+    internal Task<byte[]> GetOrCreateKeyToWriteWithAsync(CancellationToken cancellationToken) =>
+        GetOrCreateAsync(toWriteWith: true, cancellationToken);
+
+    internal Task<byte[]> ReadExistingKeyToWriteWithAsync(CancellationToken cancellationToken) =>
+        ReadExistingAsync(toWriteWith: true, cancellationToken);
+
+    private async Task<byte[]> GetOrCreateAsync(bool toWriteWith, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         SemaphoreSlim keyLock = KeyLocks.GetOrAdd(_path, _ => new SemaphoreSlim(1, 1));
         await keyLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await GetOrCreateKeyCoreAsync(cancellationToken).ConfigureAwait(false);
+            return await GetOrCreateKeyCoreAsync(toWriteWith, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -52,7 +65,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         }
     }
 
-    public async Task<byte[]> ReadExistingKeyAsync(CancellationToken cancellationToken = default)
+    private async Task<byte[]> ReadExistingAsync(bool toWriteWith, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         SemaphoreSlim keyLock = KeyLocks.GetOrAdd(_path, _ => new SemaphoreSlim(1, 1));
@@ -66,7 +79,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                     $"The existing installation key '{_path}' is unavailable.");
             }
 
-            return await ReadKeyAsync(cancellationToken).ConfigureAwait(false);
+            return await ReadKeyAsync(toWriteWith, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -86,7 +99,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
     internal static Task<bool> KeepInDirectoryAsync(string directory, byte[] key, CancellationToken cancellationToken) =>
         InstallAsync(Path.Combine(directory, $"{EnvValueCipher.KeyId(key)}.key"), key, cancellationToken);
 
-    private async Task<byte[]> GetOrCreateKeyCoreAsync(CancellationToken cancellationToken)
+    private async Task<byte[]> GetOrCreateKeyCoreAsync(bool toWriteWith, CancellationToken cancellationToken)
     {
         if (!File.Exists(_path))
         {
@@ -96,7 +109,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
             CryptographicOperations.ZeroMemory(key);
         }
 
-        byte[] existing = await ReadKeyAsync(cancellationToken).ConfigureAwait(false);
+        byte[] existing = await ReadKeyAsync(toWriteWith, cancellationToken).ConfigureAwait(false);
         try
         {
             // The process that created it may have stopped before the disk had its name.
@@ -200,14 +213,43 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<byte[]> ReadKeyAsync(CancellationToken cancellationToken)
+    private async Task<byte[]> ReadKeyAsync(bool toWriteWith, CancellationToken cancellationToken)
     {
         RestrictExistingKey();
 
         byte[] content;
+        SupprocomSecretsException? stranger = null;
         try
         {
-            content = await File.ReadAllBytesAsync(_path, cancellationToken).ConfigureAwait(false);
+            // A link's owner is looked at by its name, the file's on the open file that is read.
+            string file = _path;
+            if (OperatingSystem.IsLinux())
+            {
+                try
+                {
+                    file = SecretFileRuntime.FollowCheckedLinks(_path, (link, folder) =>
+                    {
+                        if (InstallationKeys.StrangerIn(folder, () => InstallationKeys.LinkOwnerOf(link)) is { } owner)
+                            throw KeyOfAStranger(link, owner, folder);
+                    });
+                }
+                catch (SupprocomSecretsException exception)
+                {
+                    stranger = exception;
+                }
+            }
+
+            await using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous);
+            string holding = Path.GetDirectoryName(Path.GetFullPath(file))!;
+            if (InstallationKeys.StrangerIn(holding, () => InstallationKeys.KeyOwnerOf(stream.SafeFileHandle)) is { } other)
+                stranger ??= KeyOfAStranger(file, other, holding);
+            if (toWriteWith && stranger is not null)
+                throw stranger;
+
+            using var buffer = new MemoryStream();
+            await stream.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+            content = buffer.ToArray();
+            CryptographicOperations.ZeroMemory(buffer.GetBuffer());
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -232,7 +274,9 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
 
         try
         {
-            await MigrateLegacyKeyAsync(key, cancellationToken).ConfigureAwait(false);
+            // A rewritten file would be the app's own, and a stranger's key in it would pass for one.
+            if (stranger is null)
+                await MigrateLegacyKeyAsync(key, cancellationToken).ConfigureAwait(false);
             return key;
         }
         catch
@@ -241,6 +285,11 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
             throw;
         }
     }
+
+    private static SupprocomSecretsException KeyOfAStranger(string path, uint owner, string folder) => new(
+        "KeyOfAnotherAccount",
+        $"'{path}' belongs to account {owner}, which owns neither the app nor the folder '{folder}', where every account can write, " +
+        "so nothing was written with this key. Put a key of the app's account there, or keep the key in a folder that only the app can write to.");
 
     // A key on a read-only mount works as it is. Its owner is told when other accounts can read it.
     private void RestrictExistingKey()
