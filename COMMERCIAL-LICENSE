@@ -1,10 +1,10 @@
-SUPPROCOM COMMERCIAL LICENSE, VERSION 3.1
+SUPPROCOM COMMERCIAL LICENSE, VERSION 4.0
 
 > **This license is for businesses only. It begins when your Polar subscription begins and ends when that
-> subscription ends, except for versions you have earned by 12 months in a row (section 5). Your subscription must
-> be at the tier for your business (section 10). A one-time Client License, bought on top of your subscription,
-> covers work for one client above your tier for one calendar year (section 6A.4). You buy both through Polar, the
-> Licensor's reseller and merchant of record.**
+> subscription ends, except for versions you have earned by 12 months in a row (section 5). Your subscription
+> must be at the tier for your business (section 10). A client that gets your source code needs a subscription
+> of its own, which you may buy for it (section 6A). You buy through Polar, the Licensor's reseller and merchant
+> of record.**
 
 ## 1. Parties and what this is
 
@@ -16,14 +16,13 @@ SUPPROCOM COMMERCIAL LICENSE, VERSION 3.1
    version 3 (AGPL-3.0), is also available under this license (the "Software"). This covers every such
    Supprocom project.
 3. While you hold an active Subscription (section 2), you may use the Software under this license instead of the
-   AGPL-3.0. A Client License (section 2) does the same for work for one client during one calendar year (section
-   6A.4). Otherwise the AGPL-3.0 applies, except to Fallback Versions you keep under section 7.2.
+   AGPL-3.0. Otherwise the AGPL-3.0 applies, except where section 7 or 12.3 gives you a license.
 
 ## 2. Definitions
 
 - "Licensor": the person named in section 1.1, the holder of the economic rights in the Software.
-- "Polar": Polar Software, Inc., the Licensor's reseller and merchant of record, from which the Licensee buys the
-  Subscription and the Client License under Polar's Checkout Buyer Terms (https://polar.sh/legal/checkout-buyer-terms).
+- "Polar": Polar Software, Inc., the Licensor's reseller and merchant of record, from which the Subscription is
+  bought under Polar's Checkout Buyer Terms (https://polar.sh/legal/checkout-buyer-terms).
 - "Employee": a person employed by the business under an employment contract. Contractors, owners who are not
   employed by the business, and people working for it under any other contract are not Employees.
 - "Annual Revenue": the business's revenue in its last completed financial year; in its first financial year,
@@ -40,39 +39,51 @@ SUPPROCOM COMMERCIAL LICENSE, VERSION 3.1
   Small Licensee nor an Enterprise.
 - "Non-profit organisation": an organisation that by law or its statutes may not distribute profit to its
   owners, members or founders. Public authorities, such as ministries, agencies and municipalities, and public
-  institutions, such as public universities and research institutes, are non-profit organisations.
-- "Licensee": the Small Licensee, Business or Enterprise for which a Subscription or a Client License is
-  held, together with everyone who works for it (employees and contractors) while acting for it. Each legal entity
-  is a separate Licensee: a parent, subsidiary or sister company needs its own Subscription. One Subscription
-  licenses one Licensee. Its own Employees and Annual Revenue decide its category.
+  institutions, such as public universities and research institutes, are non-profit organisations. For this
+  license, a non-profit organisation's own activities count as its trade, business, craft or profession.
+- "Licensee": the Small Licensee, Business or Enterprise for which a Subscription is held, together with
+  everyone who works for it (employees and contractors) while acting for it. Each legal entity is a separate
+  Licensee: a parent, subsidiary or sister company needs its own Subscription, unless it only uses a Licensee
+  Product as an end user (section 6A.1). One Subscription licenses one Licensee. Its own Employees and Annual
+  Revenue decide its category.
 - "Subscription": a paid subscription to the Supprocom Commercial License, bought from Polar through the
-  Licensor's checkout (https://supprocom.mkn8rn.com/), held by the Licensee or by a person who works for it and
-  pays for it on the Licensee's behalf, at a tier priced at least:
+  Licensor's checkout (https://supprocom.mkn8rn.com/), by the Licensee, or by someone else for it and in its
+  legal name, at a tier priced at least:
   - EUR 12 per year, billed yearly, for a Small Licensee;
   - EUR 100 per month, or EUR 1,000 per year, for a Business;
   - EUR 1,000 per month, or EUR 10,000 per year, for an Enterprise;
-  before any tax Polar adds. Moving to another tier or billing cycle with no gap between the two continues the
-  same Subscription, and its Paid Months stay consecutive.
-- "Client License": a one-time purchase from Polar through the Licensor's checkout, made on top of an active
-  Subscription, that licenses work for one client, a single legal entity or private person, named at purchase by its
-  legal name, during the calendar year in which it is bought (section 6A.4), priced at least, before any tax Polar
-  adds:
-  - EUR 200 for a client that is a Business;
-  - EUR 2,000 for a client that is an Enterprise.
+  before any tax Polar adds. Moving to another tier, billing cycle or payer with no gap between the two
+  continues the same Subscription, and its Paid Months stay consecutive. So does starting one within 30 days
+  after a Client Subscription ends. A Subscription, including a Client Subscription, stays one even if its tier
+  is too low for the Licensee's category; sections 8 and 10 apply to it.
+- "Client Subscription": a Subscription bought for one client, by the client or by someone else for it, as a
+  one-time purchase in the client's legal name, at the yearly price for the client's own category. It is one
+  paid yearly billing period of 365 days, counting the day of purchase as the first day, and does not renew. If
+  the client already has a Subscription on that day, the 365 days start on the day after that Subscription's
+  last paid billing period ends, including renewals paid later.
 - "Subscription Period": the time from the first payment of a Subscription to the end of the last billing
   period that has been paid, as Polar records it.
 - "Paid Month": one month of the Subscription Period that has been paid, as Polar records it. Each month of a
   paid yearly billing period is a Paid Month, so one paid year counts as 12 consecutive Paid Months.
 - "Version": a release of a Supprocom project published as a package, together with its source code at the
   commit it was built from; for a project without packages, its default branch as it stood on a given day.
-- "Fallback Version": a Version released before the first day of a run of 12 consecutive Paid Months that the
-  Licensee has completed.
-- "Licensee Product": software or a service made by the Licensee that includes, links to, or runs the Software.
+- "Fallback Version": a Version released before the first day of any run of 12 consecutive Paid Months that the
+  Licensee has completed. After a completed Client Subscription, also every Version in a Licensee Product as it
+  was delivered to the client from the day of purchase to the end of those 365 days, or by an earlier Delivery
+  that it covers (section 8). These delivered Versions are kept for that product and its further development.
+- "Licensee Product": software or a service made by the Licensee, or for it by someone else, that includes,
+  links to, or runs the Software.
+- "Delivery" to a client: giving a client or customer, directly or through someone else, source code of a
+  Licensee Product that relies on the Software, or access to it, with which they can develop that product
+  further. While a client has such access, each change it can get is a new Delivery. Documentation, interfaces
+  and sample code for plugins are not a Delivery, and end users may write and run plugins that do not use the
+  Software directly.
 
 ## 3. Who may take this license
 
 This license is offered only to persons acting for purposes of their trade, business, craft or profession. It is
-not offered to consumers. A consumer may use the Software under the AGPL-3.0.
+not offered to consumers. A consumer may use the Software under the AGPL-3.0, and a product given to it as
+sections 6A.1 and 6A.2 allow.
 
 ## 4. How the license is concluded
 
@@ -80,16 +91,17 @@ not offered to consumers. A consumer may use the Software under the AGPL-3.0.
    from the Licensor's checkout. For each Version, the text that governs is the COMMERCIAL-LICENSE file in that
    project's own GitHub repository (https://github.com/Supprocom/<project>) at the commit the Version was built
    from; for a project without packages, the file on the default branch on the day concerned. It prevails over
-   every other copy, including copies inside packages. A Version released before this text, without a
-   COMMERCIAL-LICENSE file or with an earlier version of it, may also be used under this text.
-2. By starting a Subscription, at any tier, or by buying a Client License, the Licensee accepts, for each Version it
-   uses, the text that governs that Version under point 1. The Licensee confirms it has read this text and can store
-   and reproduce it.
-3. Polar's terms govern the Subscription and the Client License themselves: billing, payment, cancellation and
-   refunds. This license governs the Software.
-4. Only a Subscription or a Client License gives this license. Payment by any other means, such as a GitHub Sponsors
-   sponsorship, a donation or a direct payment to the Licensor, does not give it, until the Licensor publishes a new
-   version of this license that says otherwise (section 14).
+   every other copy, including copies inside packages. A Version released before this text, without that file or
+   with an earlier version of it, is governed by this text instead.
+2. By starting a Subscription, at any tier, the Licensee accepts, for each Version it uses, the text that
+   governs that Version under point 1. The Licensee confirms it has read this text and can store and reproduce
+   it. Whoever starts a Subscription for someone else confirms that this Licensee has authorised it to accept
+   this text on its behalf. The Licensee may also authorise it afterwards.
+3. Polar's terms govern the Subscription itself: billing, payment, cancellation and refunds. This license
+   governs the Software.
+4. Only a Subscription gives this license. Payment by any other means, such as a GitHub Sponsors sponsorship, a
+   donation or a direct payment to the Licensor, does not give it, until the Licensor publishes a new version of
+   this license that says otherwise (section 14).
 
 ## 5. Grant
 
@@ -97,14 +109,11 @@ The Licensor grants the Licensee a worldwide, non-exclusive, non-transferable li
 to:
 
 1. reproduce, use and adapt (modify) every version of the Software;
-2. include the Software, modified or not, in Licensee Products, distribute them in object form, and make them
-   available to the public over a network;
+2. include the Software, modified or not, in Licensee Products, distribute them in object form, and in source
+   form as section 6A allows, and make them available to the public over a network;
 
 all without the obligations of the AGPL-3.0, including the obligation to publish source code or to offer it to
 users who interact with the Software over a network.
-
-A Client License gives the same license for its calendar year, while the Licensee holds an active Subscription, only
-to make Licensee Products for its client and deliver them to that client (section 6A.4).
 
 Each time the Licensee completes 12 consecutive Paid Months, the license to every Fallback Version becomes
 perpetual: it lasts for the whole term of copyright, also after the Subscription ends, subject to sections 6, 8 and
@@ -117,77 +126,73 @@ The Licensee may not:
 1. distribute the Software's source code, modified or not, except under the AGPL-3.0, or as part of a Licensee
    Product delivered to a client under section 6A;
 2. sell, license or offer the Software on its own, or as a product whose main value is the Software itself;
-3. sublicense, assign or transfer this license, except that a Licensee Product's end users may use the
-   Software as part of that product, clients may use and distribute it under section 6A, and section 21 allows a
-   transfer;
+3. sublicense, assign or transfer this license, except that a Licensee Product's end users may use the Software
+   only as part of that product and may pass its binaries on unchanged, and section 21 allows a transfer;
 4. remove or change the Licensor's copyright notices.
 
-## 6A. Client work
+## 6A. Customers and clients
 
-1. A Licensee may make a Licensee Product for a client and deliver it under its own Subscription when, on the day
-   of delivery, the Subscription is at least at the tier the client's category needs. A client that is a private
-   person counts as a Small Licensee for this section.
-2. The client may use the delivered Licensee Product, change it, and distribute it or make it available to its own
-   users, as long as each Supprocom package in it stays on the major and minor version number that package was
-   delivered with. To modify the Software in it, to use the Software in anything else, or to distribute the
-   Software apart from that product, the client needs its own Subscription.
-3. Work for a client may instead be done under the client's own Subscription at its own tier. The Licensee then
-   works under the client's license as the client's contractor (section 2, "Licensee").
-4. For any other delivery to a client, the Licensee needs, on top of its active Subscription, a Client License for
-   that client, bought in the calendar year of the delivery. A Client License covers every Licensee Product the
-   Licensee makes for that client and delivers to it in that calendar year while the Licensee holds an active
-   Subscription. Copies delivered under it stay licensed for the client under point 2, also after that year or the
-   Subscription ends.
-5. For each Supprocom package in a delivered Licensee Product, any later Version of that package with the same
-   major and minor version number, other than a pre-release (a version number with a suffix after "-"), may be
-   put into that product, by the Licensee or by the client, without a Subscription and whatever tier the
-   Licensee is at. Point 2 does not restrict this.
-6. A Client License bought while the Licensee holds no active Subscription gives no license. The Licensor may cancel
-   it and refund what was paid for it, through Polar. Where the Licensor can't match a Client License to an active
-   Subscription of the Licensee, it may ask the Licensee for the email address used for that Subscription, and may
-   cancel and refund the Client License if that address is not given within 30 days of the request.
-7. Running a Licensee Product for a client and giving the client access to it is not a delivery to that client, as
-   long as the client has no copy of it that it could run elsewhere, no substantive administrative control over it
-   or the machines it runs on, no development access to it (such as its source code or the means to change it), and
-   no ownership or control link with the Licensee, and so relies on the Licensee for every change. Hosting is a
-   delivery where it is a service separate from the development: the client could host the product wherever it
-   chooses and only happens to host it with the Licensee. If any of these conditions stops being true, the product
-   counts as delivered to the client from that day.
+1. The Licensee's own Subscription is enough to give anyone the binaries (the object form) of its own product, a
+   Licensee Product, including one made to order, or access to it over a network, whatever the recipients' size
+   and number. The Software goes along only as part of that product, never on its own (section 6.2), and the
+   recipients are end users of that product (section 6.3).
+2. The Licensee may give a client source code of a Licensee Product, or access to it (a "Delivery", section 2),
+   only if the client has a Subscription of its own on the day of the Delivery, at the tier its own category
+   needs (section 10), or a perpetual license to every Version in that product (section 7.2). A Client
+   Subscription may be bought for the client (section 4.2). The client is then the Licensee of that
+   Subscription, with the same rights and duties as if it had bought it itself. Nothing the buyer does or fails
+   to do counts against the client until the Licensor has written to the client and given it 30 days to put it
+   right. A private person who gets the product for purposes outside any trade, business, craft or profession
+   needs no Subscription, and may use and change it for those purposes, whatever section 6.3 says.
+3. Whoever works for a client under the client's own Subscription or perpetual license needs no Subscription of
+   its own for that work, including delivering it to that client (section 2, "Licensee").
+4. When the client's Subscription ends, the client may go on using each Licensee Product as it was delivered to
+   it, as an end user. To develop it further with the Software, or to use what it has itself developed with the
+   Software since the Delivery, the client needs an active Subscription or a perpetual license to every Version
+   in it (section 7.2). It may still receive binaries under point 1.
+5. For each Supprocom package in a Licensee Product given to a client or an end user, any later Version of that
+   package with the same major and minor version number, other than a pre-release (a version number with a
+   suffix after "-"), may be put into that product, by the Licensee or the recipient, without a Subscription,
+   and the product may be rebuilt for that. A Version put in this way is licensed as the one it replaces was.
+   Section 6.3 does not restrict this.
 
 ## 7. When the Subscription ends
 
-1. The license for the Subscription Period under section 5 ends when the Subscription Period ends: at the end of the
-   last paid billing period, after the Subscription is cancelled or lapses because a payment fails.
+1. The license for the Subscription Period under section 5 ends when the Subscription Period ends: at the end of
+   the last paid billing period, after the Subscription is cancelled, lapses because a payment fails or, as a
+   Client Subscription, does not renew.
 2. After that, the Licensee keeps a perpetual license to every Fallback Version, if it has any.
-3. Copies of Licensee Products delivered to end users or clients during the Subscription Period stay licensed for
-   them: for end users as delivered, and for clients under sections 6A.2 and 6A.5.
-4. Any other use falls under the AGPL-3.0, unless the Licensee starts a new Subscription. Consecutive Paid Months
-   count again from the start of the new Subscription.
+3. Copies of Licensee Products given to end users or clients during the Subscription Period stay licensed for
+   them: for end users under sections 6.3 and 6A.5, and for clients under sections 6A.2, 6A.4 and 6A.5.
+4. Any other use, except under section 12.3, falls under the AGPL-3.0, unless the Licensee starts a new
+   Subscription. Consecutive Paid Months count again from the start of the new Subscription.
 
 ## 8. Ending for breach
 
 This license ends if the Licensee breaks section 6, 6A or 10 and doesn't fix it within 30 days of written notice
-from the Licensor (email to the address the Licensee gave at checkout is enough). A Licensee fixes a breach of
-section 6A or 10 by moving to the tier it needs, or, for a client, by buying the Client License it needed or by the
-client starting its own Subscription. A Client License bought, or a Subscription the client starts, to fix a breach
-covers the deliveries the breach concerns, whatever year they were made in. One Client License is needed for each
-calendar year with such deliveries. Unless the Licensee fixes the breach with a Client License, it also pays the
-Licensor the difference between what it paid and the price of the tier it needed, on the same billing cycle, for
-every billing period it underpaid, with statutory default interest under Croatian law from the day each of those
-billing periods started. It pays through Polar, at a checkout for that amount that the Licensor sends it. A Licensee
-that finds an underpayment itself, before any notice from the Licensor, asks for that checkout at
-supprocom@mkn8rn.com and pays the difference without interest.
-Copies of Licensee Products already delivered stay licensed: for end users as delivered, and for clients under
-sections 6A.2 and 6A.5.
+from the Licensor (email to the address given at checkout is enough; for a client whose Subscription someone
+else bought, section 6A.2 applies too). A Licensee fixes a breach of section 10 by moving to the tier it needs,
+and a breach of section 6A by a Client Subscription for that client for each 365 days, counted from the first
+such Delivery, in which there was one. These cover those deliveries, and nothing more is owed for them. Where
+only the tier of the client's Subscription was too low, paying the difference is enough. For a breach of section
+10, the Licensee also pays the Licensor the difference between what it paid and the price of the tier it needed,
+on the same billing cycle, for every billing period it underpaid, with statutory default interest under Croatian
+law from the day each of those billing periods started. It pays through Polar, at a checkout for that amount
+that the Licensor sends it. A Licensee that finds an underpayment itself, before any notice from the Licensor,
+asks for that checkout at supprocom@mkn8rn.com and pays the difference without interest.
+Copies of Licensee Products already given to end users or clients stay licensed: for end users under sections
+6.3 and 6A.5, and for clients under sections 6A.2, 6A.4 and 6A.5.
 
 ## 9. Proof
 
-The Subscription, as recorded by Polar, is the proof of license, including which months were paid. A Client
-License, as recorded by Polar with the client's name and its calendar year, is the proof for that client and year.
-The Licensee gives the Licensor the email address it used at checkout and its legal name on request, so the
-Licensor can check. The Licensee keeps its own record of its Paid Months, such as Polar's receipts. The privacy
-notice at https://supprocom.mkn8rn.com/privacy/ explains how the Licensor uses personal data it receives through
-Polar or from the Licensee.
+The Subscription, as recorded by Polar, is the proof of license, including which months were paid. For a Client
+Subscription, the proof is Polar's order with the day of purchase and the client's legal name as entered at
+checkout. The Licensor confirms both in writing to the buyer or the client on request, also after the license
+has ended. A mistake in that name does not affect the license and is corrected on request. The Licensee gives
+the Licensor the email address used at checkout, if it knows it, and its legal name on request, so the Licensor
+can check. The Licensee keeps its own record of its Paid Months, such as Polar's receipts. The privacy notice at
+https://supprocom.mkn8rn.com/privacy/ explains how the Licensor uses personal data it receives through Polar or
+from the Licensee.
 
 The Licensor may ask the Licensee for its legal name, address and registration or tax number, and for other
 information reasonably needed to confirm that it acts for purposes of its trade, business, craft or profession
@@ -199,13 +204,13 @@ are not Paid Months, and the license ends as under section 7.
 
 ## 10. Category
 
-1. A Licensee's category is measured on the day each of its billing periods starts. A client's category is measured
-   on the day of each delivery to it, and, for a Client License, on the day the Client License is bought.
+1. A Licensee's category is measured on the day each of its billing periods starts; for a Client Subscription,
+   on the day of purchase.
 2. A Licensee may not license at a tier below the one its category needs. A Licensee whose category rises needs
    the higher tier from its next billing period.
 3. A person who works for a Business or an Enterprise is covered for that work only by that Licensee's
-   Subscription. This does not apply to a Licensee Product that another Licensee delivers to it under section 6A,
-   or runs for it under section 6A.7.
+   Subscription or perpetual license. This does not apply to a Licensee Product that the Business or Enterprise
+   uses as an end user (section 6.3), or to work on a Licensee Product for it before the first Delivery.
 
 ## 11. Rights the law gives you anyway
 
@@ -236,24 +241,25 @@ heritage institutions. The author's moral rights are not affected.
 
 1. The Licensor is not liable for damage caused by ordinary negligence, except as set out in point 3.
 2. Where the Licensor is liable for ordinary negligence despite point 1, its liability is limited to the amounts
-   the Licensee paid in the 12 months before the claim.
+   paid for the Licensee's Subscription in the 12 months before the claim or, if that is more, for the billing
+   period running on the day of the claim.
 3. Nothing in this license excludes or limits liability that the law does not allow to be excluded or limited,
    including liability for intent or gross negligence, for death or personal injury, and under the law on
    liability for defective products.
 
 ## 14. Changes
 
-The Licensor may publish new versions of this license. A new version governs only Versions of the Software released
-with it, and earlier Versions where it says so (as section 4.1 does); earlier Versions otherwise stay under the text
-they were released with. The Licensor may also change the amounts. A new amount applies from the Licensee's next
-billing period that starts at least 30 days after the Licensor announces it in the repositories and on the
-Licensor's website (https://supprocom.mkn8rn.com/), and to Client Licenses bought at least 30 days after that
-announcement. No change takes away a perpetual license already granted to a Fallback Version. A Licensee that
-doesn't accept a change may end its Subscription, and section 7 applies.
+The Licensor may publish new versions of this license. A new version governs only Versions of the Software
+released with it, and earlier Versions where it says so (as section 4.1 does); earlier Versions otherwise stay
+under the text they were released with. The Licensor may also change the amounts. A new amount applies from the
+Licensee's next billing period that starts at least 30 days after the Licensor announces it in the repositories
+and on the Licensor's website (https://supprocom.mkn8rn.com/). It never applies to a period already paid. No
+change takes away a perpetual license already granted to a Fallback Version. A Licensee that doesn't accept a
+change may end its Subscription, and section 7 applies.
 
-The Licensor may retire any tier, or stop offering Subscriptions or Client Licenses, at any time and without
-notice. A Subscription that continues on a retired tier stays a Subscription. A Subscription that ends because its
-tier is retired ends as under section 7.
+The Licensor may retire any tier, or stop offering Subscriptions, at any time and without notice. A Subscription
+that continues on a retired tier stays a Subscription. A Subscription that ends because its tier is retired ends
+as under section 7.
 
 ## 15. Severability
 
@@ -289,21 +295,22 @@ section 5.
 
 ## 20. Payments, taxes and invoices
 
-1. Polar is the merchant of record for the Subscription and the Client License. It resells them, bills them,
-   accounts for the VAT and other taxes on them as the law requires, and issues the Licensee's invoice or receipt.
-   The Licensor does not invoice the Licensee for them and is not a party to that payment. The same holds for a
-   difference owed under section 8, which is paid through Polar.
+1. Polar is the merchant of record for the Subscription. It resells it, bills it, accounts for the VAT and other
+   taxes on it as the law requires, and issues the invoice or receipt. The Licensor does not invoice the
+   Licensee for it and is not a party to that payment. The same holds for a difference owed under section 8,
+   which is paid through Polar.
 2. The Licensor's own supply is to Polar.
-3. Billing periods and Client Licenses already paid are not refunded by the Licensor, including when the license
-   ends under section 8 or 19, except under sections 6A.6 and 9. Any refund by Polar follows Polar's terms.
+3. Billing periods already paid are not refunded by the Licensor, including when the license ends under section
+   8 or 19, except under section 9. Any refund by Polar follows Polar's terms.
 4. Any refund the Licensor owes the Licensee is made through Polar.
-5. Where a payment or a refund results from false information the Licensee gave, such as a false statement when
-   buying that it holds an active Subscription, or about its category, the Licensor may keep from any refund, or
-   claim from the Licensee, the fees it bears for that payment and its refund, such as payment processing and
-   dispute fees, and any other damage this causes it.
-6. A payment that is refunded or reversed, for example by a chargeback, counts as never made. The billing period or
-   Client License it paid for gives no license, its months are not Paid Months, and nothing stays licensed because
-   of it.
+5. Where a payment or a refund results from false information, such as about the Licensee's category or, when
+   buying for someone else, about being authorised to, the Licensor may keep from any refund, or claim from
+   whoever gave it, the fees it bears for that payment and its refund, such as payment processing and dispute
+   fees, and any other damage this causes it.
+6. A billing period whose price is refunded or reversed in full, apart from amounts kept under section 20.5, for
+   example by a chargeback, and not paid again, counts as never paid, except after a refund under section 9. A
+   period that counts as never paid gives no license, its months are not Paid Months, and nothing stays licensed
+   because of it, except copies given to end users or clients who did not know of the reason for it.
 
 ## 21. Transfer
 
@@ -324,12 +331,13 @@ the Software infringes their rights. Section 13.3 still applies.
 
 ## 24. Survival
 
-After this license ends, these continue: any perpetual license under section 5, sections 6A.2, 6A.4, 6A.5, 7.3 and 8
-on copies already delivered, any amount owed under section 8 or 20.5, and sections 11 to 13, 15 to 18, 22 and 23.
+After this license ends, these continue: any perpetual license under section 5, unless this license ended under
+section 8 or 19, sections 6.3, 6A.2, 6A.4, 6A.5, 7.3 and 8 on copies already given to end users or clients, any
+amount owed under section 8, 9 or 20.5, and sections 11 to 13, 15 to 18, 22 and 23.
 
 ## 25. Whole agreement
 
-This license and, for the Subscription and the Client License, Polar's terms are the whole agreement between the
-Licensor and the Licensee about the Software under this license. Where the Licensee uses the Software under this
-license, it replaces the AGPL-3.0 for that use. Copies the Licensee obtained and uses under the AGPL-3.0 stay under
-the AGPL-3.0.
+This license and, for the Subscription, Polar's terms are the whole agreement between the Licensor and the
+Licensee about the Software under this license. Where the Licensee uses the Software under this license, it
+replaces the AGPL-3.0 for that use. Copies the Licensee obtained and uses under the AGPL-3.0 stay under the
+AGPL-3.0.
