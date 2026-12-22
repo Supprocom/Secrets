@@ -1,0 +1,86 @@
+using System.Collections.Concurrent;
+
+namespace Supprocom.Secrets;
+
+/// <summary>Lets one writer at a time change the files of a folder, across threads and across processes.</summary>
+internal sealed class FileLock : IDisposable
+{
+    internal const string Name = ".supprocom.lock";
+    private const int WindowsSharingViolation = unchecked((int)0x80070020);
+    private const int LinuxWouldBlock = 11;
+    private const int MacWouldBlock = 35;
+
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> Gates =
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+    private readonly SemaphoreSlim _gate;
+    private FileStream? _file;
+
+    private FileLock(SemaphoreSlim gate) => _gate = gate;
+
+    public static async Task<FileLock> EnterAsync(
+        string directory,
+        UnixFileMode mode,
+        TimeSpan timeout,
+        TimeSpan retryDelay,
+        CancellationToken cancellationToken)
+    {
+        SemaphoreSlim gate = Gates.GetOrAdd(directory, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var result = new FileLock(gate);
+        try
+        {
+            string path = Path.Combine(directory, Name);
+            long started = Environment.TickCount64;
+            while (!TryOpen(path, mode, out result._file))
+            {
+                if (timeout != Timeout.InfiniteTimeSpan && Environment.TickCount64 - started >= timeout.TotalMilliseconds)
+                {
+                    throw new SupprocomSecretsException(
+                        "FileLockTimeout",
+                        $"Another process has held '{path}' for longer than {timeout.TotalSeconds:0.###} seconds.");
+                }
+
+                await Task.Delay(retryDelay, cancellationToken).ConfigureAwait(false);
+            }
+
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
+    }
+
+    public void Dispose()
+    {
+        _file?.Dispose();
+        _gate.Release();
+    }
+
+    // A folder that doesn't exist or can't be written has no writers to wait for, so it needs no lock.
+    private static bool TryOpen(string path, UnixFileMode mode, out FileStream? file)
+    {
+        file = null;
+        try
+        {
+            var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.Read, Share = FileShare.None, BufferSize = 1 };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = mode;
+            file = new FileStream(path, options);
+            return true;
+        }
+        catch (IOException exception) when (
+            exception.HResult == WindowsSharingViolation ||
+            (OperatingSystem.IsLinux() && exception.HResult == LinuxWouldBlock) ||
+            (OperatingSystem.IsMacOS() && exception.HResult == MacWouldBlock))
+        {
+            return false;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+}

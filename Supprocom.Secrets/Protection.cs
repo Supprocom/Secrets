@@ -8,21 +8,27 @@ namespace Supprocom.Secrets;
 
 public sealed class FileInstallationKeyStore : IInstallationKeyStore
 {
-    private const int KeySize = 32;
-    private const int MaxConcurrentAttempts = 6;
+    internal const int KeySize = 32;
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> KeyLocks =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private readonly string _path;
+    private readonly Action<SupprocomSecretsNotice> _warn;
 
     internal static Func<CancellationToken, Task>? LegacyKeyMigrationBeforeInstallHook { get; set; }
 
     public FileInstallationKeyStore(string path)
+        : this(path, SupprocomSecretsNotice.Write)
+    {
+    }
+
+    internal FileInstallationKeyStore(string path, Action<SupprocomSecretsNotice> warn)
     {
         if (string.IsNullOrWhiteSpace(path))
             throw new ArgumentException("A key path is required.", nameof(path));
 
         _path = Path.GetFullPath(path);
+        _warn = warn;
     }
 
     public async Task<byte[]> GetOrCreateKeyAsync(CancellationToken cancellationToken = default)
@@ -62,155 +68,153 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         }
     }
 
+    /// <summary>Creates a new key in a folder, in a file named after the key's own ID.</summary>
+    internal static async Task<byte[]> CreateInDirectoryAsync(string directory, CancellationToken cancellationToken)
+    {
+        byte[] key = RandomNumberGenerator.GetBytes(KeySize);
+        await KeepInDirectoryAsync(directory, key, cancellationToken).ConfigureAwait(false);
+        return key;
+    }
+
+    /// <summary>Puts a key in a folder, in a file named after the key's own ID.</summary>
+    internal static Task<bool> KeepInDirectoryAsync(string directory, byte[] key, CancellationToken cancellationToken) =>
+        InstallAsync(Path.Combine(directory, $"{EnvValueCipher.KeyId(key)}.key"), key, cancellationToken);
+
     private async Task<byte[]> GetOrCreateKeyCoreAsync(CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        string? directory = Path.GetDirectoryName(_path);
+        if (!File.Exists(_path))
+        {
+            byte[] key = RandomNumberGenerator.GetBytes(KeySize);
+            if (await InstallAsync(_path, key, cancellationToken).ConfigureAwait(false))
+                return key;
+            CryptographicOperations.ZeroMemory(key);
+        }
+
+        return await ReadKeyAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Writes a complete key file and moves it into place; false when another process was first.</summary>
+    private static async Task<bool> InstallAsync(string path, byte[] key, CancellationToken cancellationToken)
+    {
+        string directory = Path.GetDirectoryName(path)!;
+        string temporary = Path.Combine(directory, $".supprocom-key-{Guid.NewGuid():N}.tmp");
         try
         {
-            if (!string.IsNullOrEmpty(directory))
-                Directory.CreateDirectory(directory);
+            CreatePrivateDirectory(directory);
+            await WriteKeyAsync(temporary, key, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                File.Move(temporary, path);
+                return true;
+            }
+            catch (IOException) when (File.Exists(path))
+            {
+                return false;
+            }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new SupprocomSecretsException(
-                "InstallationKeyCreationFailed",
-                $"Unable to create the installation key directory for '{_path}'.",
+                SecretFileRuntime.CodeOf("InstallationKeyCreationFailed", exception),
+                $"Unable to create installation key '{path}' ({exception.GetType().Name}).",
                 exception);
         }
-
-        for (int attempt = 0; attempt < MaxConcurrentAttempts; attempt++)
+        finally
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (File.Exists(_path))
-                return await ReadKeyAsync(cancellationToken).ConfigureAwait(false);
+            DeleteTemporary(temporary);
+        }
+    }
 
-            byte[] key = RandomNumberGenerator.GetBytes(KeySize);
-            string temporary = Path.Combine(
-                directory ?? Path.GetTempPath(),
-                $".supprocom-key-{Guid.NewGuid():N}.tmp");
-            bool installed = false;
-            try
-            {
-                await using (FileStream stream = new(
-                                 temporary,
-                                 FileMode.CreateNew,
-                                 FileAccess.Write,
-                                 FileShare.None,
-                                 bufferSize: 4096,
-                                 options: FileOptions.Asynchronous | FileOptions.WriteThrough))
-                {
-                    RestrictKeyPermissions(temporary);
-                    await stream.WriteAsync(key, cancellationToken).ConfigureAwait(false);
-                    await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-                }
-
-                if (new FileInfo(temporary).Length != KeySize)
-                {
-                    throw new SupprocomSecretsException(
-                        "InvalidInstallationKey",
-                        "The temporary installation key did not contain 32 bytes after flushing.");
-                }
-
-                try
-                {
-                    File.Move(temporary, _path);
-                    installed = true;
-                    return key;
-                }
-                catch (IOException) when (File.Exists(_path))
-                {
-                    if (attempt + 1 >= MaxConcurrentAttempts)
-                    {
-                        throw new SupprocomSecretsException(
-                            "InstallationKeyCreationFailed",
-                            $"Another process won installation key creation for '{_path}', but its key could not be read in time.");
-                    }
-                }
-            }
-            catch (SupprocomSecretsException)
-            {
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (IOException exception) when (!File.Exists(_path))
-            {
-                throw new SupprocomSecretsException(
-                    "InstallationKeyCreationFailed",
-                    $"Unable to create installation key '{_path}'.",
-                    exception);
-            }
-            catch (UnauthorizedAccessException exception) when (!File.Exists(_path))
-            {
-                throw new SupprocomSecretsException(
-                    "InstallationKeyCreationFailed",
-                    $"Unable to create installation key '{_path}'.",
-                    exception);
-            }
-            finally
-            {
-                if (!installed)
-                    CryptographicOperations.ZeroMemory(key);
-                DeleteTemporary(temporary);
-            }
-
-            if (attempt + 1 < MaxConcurrentAttempts)
-                await RetryConcurrentReadAsync(attempt, cancellationToken).ConfigureAwait(false);
+    // Whoever can write to the folder of a key can put another key in its place.
+    private static void CreatePrivateDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(path);
+            return;
         }
 
-        throw new SupprocomSecretsException(
-            "InstallationKeyCreationFailed",
-            $"Unable to establish installation key '{_path}' after bounded concurrent-creation retries.");
+        if (Directory.Exists(path))
+            return;
+        if (Path.GetDirectoryName(path) is { } parent)
+            CreatePrivateDirectory(parent);
+        Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    private static async Task WriteKeyAsync(string path, byte[] key, CancellationToken cancellationToken)
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            Options = FileOptions.Asynchronous | FileOptions.WriteThrough
+        };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        await using var stream = new FileStream(path, options);
+        RestrictKeyPermissions(path);
+        await stream.WriteAsync(key, cancellationToken).ConfigureAwait(false);
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<byte[]> ReadKeyAsync(CancellationToken cancellationToken)
     {
-        RestrictKeyPermissions(_path);
+        RestrictExistingKey();
+
+        byte[] content;
+        try
+        {
+            content = await File.ReadAllBytesAsync(_path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SupprocomSecretsException(
+                SecretFileRuntime.CodeOf("InstallationKeyReadFailed", exception),
+                $"Unable to read installation key '{_path}' ({exception.GetType().Name}).",
+                exception);
+        }
+
+        if (content.Length == KeySize)
+            return content;
 
         byte[] key;
         try
         {
-            key = await File.ReadAllBytesAsync(_path, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-            catch (Exception exception) when (
-                exception is IOException or UnauthorizedAccessException or InvalidOperationException or
-                PlatformNotSupportedException)
-        {
-            throw new SupprocomSecretsException(
-                "InstallationKeyReadFailed",
-                $"Unable to read installation key '{_path}'.",
-                exception);
-        }
-
-        if (key.Length == KeySize)
-            return key;
-
-        byte[] decodedKey;
-        try
-        {
-            decodedKey = DecodeLegacyKey(key);
+            key = DecodeLegacyKey(content);
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(content);
         }
 
         try
         {
-            await MigrateLegacyKeyAsync(decodedKey, cancellationToken).ConfigureAwait(false);
-            return decodedKey;
+            await MigrateLegacyKeyAsync(key, cancellationToken).ConfigureAwait(false);
+            return key;
         }
         catch
         {
-            CryptographicOperations.ZeroMemory(decodedKey);
+            CryptographicOperations.ZeroMemory(key);
             throw;
+        }
+    }
+
+    // A key on a read-only mount works as it is. Its owner is told when other accounts can read it.
+    private void RestrictExistingKey()
+    {
+        const UnixFileMode others = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                                    UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+        try
+        {
+            if (OperatingSystem.IsWindows() || (File.GetUnixFileMode(_path) & others) != 0)
+                RestrictKeyPermissions(_path);
+        }
+        catch (Exception exception) when (exception is SupprocomSecretsException or IOException or UnauthorizedAccessException)
+        {
+            _warn(new SupprocomSecretsNotice(
+                "KeyPermissionsNotRestricted",
+                $"Other accounts may be able to read the key '{_path}', and its permissions can't be changed."));
         }
     }
 
@@ -221,9 +225,9 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         {
             text = StrictUtf8.GetString(content);
         }
-        catch (DecoderFallbackException exception)
+        catch (DecoderFallbackException)
         {
-            throw InvalidLegacyKey("The installation key file is not valid UTF-8 Base64 text.", exception);
+            throw InvalidLegacyKey("The installation key file is not valid UTF-8 Base64 text."); // The cause quotes a byte of it.
         }
 
         string trimmed = text.Trim();
@@ -247,7 +251,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
             !string.Equals(Convert.ToBase64String(decoded), trimmed, StringComparison.Ordinal))
         {
             CryptographicOperations.ZeroMemory(decoded);
-            throw InvalidLegacyKey("The installation key Base64 value must decode to exactly 32 bytes.");
+            throw InvalidLegacyKey($"The installation key Base64 value must decode to exactly {KeySize} bytes.");
         }
 
         return decoded;
@@ -255,60 +259,33 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
 
     private async Task MigrateLegacyKeyAsync(byte[] key, CancellationToken cancellationToken)
     {
-        string directory = Path.GetDirectoryName(_path) ?? Path.GetTempPath();
-        string temporary = Path.Combine(directory, $".supprocom-key-{Guid.NewGuid():N}.tmp");
-        bool installed = false;
+        string temporary = Path.Combine(Path.GetDirectoryName(_path)!, $".supprocom-key-{Guid.NewGuid():N}.tmp");
         try
         {
-            await using (FileStream stream = new(
-                             temporary,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 4096,
-                             options: FileOptions.Asynchronous | FileOptions.WriteThrough))
+            try
             {
-                RestrictKeyPermissions(temporary);
-                await stream.WriteAsync(key, cancellationToken).ConfigureAwait(false);
-                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                await WriteKeyAsync(temporary, key, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return; // A read-only folder keeps the Base64 form, which reads the same.
             }
 
-            if (new FileInfo(temporary).Length != KeySize)
-            {
-                throw new SupprocomSecretsException(
-                    "InstallationKeyMigrationFailed",
-                    "The canonical installation key replacement did not contain 32 bytes after flushing.");
-            }
-
-            Func<CancellationToken, Task>? hook = LegacyKeyMigrationBeforeInstallHook;
-            if (hook is not null)
+            if (LegacyKeyMigrationBeforeInstallHook is { } hook)
                 await hook(cancellationToken).ConfigureAwait(false);
-
             cancellationToken.ThrowIfCancellationRequested();
             File.Move(temporary, _path, overwrite: true);
-            installed = true;
-            RestrictKeyPermissions(_path);
         }
-        catch (SupprocomSecretsException)
-        {
-            throw;
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new SupprocomSecretsException(
-                "InstallationKeyMigrationFailed",
+                SecretFileRuntime.CodeOf("InstallationKeyMigrationFailed", exception),
                 $"Unable to replace the legacy installation key file '{_path}' with its canonical raw form.",
                 exception);
         }
         finally
         {
-            if (!installed)
-                DeleteTemporary(temporary);
+            DeleteTemporary(temporary);
         }
     }
 
@@ -322,24 +299,21 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                 $"Installation key file '{_path}' is invalid. {reason}",
                 inner);
 
-    private static async Task RetryConcurrentReadAsync(
-        int attempt,
-        CancellationToken cancellationToken) =>
-        await Task.Delay(TimeSpan.FromMilliseconds(10 * (attempt + 1)), cancellationToken)
-            .ConfigureAwait(false);
-
     private static void DeleteTemporary(string path)
     {
         try
         {
-            if (File.Exists(path))
-                File.Delete(path);
+            File.Delete(path);
         }
-        catch (IOException)
+        catch (DirectoryNotFoundException)
         {
         }
-        catch (UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            throw new SupprocomSecretsException(
+                "TemporaryFileLeftBehind",
+                $"Delete '{path}' by hand: it holds a key, and it couldn't be removed.",
+                exception);
         }
     }
 
@@ -405,10 +379,13 @@ internal static class SecretFileProtectionCodec
     public static bool HasEnvelopeMarker(ReadOnlySpan<byte> bytes) =>
         bytes.Length != 0 && bytes[0] == Version;
 
-    public static byte[] Encrypt(string plaintext, ReadOnlySpan<byte> key)
+    public static byte[] Encrypt(string plaintext, ReadOnlySpan<byte> key) =>
+        Encrypt(Encoding.UTF8.GetBytes(plaintext), key);
+
+    /// <summary>Encrypts the bytes and clears them.</summary>
+    public static byte[] Encrypt(byte[] plainBytes, ReadOnlySpan<byte> key)
     {
         ValidateKey(key);
-        byte[] plainBytes = Encoding.UTF8.GetBytes(plaintext);
         byte[] nonce = RandomNumberGenerator.GetBytes(NonceSize);
         byte[] cipher = new byte[plainBytes.Length];
         byte[] tag = new byte[TagSize];
@@ -460,12 +437,11 @@ internal static class SecretFileProtectionCodec
                 $"Unable to authenticate protected document '{path}'.",
                 exception);
         }
-        catch (DecoderFallbackException exception)
+        catch (DecoderFallbackException)
         {
             throw new SupprocomSecretsException(
                 "ProtectedDocumentEncoding",
-                $"Protected document '{path}' is not valid UTF-8.",
-                exception);
+                $"Protected document '{path}' is not valid UTF-8."); // The cause quotes a byte of it.
         }
         finally
         {
@@ -475,7 +451,11 @@ internal static class SecretFileProtectionCodec
 
     private static void ValidateKey(ReadOnlySpan<byte> key)
     {
-        if (key.Length != 32)
-            throw new SupprocomSecretsException("InvalidInstallationKey", "Installation key must contain 32 bytes.");
+        if (key.Length != FileInstallationKeyStore.KeySize)
+        {
+            throw new SupprocomSecretsException(
+                "InvalidInstallationKey",
+                $"Installation key must contain {FileInstallationKeyStore.KeySize} bytes.");
+        }
     }
 }

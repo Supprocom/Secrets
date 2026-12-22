@@ -1,66 +1,21 @@
 using System.Text;
-using System.Text.Json;
-using System.Text.Json.Nodes;
 
 namespace Supprocom.Secrets;
 
+/// <summary>Writes settings as a new .env document, sorted by name.</summary>
 internal static class SecretDocumentSerializer
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true
-    };
-
-    public static string Serialize(ParsedSecretDocument document)
-    {
-        ArgumentNullException.ThrowIfNull(document);
-        return Serialize(
-            document.Values,
-            document.SourceDirective,
-            document.HasLocalOptions ? document.LocalOptionsNode : null,
-            document.LocalOptions);
-    }
-
-    public static string Serialize(
-        IReadOnlyDictionary<string, string> values,
-        string? sourceDirective = null,
-        JsonNode? localOptions = null,
-        IReadOnlyDictionary<string, string>? localOptionValues = null)
+    public static string Serialize(IEnumerable<KeyValuePair<string, string>> values, string? sourceDirective = null)
     {
         var builder = new StringBuilder();
-
-        foreach (KeyValuePair<string, string> item in values.OrderBy(
-                     item => item.Key,
-                     StringComparer.OrdinalIgnoreCase))
-        {
-            string key = item.Key.Replace(":", "__", StringComparison.Ordinal);
-            builder.Append(key);
-            builder.Append('=');
-            builder.Append(JsonSerializer.Serialize(item.Value));
-            builder.AppendLine();
-        }
-
-        if (!string.IsNullOrWhiteSpace(sourceDirective))
-        {
-            builder.Append("SUPPROCOM_SECRET_SOURCE=");
-            builder.Append(JsonSerializer.Serialize(sourceDirective));
-            builder.AppendLine();
-        }
-
-        if (localOptions is not null || localOptionValues is { Count: > 0 })
-        {
-            JsonNode local = localOptions is not null
-                ? localOptions.DeepClone()
-                : BuildLocalObject(localOptionValues!);
-
-            builder.Append("SUPPROCOM_LOCAL_OPTIONS=");
-            builder.AppendLine(local.ToJsonString(JsonOptions));
-        }
-
+        foreach ((string key, string value) in Normalize(values).OrderBy(item => item.Key, StringComparer.OrdinalIgnoreCase))
+            builder.Append($"{key.Replace(":", "__", StringComparison.Ordinal)}={EnvGrammar.WriteValue(value)}\n");
+        if (sourceDirective is not null)
+            builder.Append($"{SecretDocumentParser.SourceKey}={EnvGrammar.WriteValue(sourceDirective)}\n");
         return builder.ToString();
     }
 
-    public static string Serialize(IEnumerable<KeyValuePair<string, string>> values)
+    public static Dictionary<string, string> Normalize(IEnumerable<KeyValuePair<string, string>> values)
     {
         ArgumentNullException.ThrowIfNull(values);
 
@@ -86,32 +41,6 @@ internal static class SecretDocumentSerializer
             }
         }
 
-        return Serialize((IReadOnlyDictionary<string, string>)normalized);
-    }
-
-    private static JsonObject BuildLocalObject(IReadOnlyDictionary<string, string> values)
-    {
-        var root = new JsonObject();
-        foreach (KeyValuePair<string, string> item in values.OrderBy(
-                     item => item.Key,
-                     StringComparer.OrdinalIgnoreCase))
-        {
-            string[] segments = item.Key.Split(':', StringSplitOptions.None);
-            JsonObject current = root;
-            for (int index = 0; index < segments.Length - 1; index++)
-            {
-                if (current[segments[index]] is not JsonObject child)
-                {
-                    child = new JsonObject();
-                    current[segments[index]] = child;
-                }
-
-                current = child;
-            }
-
-            current[segments[^1]] = JsonValue.Create(item.Value);
-        }
-
-        return root;
+        return normalized;
     }
 }

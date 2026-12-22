@@ -16,3 +16,24 @@ public sealed class SupprocomSecretsException : InvalidOperationException
 
     public string Code { get; }
 }
+
+/// <summary>Why a secret store couldn't be used.</summary>
+public enum SecretStoreFailure
+{
+    SignInFailed,
+    AccessDenied,
+    NotFound,
+    Unreachable,
+    RequestFailed,
+    SecretNotFound
+}
+
+/// <summary>
+/// Thrown by a provider adapter to say why its store can't be used. The message is shown to the user, so it must never
+/// contain a secret value.
+/// </summary>
+public sealed class SecretStoreException(SecretStoreFailure failure, string message, Exception? innerException = null)
+    : Exception(message, innerException)
+{
+    public SecretStoreFailure Failure { get; } = failure;
+}

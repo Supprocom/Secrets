@@ -1,9 +1,19 @@
+using System.Text;
+
 namespace Supprocom.Secrets;
 
 /// <summary>
 /// One normalized .NET configuration setting in a detached dotenv document.
 /// </summary>
-public sealed record SupprocomSecretSetting(string Key, string Value);
+public sealed record SupprocomSecretSetting(string Key, string Value)
+{
+    // The generated ToString would put the value into every log line or message that names a setting.
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append("Key = ").Append(Key);
+        return true;
+    }
+}
 
 /// <summary>
 /// Parses and serializes canonical Supprocom dotenv text without file or provider side effects.
@@ -76,7 +86,7 @@ public sealed class SupprocomSecretDocument
 
     private static void RejectReservedDirectives(ParsedSecretDocument document)
     {
-        if (document.SourceDirective is not null || document.HasLocalOptions)
+        if (document.SourceDirective is not null || document.OldBlock is not null)
         {
             throw new SupprocomSecretsException(
                 "DetachedStructuredEditingUnsupported",

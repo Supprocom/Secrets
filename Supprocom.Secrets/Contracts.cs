@@ -2,6 +2,13 @@ namespace Supprocom.Secrets;
 
 public interface ISecretStore
 {
+    /// <summary>
+    /// The secrets that the last <see cref="LoadAsync"/> left out because they are disabled in the store: the setting's
+    /// name, and the name the store knows it by. The app doesn't start with one, unless
+    /// <see cref="SupprocomSecretsOptions.AllowDisabledProviderSecrets"/> is set.
+    /// </summary>
+    IReadOnlyDictionary<string, string> DisabledSecrets => new Dictionary<string, string>();
+
     Task<IReadOnlyDictionary<string, string>> LoadAsync(
         CancellationToken cancellationToken = default);
 
@@ -32,10 +39,8 @@ public interface ISecretDocumentUpdater
 {
     /// <summary>
     /// Invokes a synchronous, non-reentrant transform exactly once with an immutable normalized snapshot while
-    /// the package writer gate is held. Pointer and local-options documents are rejected, and the transformed
-    /// output is parsed, validated, serialized canonically, and installed atomically. Callback, output,
-    /// cancellation, or write failure restores the prior active state; if restoration fails, the package reports
-    /// <c>DocumentUpdateRollbackFailed</c> with the original failure retained as evidence.
+    /// the package writer gate is held. The result is written once, atomically; lines that didn't change keep their
+    /// place and comments. A callback, output, cancellation or write failure leaves the file as it was.
     /// </summary>
     /// <param name="update">
     /// A synchronous transform that must not call this store or re-enter the update operation. Throwing aborts the
@@ -78,6 +83,6 @@ public interface IInstallationKeyStore
 
     Task<byte[]> ReadExistingKeyAsync(CancellationToken cancellationToken = default) =>
         throw new SupprocomSecretsException(
-            "InstallationKeyUnavailable",
+            "InstallationKeyStoreIncomplete",
             "The configured installation key store cannot read an existing key without creating one.");
 }
