@@ -5,8 +5,8 @@ using Azure.Security.KeyVault.Secrets;
 namespace Supprocom.Secrets.AzureKeyVault;
 
 /// <summary>
-/// Reads settings from Azure Key Vault when <c>SUPPROCOM_SECRET_SOURCE</c> is <c>azure-keyvault://my-vault</c>. For other
-/// Azure clouds, write the full host, such as <c>azure-keyvault://my-vault.vault.azure.cn</c>.
+/// Reads settings from Azure Key Vault when <c>SUPPROCOM_SECRET_SOURCE</c> is <c>azure-keyvault://&lt;your-vault&gt;</c>. For other
+/// Azure clouds, write the full host, such as <c>azure-keyvault://&lt;your-vault&gt;.vault.azure.cn</c>.
 /// </summary>
 public sealed class AzureKeyVaultProvider : ISecretStoreProvider
 {

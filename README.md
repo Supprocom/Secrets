@@ -61,7 +61,7 @@ dotnet add package Supprocom.Secrets.AzureKeyVault --version 0.2.0
 Then add one line to `.env`. Remove it to go back.
 
 ```
-SUPPROCOM_SECRET_SOURCE=azure-keyvault://my-vault
+SUPPROCOM_SECRET_SOURCE=azure-keyvault://<your-vault>
 ```
 
 - **No `.env` at all?** Set the same line as an environment variable.
