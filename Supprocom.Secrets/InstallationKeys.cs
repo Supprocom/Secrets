@@ -20,12 +20,15 @@ internal sealed class InstallationKeys(
 
     private string OldPath => Path.Combine(environmentDirectory, ".installation.key");
 
-    // InstallationKeyPath may name the old key in another way, through a link or with other capitals. Then it isn't old.
+    // The app may name the old key itself, also through a link or with other capitals. Then it isn't old.
     private bool HasOldKey =>
-        File.Exists(OldPath) &&
-        (options.InstallationKeyPath is null || !string.Equals(
-            RealPath(options.InstallationKeyPath), RealPath(OldPath),
-            OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase));
+        File.Exists(OldPath) && !IsOldPath(options.InstallationKeyPath) && !IsOldPath(StoreKeyPath);
+
+    /// <summary>The file of the app's key store, when that is this package's own file store.</summary>
+    private string? StoreKeyPath => (options.InstallationKeyStore as FileInstallationKeyStore)?.KeyPath;
+
+    private bool IsOldPath(string? path) => path is not null && string.Equals(
+        RealPath(path), RealPath(OldPath), OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
 
     // Root must not take a key from the account that uses it.
     private bool OldKeyIsOurs => OperatingSystem.IsWindows() || !Environment.IsPrivilegedProcess || BelongsToRoot(OldPath);
@@ -282,6 +285,10 @@ internal sealed class InstallationKeys(
         else if (HasOldKey)
         {
             warn(new SupprocomSecretsNotice("OldKeyNotMoved", $"The key '{OldPath}' can't be moved, because this account can't write to its folder. A copy of the folder can be read while it's there."));
+        }
+        else if (StoreKeyPath is { } stored && IsInAppFolder(stored))
+        {
+            warn(new SupprocomSecretsNotice("KeyInProtectedFolder", $"The key of InstallationKeyStore, '{stored}', is in the folder it protects, so a copy of the folder can be read."));
         }
         else if (options.InstallationKeyStore is null && KeyFromVariable() is null &&
                  options.InstallationKeyPath is { } path && IsInAppFolder(path))

@@ -1688,6 +1688,26 @@ public sealed class PromiseTests
         Assert.That(File.ReadAllBytes(OldKey), Is.EqualTo(key));
     }
 
+    // 0.1.x kept its key there, and an app may go on naming that file with a store of the package.
+    [Test]
+    public void TheKeyOfTheAppsFileStoreIsNotDeletedWhereTheOldKeyWas([Values] bool container)
+    {
+        byte[] key = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        File.WriteAllBytes(OldKey, key);
+        Write("Password=" + Secret + "\n");
+        if (container)
+            Variable("DOTNET_RUNNING_IN_CONTAINER", "true");
+
+        for (int start = 0; start < 2; start++)
+        {
+            var options = Options();
+            options.File.InstallationKeyStore = new FileInstallationKeyStore(OldKey);
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret), $"start {start + 1}");
+            Assert.That(File.ReadAllBytes(OldKey), Is.EqualTo(key));
+            Assert.That(options.Notices.Select(item => item.Code), Does.Contain("KeyInProtectedFolder"));
+        }
+    }
+
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
     private SupprocomSecretsOptions WithRecovery(SupprocomSecretsOptions options)
     {

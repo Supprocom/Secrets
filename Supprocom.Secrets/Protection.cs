@@ -20,6 +20,9 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
 
     internal static Func<CancellationToken, Task>? LegacyKeyMigrationBeforeInstallHook { get; set; }
 
+    /// <summary>The key's file, so that it isn't taken for the one that 0.1.x kept beside the .env.</summary>
+    internal string KeyPath => _path;
+
     public FileInstallationKeyStore(string path)
         : this(path, SupprocomSecretsNotice.Write)
     {
