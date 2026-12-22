@@ -2881,14 +2881,18 @@ public sealed class PromiseTests
     }
 
     [Test]
-    public async Task AnAdapterRegisteredWithTheCallIsKnownToLaterSavesOfItsFolderOnly()
+    public async Task AnAdapterRegisteredWithTheCallIsKnownToLaterSavesOfItsFolderOnly([Values] bool inTheOptions)
     {
         const string source = "SUPPROCOM_SECRET_SOURCE=test-store://vault\n";
         Write(source);
-        new ConfigurationBuilder()
-            .AddSupprocomSecretsProvider(new TestStoreProvider(() => new() { ["Db:Password"] = "from-store" }))
-            .AddSupprocomSecrets(WithoutAdapter(_app))
-            .Build();
+        var adapter = new TestStoreProvider(() => new() { ["Db:Password"] = "from-store" });
+        var builder = new ConfigurationBuilder();
+        SupprocomSecretsOptions atTheStart = WithoutAdapter(_app);
+        if (inTheOptions)
+            atTheStart.ProviderAdapters.Add(adapter);
+        else
+            builder.AddSupprocomSecretsProvider(adapter);
+        builder.AddSupprocomSecrets(atTheStart).Build();
 
         var store = new SupprocomSecretFileStore(WithoutAdapter(_app + Path.DirectorySeparatorChar));
         await store.SetAsync("Mail:Port", "26");

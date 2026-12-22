@@ -123,7 +123,7 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
     private async Task<IDictionary<string, string?>> LoadDataAsync(CancellationToken cancellationToken)
     {
         var runtime = new SecretFileRuntime(_options);
-        runtime.Remember(_manualProviders);
+        runtime.Remember([.. _options.ProviderAdapters, .. _manualProviders]);
         FileLoadResult local = await runtime.LoadAsync(cancellationToken).ConfigureAwait(false);
         Uri? source = ProviderRuntime.SelectSource(_options, local.SourceDirective);
         if (source is null && !local.AnyFile && !_options.File.Optional)
