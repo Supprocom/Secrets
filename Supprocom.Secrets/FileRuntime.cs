@@ -246,7 +246,8 @@ internal sealed class SecretFileRuntime
         await writerLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await WriteAtomicAsync(activePath, document, null, cancellationToken).ConfigureAwait(false);
+            await WriteAtomicAsync(activePath, document, null, FilePermissionSnapshot.Capture(activePath), cancellationToken)
+                .ConfigureAwait(false);
         }
         finally
         {
@@ -323,9 +324,10 @@ internal sealed class SecretFileRuntime
             }
 
             byte[] envelope;
+            FilePermissionSnapshot rights;
             try
             {
-                envelope = await File.ReadAllBytesAsync(activePath, cancellationToken).ConfigureAwait(false);
+                (envelope, rights) = await FilePermissionSnapshot.ReadAsync(activePath, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -361,7 +363,7 @@ internal sealed class SecretFileRuntime
                     CryptographicOperations.ZeroMemory(key);
                 }
 
-                await WritePlaintextAtomicAsync(activePath, plaintext, cancellationToken)
+                await WritePlaintextAtomicAsync(activePath, plaintext, rights, cancellationToken)
                     .ConfigureAwait(false);
             }
             finally
@@ -440,7 +442,7 @@ internal sealed class SecretFileRuntime
             string serialized = SecretDocumentSerializer.Serialize(document);
             ParsedSecretDocument validated = SecretDocumentParser.Parse(serialized, activePath);
             ValidateDocumentSemantics(validated);
-            await WriteAtomicAsync(activePath, serialized, null, cancellationToken).ConfigureAwait(false);
+            await WriteAtomicAsync(activePath, serialized, null, physical.Rights, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -469,11 +471,10 @@ internal sealed class SecretFileRuntime
             originalExists = File.Exists(activePath);
             if (originalExists)
             {
-                originalBytes = await ReadUpdateSnapshotAsync(
+                (originalBytes, originalPermissions) = await ReadUpdateSnapshotAsync(
                         activePath,
                         cancellationToken)
                     .ConfigureAwait(false);
-                originalPermissions = FilePermissionSnapshot.Capture(activePath);
             }
 
             try
@@ -517,7 +518,7 @@ internal sealed class SecretFileRuntime
                 ParsedSecretDocument validated = SecretDocumentParser.Parse(serialized, activePath);
                 ValidateDocumentSemantics(validated);
                 cancellationToken.ThrowIfCancellationRequested();
-                await WriteAtomicAsync(activePath, serialized, null, cancellationToken)
+                await WriteAtomicAsync(activePath, serialized, null, physical.Rights, cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (Exception exception)
@@ -577,16 +578,20 @@ internal sealed class SecretFileRuntime
 
         if (!File.Exists(activePath) || new FileInfo(activePath).Length == 0)
         {
+            // An empty file that is there keeps its rights.
+            FilePermissionSnapshot? empty = FilePermissionSnapshot.Capture(activePath);
             if (!File.Exists(templatePath))
                 return new PhysicalFile(
                     new ParsedSecretDocument(activePath, string.Empty),
-                    activePath);
+                    activePath,
+                    empty);
 
-            return await CreateFromTemplateAsync(activePath, templatePath, cancellationToken)
+            return await CreateFromTemplateAsync(activePath, templatePath, empty, cancellationToken)
                 .ConfigureAwait(false);
         }
 
-        byte[] originalBytes = await File.ReadAllBytesAsync(activePath, cancellationToken).ConfigureAwait(false);
+        (byte[] originalBytes, FilePermissionSnapshot rights) =
+            await FilePermissionSnapshot.ReadAsync(activePath, cancellationToken).ConfigureAwait(false);
         string plaintext;
         try
         {
@@ -597,7 +602,7 @@ internal sealed class SecretFileRuntime
             if (_fileOptions.Recovery != SecretFileRecovery.QuarantineAndRestoreTemplate)
                 throw;
 
-            return await RecoverAsync(activePath, templatePath, originalBytes, cancellationToken)
+            return await RecoverAsync(activePath, templatePath, originalBytes, rights, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -605,8 +610,8 @@ internal sealed class SecretFileRuntime
         {
             ParsedSecretDocument parsed = SecretDocumentParser.Parse(plaintext, activePath);
             ValidateDocumentSemantics(parsed);
-            await EnsureProtectedAsync(activePath, originalBytes, plaintext, cancellationToken).ConfigureAwait(false);
-            return new PhysicalFile(parsed, activePath);
+            await EnsureProtectedAsync(activePath, originalBytes, plaintext, rights, cancellationToken).ConfigureAwait(false);
+            return new PhysicalFile(parsed, activePath, rights);
         }
         catch (SupprocomSecretsException parseException)
         {
@@ -615,7 +620,7 @@ internal sealed class SecretFileRuntime
                 if (_fileOptions.Recovery != SecretFileRecovery.QuarantineAndRestoreTemplate)
                     throw;
 
-                return await RecoverAsync(activePath, templatePath, originalBytes, cancellationToken)
+                return await RecoverAsync(activePath, templatePath, originalBytes, rights, cancellationToken)
                     .ConfigureAwait(false);
             }
 
@@ -627,8 +632,8 @@ internal sealed class SecretFileRuntime
                 ParsedSecretDocument reparsed = SecretDocumentParser.Parse(canonical, activePath);
                 ValidateDocumentSemantics(reparsed);
                 await PreserveOriginalAsync(activePath, originalBytes, cancellationToken).ConfigureAwait(false);
-                await WriteAtomicAsync(activePath, canonical, null, cancellationToken).ConfigureAwait(false);
-                return new PhysicalFile(reparsed, activePath);
+                await WriteAtomicAsync(activePath, canonical, null, rights, cancellationToken).ConfigureAwait(false);
+                return new PhysicalFile(reparsed, activePath, rights);
             }
 
             if (_fileOptions.Recovery != SecretFileRecovery.QuarantineAndRestoreTemplate)
@@ -637,7 +642,7 @@ internal sealed class SecretFileRuntime
                     parseException.Message,
                     parseException);
 
-            return await RecoverAsync(activePath, templatePath, originalBytes, cancellationToken)
+            return await RecoverAsync(activePath, templatePath, originalBytes, rights, cancellationToken)
                 .ConfigureAwait(false);
         }
     }
@@ -645,19 +650,21 @@ internal sealed class SecretFileRuntime
     private async Task<PhysicalFile> CreateFromTemplateAsync(
         string activePath,
         string templatePath,
+        FilePermissionSnapshot? permissions,
         CancellationToken cancellationToken)
     {
         byte[] templateBytes = await File.ReadAllBytesAsync(templatePath, cancellationToken).ConfigureAwait(false);
         ParsedSecretDocument template = ValidateTemplate(templateBytes, templatePath);
-        await WriteAtomicAsync(activePath, template.RawText, templateBytes, cancellationToken).ConfigureAwait(false);
+        await WriteAtomicAsync(activePath, template.RawText, templateBytes, permissions, cancellationToken).ConfigureAwait(false);
         ParsedSecretDocument active = SecretDocumentParser.Parse(template.RawText, activePath);
-        return new PhysicalFile(active, activePath);
+        return new PhysicalFile(active, activePath, permissions);
     }
 
     private async Task<PhysicalFile> RecoverAsync(
         string activePath,
         string templatePath,
         byte[] originalBytes,
+        FilePermissionSnapshot permissions,
         CancellationToken cancellationToken)
     {
         if (!File.Exists(templatePath))
@@ -669,7 +676,6 @@ internal sealed class SecretFileRuntime
 
         byte[] templateBytes = await File.ReadAllBytesAsync(templatePath, cancellationToken).ConfigureAwait(false);
         ParsedSecretDocument template = ValidateTemplate(templateBytes, templatePath);
-        FilePermissionSnapshot? permissions = FilePermissionSnapshot.Capture(activePath);
         string? temporary = await PrepareAtomicFileAsync(
                 activePath,
                 template.RawText,
@@ -705,7 +711,7 @@ internal sealed class SecretFileRuntime
                 await EncryptNewCopyAsync(quarantinePath, cancellationToken).ConfigureAwait(false);
             else
                 SecretFile.CloseNewCopy(quarantinePath);
-            return new PhysicalFile(restored, activePath);
+            return new PhysicalFile(restored, activePath, permissions);
         }
         catch (Exception exception) when (
             exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
@@ -795,13 +801,13 @@ internal sealed class SecretFileRuntime
     private async Task WritePlaintextAtomicAsync(
         string path,
         string plaintext,
+        FilePermissionSnapshot permissions,
         CancellationToken cancellationToken)
     {
         byte[] payload = Encoding.UTF8.GetBytes(plaintext);
         string? temporary = null;
         try
         {
-            FilePermissionSnapshot? permissions = FilePermissionSnapshot.Capture(path);
             temporary = await PreparePayloadFileAsync(
                     path,
                     payload,
@@ -843,6 +849,7 @@ internal sealed class SecretFileRuntime
         string path,
         byte[] originalBytes,
         string plaintext,
+        FilePermissionSnapshot permissions,
         CancellationToken cancellationToken)
     {
         if (_fileOptions.Protection != SecretFileProtection.InstallationBoundAesGcm ||
@@ -851,16 +858,17 @@ internal sealed class SecretFileRuntime
             return;
         }
 
-        await WriteAtomicAsync(path, plaintext, null, cancellationToken).ConfigureAwait(false);
+        await WriteAtomicAsync(path, plaintext, null, permissions, cancellationToken).ConfigureAwait(false);
     }
 
+    // The rights are those of the file that was read; null for a new file, which is the owner's alone.
     private async Task WriteAtomicAsync(
         string path,
         string plaintext,
         byte[]? originalPlaintextBytes,
+        FilePermissionSnapshot? permissions,
         CancellationToken cancellationToken)
     {
-        FilePermissionSnapshot? permissions = FilePermissionSnapshot.Capture(path);
         string temporary = await PrepareAtomicFileAsync(
                 path,
                 plaintext,
@@ -970,13 +978,13 @@ internal sealed class SecretFileRuntime
         }
     }
 
-    private static async Task<byte[]> ReadUpdateSnapshotAsync(
+    private static async Task<(byte[] Content, FilePermissionSnapshot Rights)> ReadUpdateSnapshotAsync(
         string activePath,
         CancellationToken cancellationToken)
     {
         try
         {
-            return await File.ReadAllBytesAsync(activePath, cancellationToken).ConfigureAwait(false);
+            return await FilePermissionSnapshot.ReadAsync(activePath, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1495,7 +1503,7 @@ internal sealed class SecretFileRuntime
         string TemplateName,
         SecretFileComposition Composition);
 
-    private sealed record PhysicalFile(ParsedSecretDocument Document, string Path);
+    private sealed record PhysicalFile(ParsedSecretDocument Document, string Path, FilePermissionSnapshot? Rights);
 }
 
 internal sealed record FileLoadResult(

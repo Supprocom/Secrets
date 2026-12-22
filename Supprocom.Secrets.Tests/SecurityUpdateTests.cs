@@ -521,6 +521,32 @@ public sealed partial class SecurityUpdateTests
         AssertMode(target, OwnerOnly);
     }
 
+    // Whoever can write to the folder, but can't read the file, puts an open file of their own at its name between the
+    // read and the write. The app asks its key store in between.
+    [Test]
+    public async Task APlainFileGetsTheRightsOfTheFileThatWasReadNotOfAnotherPutThereMeanwhile()
+    {
+        AssumeUnix();
+        using var folder = new Folder();
+        using var elsewhere = new Folder();
+        var keys = new SwappingKeyStore();
+        SupprocomSecretFileOptions options = folder.Options(protect: true);
+        options.InstallationKeyStore = keys;
+        folder.Write(".env", "ApiKey=made-up\n", OwnerOnly);
+        var store = new SupprocomSecretFileStore(options, "Production");
+        await store.LoadAsync();
+        keys.Meanwhile = () =>
+        {
+            File.Move(folder.PathOf(".env"), elsewhere.PathOf("moved aside"));
+            folder.Write(".env", "", Readable | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite);
+        };
+
+        await store.UnprotectAsync();
+
+        Assert.That(File.ReadAllText(folder.PathOf(".env")), Does.Contain("made-up"));
+        AssertMode(folder.PathOf(".env"), OwnerOnly);
+    }
+
     // ---- what exception texts may say ----
 
     private const string Marker = "Zq7mArKeR9xPv3";
@@ -716,6 +742,21 @@ public sealed partial class SecurityUpdateTests
 
         public Task<byte[]> GetOrCreateKeyAsync(CancellationToken cancellationToken = default) =>
             ++_calls == 1 ? Task.FromResult(Key.ToArray()) : throw new IOException("made-up failure");
+    }
+
+    private sealed class SwappingKeyStore : IInstallationKeyStore
+    {
+        public Action? Meanwhile { get; set; }
+
+        public Task<byte[]> GetOrCreateKeyAsync(CancellationToken cancellationToken = default) => Task.FromResult(Key.ToArray());
+
+        public Task<byte[]> ReadExistingKeyAsync(CancellationToken cancellationToken = default)
+        {
+            Action? action = Meanwhile;
+            Meanwhile = null;
+            action?.Invoke();
+            return Task.FromResult(Key.ToArray());
+        }
     }
 
     private sealed class BrokenWriter : TextWriter
