@@ -610,8 +610,9 @@ internal sealed class InstallationKeys(
     /// <summary>The user ID that owns an open key file. The tests replace it.</summary>
     internal static Func<SafeFileHandle, uint?> KeyOwnerOf { get; set; } = OwnerOf;
 
-    /// <summary>The user ID that owns a link itself, not what it leads to. The tests replace it.</summary>
-    internal static Func<string, uint?> LinkOwnerOf { get; set; } = path => StatusOf(path, StatusFields.Owner, StatusLookup.LinkItself)?.Owner;
+    /// <summary>The user ID that owns a link itself, not what it leads to.</summary>
+    internal static uint? LinkOwnerOf(string path) =>
+        SecretFolder.LinkOwnerOf(path, StatusOf(path, StatusFields.Owner, StatusLookup.LinkItself)?.Owner);
 
     /// <summary>How many names a file has, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? NameCountOf(string path) => StatusOf(path, StatusFields.Links)?.LinkCount;

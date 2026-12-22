@@ -376,7 +376,7 @@ internal sealed class SecretFileRuntime
         if (held.NotLocked is { } reason)
         {
             // On Linux a link is never opened, whatever the rights of what it leads to.
-            (string why, string remedy) = OperatingSystem.IsLinux() && new FileInfo(held.LockPath).LinkTarget is not null
+            (string why, string remedy) = OperatingSystem.IsLinux() && held.Folder.LinkTarget(FileLock.Name) is not null
                 ? ("that is a link, which isn't followed", "Delete the link.")
                 : ($"this account can't open it ({reason.GetType().Name})", "Give this account the right to read that file.");
             _options.Notify(new SupprocomSecretsNotice(
@@ -611,24 +611,10 @@ internal sealed class SecretFileRuntime
         }
     }
 
-    internal static bool CanWriteFolder(string folder)
+    internal static bool CanWriteFolder(string path)
     {
-        string probe = Path.Combine(folder, $".supprocom-{Guid.NewGuid():N}.tmp");
-        try
-        {
-            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 0, FileOptions.DeleteOnClose))
-                return true;
-        }
-        // UGG override: UGG3106
-        // Guard: answers that this account can't write to the folder.
-        // From: the rights and the file system of the folder.
-        // Not fixed there: they are the choice of whoever installed the app.
-        // Proof: PromiseTests.AKeyThatCannotBeMovedIsReportedOnEveryStart
-        // Trace: the callers act on the answer and say so, such as with OldKeyNotMoved.
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
+        using SecretFolder folder = SecretFolder.Open(path);
+        return folder.CanCreateFile();
     }
 
     /// <summary>
@@ -711,12 +697,12 @@ internal sealed class SecretFileRuntime
     private static void RefuseLinkOfAStranger(string link, string folder)
     {
         if (InstallationKeys.StrangerIn(folder, () => InstallationKeys.LinkOwnerOf(link)) is { } owner)
-        {
-            throw new SupprocomSecretsException(
-                "LinkOfAnotherAccount",
-                $"'{link}' is a link that belongs to account {owner}, which owns neither the app nor the folder '{folder}', so it isn't followed. Make it a link of the folder's owner, or put the file there.");
-        }
+            throw LinkOfAStranger(link, owner, folder);
     }
+
+    private static SupprocomSecretsException LinkOfAStranger(string link, uint owner, string folder) => new(
+        "LinkOfAnotherAccount",
+        $"'{link}' is a link that belongs to account {owner}, which owns neither the app nor the folder '{folder}', so it isn't followed. Make it a link of the folder's owner, or put the file there.");
 
     private static void RefuseFolder(string path)
     {
@@ -724,21 +710,43 @@ internal sealed class SecretFileRuntime
             throw new SupprocomSecretsException("EnvFileIsFolder", $"'{path}' is a folder, not a file.");
     }
 
+    // The name is resolved here, once; the lock holds the folder that it led to.
     private Task<FileLock> EnterAsync(CancellationToken cancellationToken, string? path = null)
     {
-        string file = FollowLink(path ?? ActivePath);
-        return FileLock.EnterAsync(Disk.FolderOf(file), LockMode(file), _fileOptions.LockTimeout, _fileOptions.LockRetryDelay, cancellationToken);
+        string file = path ?? ActivePath;
+        (SecretFolder folder, string name) = Guard("EnvFileReadFailed", file, () =>
+        {
+            RefuseFolder(file);
+            return SecretFolder.Locate(file, RefuseLinkOfAStranger);
+        });
+        UnixFileMode mode;
+        try
+        {
+            mode = Guard("EnvFileReadFailed", file, () => LockMode(folder, name));
+        }
+        catch
+        {
+            folder.Dispose();
+            throw;
+        }
+
+        return FileLock.EnterAsync(folder, name, mode, _fileOptions.LockTimeout, _fileOptions.LockRetryDelay, cancellationToken);
+    }
+
+    private static void RefuseLinkOfAStranger(string link, uint? linkOwner, SecretFolder folder)
+    {
+        if (folder.Stranger(linkOwner) is { } owner)
+            throw LinkOfAStranger(link, owner, folder.Path);
     }
 
     /// <summary>
     /// The rights of a new lock file. An account that can open it can keep the app waiting, so only those that may write
     /// the settings get it.
     /// </summary>
-    private static UnixFileMode LockMode(string file)
+    private static UnixFileMode LockMode(SecretFolder folder, string name)
     {
         const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        UnixFileMode mode = Guard("EnvFileReadFailed", file, () =>
-            OperatingSystem.IsWindows() || !File.Exists(file) ? owner : File.GetUnixFileMode(file));
+        UnixFileMode mode = folder.ModeOf(name) ?? owner;
         return owner |
             (mode.HasFlag(UnixFileMode.GroupWrite) ? UnixFileMode.GroupRead | UnixFileMode.GroupWrite : 0) |
             (mode.HasFlag(UnixFileMode.OtherWrite) ? UnixFileMode.OtherRead | UnixFileMode.OtherWrite : 0);

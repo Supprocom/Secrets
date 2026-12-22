@@ -25,7 +25,7 @@ internal sealed class FilePermissionSnapshot
         _windowsRulesProtected = rulesProtected;
     }
 
-    private FilePermissionSnapshot(UnixFileMode unixMode, uint? owner, uint? group)
+    internal FilePermissionSnapshot(UnixFileMode unixMode, uint? owner, uint? group)
     {
         _unixMode = unixMode;
         _owner = owner;
@@ -55,7 +55,7 @@ internal sealed class FilePermissionSnapshot
         return (content.ToArray(), rights);
     }
 
-    private static FilePermissionSnapshot FromRules(FileSecurity security)
+    internal static FilePermissionSnapshot FromRules(FileSecurity security)
     {
         var rules = security
             .GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier))

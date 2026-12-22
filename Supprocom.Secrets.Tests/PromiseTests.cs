@@ -1477,8 +1477,8 @@ public sealed class PromiseTests
         SetMode(_app, (UnixFileMode)folderMode);
         string link = strangers == "file" ? Env : Path.Combine(InstallationKeys.RealPath(_app), "..data");
         string name = Path.GetFileName(link);
-        Func<string, uint?> actual = InstallationKeys.LinkOwnerOf;
-        InstallationKeys.LinkOwnerOf = path => Path.GetFileName(path) == name ? 4242u : actual(path);
+        Func<string, uint?, uint?> actual = SecretFolder.LinkOwnerOf;
+        SecretFolder.LinkOwnerOf = (path, owner) => Path.GetFileName(path) == name ? 4242u : actual(path, owner);
         try
         {
             if (followed)
@@ -1496,7 +1496,7 @@ public sealed class PromiseTests
         }
         finally
         {
-            InstallationKeys.LinkOwnerOf = actual;
+            SecretFolder.LinkOwnerOf = actual;
         }
     }
 
@@ -1745,7 +1745,7 @@ public sealed class PromiseTests
 
         Func<string> data = InstallationKeys.DataFolder;
         Func<SafeFileHandle, uint?> owner = InstallationKeys.KeyOwnerOf;
-        Func<string, uint?> linkOwner = InstallationKeys.LinkOwnerOf;
+        Func<string, uint?, uint?> linkOwner = SecretFolder.LinkOwnerOf;
         try
         {
             if (place == "old key")
@@ -1756,7 +1756,7 @@ public sealed class PromiseTests
             // The 0.1 form, which a read would rewrite as a file of the app's own.
             File.WriteAllText(chosen, Convert.ToBase64String(key));
             if (place == "link")
-                InstallationKeys.LinkOwnerOf = path => path.EndsWith("chosen.key", StringComparison.Ordinal) ? 4242u : linkOwner(path);
+                SecretFolder.LinkOwnerOf = (path, actual) => path.EndsWith("chosen.key", StringComparison.Ordinal) ? 4242u : linkOwner(path, actual);
             else
                 InstallationKeys.KeyOwnerOf = _ => 4242u;
 
@@ -1773,7 +1773,7 @@ public sealed class PromiseTests
         {
             InstallationKeys.DataFolder = data;
             InstallationKeys.KeyOwnerOf = owner;
-            InstallationKeys.LinkOwnerOf = linkOwner;
+            SecretFolder.LinkOwnerOf = linkOwner;
         }
     }
 

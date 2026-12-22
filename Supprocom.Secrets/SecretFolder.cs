@@ -1,0 +1,875 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace Supprocom.Secrets;
+
+#pragma warning disable CA1416
+/// <summary>
+/// An open folder. A name is resolved once: on Linux, what is created, renamed, linked and deleted here stays in this
+/// folder, whatever its path leads to by then. Windows and macOS go by the path. Everything that the package does with
+/// its files is in this source file, and so is the difference between the platforms.
+/// </summary>
+internal sealed class SecretFolder : IDisposable
+{
+    private readonly SafeFileHandle? _handle; // Linux only; null when the folder couldn't be opened.
+    private readonly int _openError;
+
+    /// <summary>For messages; the resolved one once a link was followed.</summary>
+    public string Path { get; private set; }
+
+    public bool Exists { get; }
+
+    private SecretFolder(string path, SafeFileHandle? handle, int openError, bool exists)
+    {
+        Path = path;
+        _handle = handle;
+        _openError = openError;
+        Exists = exists;
+    }
+
+    /// <summary>The user ID that owns a link itself, given its path and what the system says. The tests replace it.</summary>
+    internal static Func<string, uint?, uint?> LinkOwnerOf { get; set; } = (_, owner) => owner;
+
+    public static SecretFolder Open(string path)
+    {
+        if (!OperatingSystem.IsLinux())
+            return new SecretFolder(path, null, 0, Directory.Exists(path));
+        int flags = PathOnly | DirectoryOnly | CloseOnExec;
+        int file = Repeat(() => SysOpen(path, flags));
+        return file < 0
+            ? new SecretFolder(path, null, Marshal.GetLastPInvokeError(), false)
+            : new SecretFolder(path, new SafeFileHandle(file, ownsHandle: true), 0, true);
+    }
+
+    /// <summary>
+    /// The folder and the name of what a path leads to. <paramref name="onLink"/> gets each link on the way: its path, its
+    /// owner and the folder that it is in. On Linux the walk goes from open folder to open folder, so that a link can't be
+    /// exchanged between the check and the use.
+    /// </summary>
+    public static (SecretFolder Folder, string Name) Locate(string path, Action<string, uint?, SecretFolder> onLink)
+    {
+        string name = System.IO.Path.GetFileName(path);
+        SecretFolder folder = Open(Disk.FolderOf(path));
+        if (!OperatingSystem.IsLinux())
+        {
+            if (new FileInfo(path) is not { LinkTarget: not null } link)
+                return (folder, name);
+            onLink(path, null, folder);
+            string target = link.ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? path;
+            folder.Dispose();
+            return (Open(Disk.FolderOf(target)), System.IO.Path.GetFileName(target));
+        }
+
+        if (!folder.Exists || folder.LinkTarget(name) is null)
+            return (folder, name);
+        try
+        {
+            folder.Path = InstallationKeys.RealPath(folder.Path);
+            var rest = new Stack<string>([name]);
+            for (int links = 0; rest.TryPop(out string? part);)
+            {
+                if (part == ".")
+                    continue;
+                if (part != ".." && folder.LinkTarget(part) is { } target)
+                {
+                    // UGG override: UGG7001
+                    // Why: Linux gives up after 40 links too.
+                    if (++links > 40)
+                        throw new IOException("Too many links.");
+                    string link = System.IO.Path.Combine(folder.Path, part);
+                    onLink(link, LinkOwnerOf(link, folder.Status(part)?.Owner), folder);
+                    if (System.IO.Path.IsPathRooted(target))
+                        folder = folder.Then(Open("/"));
+                    string[] parts = target.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                    for (int index = parts.Length - 1; index >= 0; index--)
+                        rest.Push(parts[index]);
+                    continue;
+                }
+
+                if (part != ".." && rest.Count == 0)
+                    return (folder, part);
+                string next = part == ".."
+                    ? System.IO.Path.GetDirectoryName(folder.Path) ?? folder.Path
+                    : System.IO.Path.Combine(folder.Path, part);
+                int file = folder.OpenAt(part, PathOnly | DirectoryOnly | NoLink | CloseOnExec);
+                if (file < 0)
+                {
+                    // Nothing can be there. What is left is only added to the path, for the messages.
+                    int error = Marshal.GetLastPInvokeError();
+                    string full = System.IO.Path.GetFullPath(System.IO.Path.Combine([next, .. rest]));
+                    folder.Dispose();
+                    return (new SecretFolder(Disk.FolderOf(full), null, error, false), System.IO.Path.GetFileName(full));
+                }
+
+                folder = folder.Then(new SecretFolder(next, new SafeFileHandle(file, ownsHandle: true), 0, true));
+            }
+
+            return (folder, ".");
+        }
+        catch
+        {
+            folder.Dispose();
+            throw;
+        }
+    }
+
+    private SecretFolder Then(SecretFolder next)
+    {
+        Dispose();
+        return next;
+    }
+
+    public void Dispose() => _handle?.Dispose();
+
+    private string Full(string name) => System.IO.Path.Combine(Path, name);
+
+    /// <summary>What has this name, with a link not followed; null when nothing can be seen there. Linux only.</summary>
+    private FileStatus? Status(string name) =>
+        _handle is not null && Statx(_handle, name, NoFollow, Wanted, out FileStatus status) == 0 ? status : null;
+
+    /// <summary>Whether something other than a folder has this name, a link included.</summary>
+    public bool Has(string name) => OperatingSystem.IsLinux()
+        ? Status(name) is { } status && (status.Mode & TypeBits) != FolderType
+        : File.Exists(Full(name)) || new FileInfo(Full(name)).LinkTarget is not null;
+
+    public bool IsFolder(string name) => OperatingSystem.IsLinux()
+        ? Status(name) is { } status && (status.Mode & TypeBits) == FolderType
+        : Directory.Exists(Full(name));
+
+    /// <summary>The rights of a file with this name; null when there is none, and on Windows.</summary>
+    public UnixFileMode? ModeOf(string name)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            return Status(name) is { } status && (status.Mode & TypeBits) is not (FolderType or LinkType)
+                ? (UnixFileMode)(status.Mode & ModeBits)
+                : null;
+        }
+
+        return !OperatingSystem.IsWindows() && File.Exists(Full(name)) ? File.GetUnixFileMode(Full(name)) : null;
+    }
+
+    /// <summary>Where this name leads, when it is a link; otherwise null.</summary>
+    public string? LinkTarget(string name)
+    {
+        if (!OperatingSystem.IsLinux())
+            return new FileInfo(Full(name)).LinkTarget;
+        if (_handle is null)
+            return null;
+        // UGG override: UGG7001
+        // Why: Linux takes no path longer than this.
+        byte[] buffer = new byte[4096];
+        nint length = ReadLinkAt(_handle, name, buffer, buffer.Length);
+        return length < 0 ? null : Encoding.UTF8.GetString(buffer, 0, (int)length);
+    }
+
+    public uint? Owner => _handle is not null && StatusOf(_handle) is { } status ? status.Owner : null;
+
+    public bool EveryoneCanWrite => OperatingSystem.IsLinux()
+        ? _handle is not null && StatusOf(_handle) is { } status && ((UnixFileMode)status.Mode).HasFlag(UnixFileMode.OtherWrite)
+        : !OperatingSystem.IsWindows() && File.GetUnixFileMode(Path).HasFlag(UnixFileMode.OtherWrite);
+
+    /// <summary>
+    /// In a folder that every account can write to, anybody can put a file or a link. The account that owns one is a
+    /// stranger there unless it's the app's, root or the folder's owner; only a stranger is returned.
+    /// </summary>
+    public uint? Stranger(uint? ownerOfAFile) =>
+        EveryoneCanWrite && ownerOfAFile is { } id && id != 0 && id != InstalledProviders.EffectiveUser() &&
+        Owner is { } holder && id != holder ? id : null;
+
+    /// <summary>The names of the files in this folder.</summary>
+    public string[] Names(string pattern)
+    {
+        // Linux lists the folder that is held, not what its path leads to by now.
+        string held = _handle is null ? "" : $"/proc/self/fd/{_handle.DangerousGetHandle()}";
+        return [.. Directory.GetFiles(held.Length != 0 && Directory.Exists(held) ? held : Path, pattern).Select(file => System.IO.Path.GetFileName(file))];
+    }
+
+    /// <summary>
+    /// The file with this name, to be read; null when nothing can be seen there. On Linux a link, a folder, a FIFO or a
+    /// socket is an error, and nothing waits for the other end of a FIFO.
+    /// </summary>
+    public SecretFile? OpenFile(string name)
+    {
+        string path = Full(name);
+        if (!OperatingSystem.IsLinux())
+        {
+            if (!File.Exists(path))
+                return null;
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.Read,
+                Options = FileOptions.Asynchronous | FileOptions.SequentialScan
+            };
+            return new SecretFile(this, name, path, new FileStream(path, options), status: null);
+        }
+
+        int file = OpenAt(name, NoLink | NonBlocking | CloseOnExec); // Reading is 0.
+        if (file < 0)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (error is NoSuchFile or NotAFolder || (error is AccessDenied or NotPermitted && Status(name) is null))
+                return null;
+            throw error == ManyLinks ? new IOException($"'{path}' is a link, not a file.") : Failure(path, error);
+        }
+
+        var handle = new SafeFileHandle(file, ownsHandle: true);
+        try
+        {
+            FileStatus? status = StatusOf(handle);
+            if (status is { } known && (known.Mode & TypeBits) is FolderType or PipeType or SocketType)
+                throw new IOException($"'{path}' is a folder, a pipe or a socket, not a file.");
+            // .NET takes this lock when it reads, so that a writer which has the file for itself is waited for.
+            if (Flock(handle, SharedWithoutWaiting) != 0 && Marshal.GetLastPInvokeError() == WouldBlock)
+                throw new IOException($"Another process is writing '{path}'.");
+            return new SecretFile(this, name, path, new FileStream(handle, FileAccess.Read), status);
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Opens or creates the lock file and takes it for this process alone. <paramref name="busy"/> says that another has
+    /// it; <paramref name="failure"/> says why this account couldn't open it.
+    /// </summary>
+    public IDisposable? OpenLock(string name, UnixFileMode mode, out Exception? failure, out bool busy)
+    {
+        const int windowsSharingViolation = unchecked((int)0x80070020);
+        const int macWouldBlock = 35;
+        failure = null;
+        busy = false;
+        string path = Full(name);
+        if (!OperatingSystem.IsLinux())
+        {
+            try
+            {
+                var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.Read, Share = FileShare.None, BufferSize = 1 };
+                if (!OperatingSystem.IsWindows())
+                    options.UnixCreateMode = mode;
+                return new FileStream(path, options);
+            }
+            // UGG override: UGG3106
+            // Guard: answers that another writer holds the lock.
+            // From: the operating system's refusal to open the lock file while another process holds it.
+            // Not fixed there: the other writer holds it on purpose.
+            // Proof: PromiseTests.ASaveWaitsForAnotherWriterUpToTheConfiguredTime
+            // Trace: the caller waits and tries again, and throws FileLockTimeout after the configured time.
+            catch (IOException exception) when (
+                exception.HResult == windowsSharingViolation ||
+                (OperatingSystem.IsMacOS() && exception.HResult == macWouldBlock))
+            {
+                busy = true;
+                return null;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                failure = exception;
+                return null;
+            }
+        }
+
+        // .NET creates a lock file through a link, wherever it leads. Its own lock is this flock, so the two wait for each other.
+        int file = OpenAt(name, NoLink | NonBlocking | CloseOnExec | Create, (int)mode);
+        if (file < 0)
+        {
+            failure = Failure(path, _handle is null ? _openError : Marshal.GetLastPInvokeError());
+            return null;
+        }
+
+        var handle = new SafeFileHandle(file, ownsHandle: true);
+        if (Flock(handle, ExclusiveWithoutWaiting) != 0 && Marshal.GetLastPInvokeError() == WouldBlock)
+        {
+            handle.Dispose();
+            busy = true;
+            return null;
+        }
+
+        return handle;
+    }
+
+    /// <summary>A new empty file that only this account can open, under a name that no file has.</summary>
+    public SecretFile CreateTemporary(string prefix)
+    {
+        string name = $"{prefix}{Guid.NewGuid():N}.tmp";
+        string path = Full(name);
+        FileStream stream;
+        if (OperatingSystem.IsLinux())
+        {
+            int file = OpenAt(name, WriteOnly | Create | OnlyNew | NoLink | CloseOnExec, (int)OwnerOnly);
+            if (file < 0)
+                throw Failure(path, _handle is null ? _openError : Marshal.GetLastPInvokeError(), inFolder: true);
+            stream = new FileStream(new SafeFileHandle(file, ownsHandle: true), FileAccess.Write);
+        }
+        else
+        {
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                Options = FileOptions.Asynchronous | FileOptions.WriteThrough
+            };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = OwnerOnly;
+            stream = new FileStream(path, options);
+        }
+
+        var temporary = new SecretFile(this, name, path, stream, status: null) { IsTemporary = true };
+        try
+        {
+            Disk.CreatedHook?.Invoke(path);
+        }
+        catch
+        {
+            temporary.Dispose();
+            throw;
+        }
+
+        return temporary;
+    }
+
+    /// <summary>Whether this account can create a file here.</summary>
+    public bool CanCreateFile()
+    {
+        string name = $".supprocom-{Guid.NewGuid():N}.tmp";
+        if (OperatingSystem.IsLinux())
+        {
+            int file = OpenAt(name, WriteOnly | Create | OnlyNew | NoLink | CloseOnExec, (int)OwnerOnly);
+            if (file < 0)
+                return false;
+            _ = SysClose(file);
+            Delete(name);
+            return true;
+        }
+
+        try
+        {
+            using (new FileStream(Full(name), FileMode.CreateNew, FileAccess.Write, FileShare.None, 0, FileOptions.DeleteOnClose))
+                return true;
+        }
+        // UGG override: UGG3106
+        // Guard: answers that this account can't write to the folder.
+        // From: the rights and the file system of the folder.
+        // Not fixed there: they are the choice of whoever installed the app.
+        // Proof: PromiseTests.AKeyThatCannotBeMovedIsReportedOnEveryStart
+        // Trace: the callers act on the answer and say so, such as with OldKeyNotMoved.
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Puts a new file of this folder under a name, in place of what has it. On Windows it returns when the disk has the
+    /// new name; elsewhere the caller flushes the folder.
+    /// </summary>
+    public void Replace(SecretFile temporary, string name)
+    {
+        temporary.Close();
+        if (OperatingSystem.IsLinux())
+            Check(Full(name), RenameAt(Held(Full(name)), temporary.Name, _handle!, name));
+        else
+            Move(temporary.Path, Full(name), overwrite: true);
+        temporary.IsTemporary = false;
+    }
+
+    /// <summary>
+    /// Puts a new file of this folder under a name only if nothing has that name, and says whether it did. On Linux, a
+    /// rename only looks first, so of two processes both could be first, and one would replace the other's file. A hard
+    /// link can't replace anything.
+    /// </summary>
+    public bool AddIfFree(SecretFile temporary, string name)
+    {
+        temporary.Close();
+        string target = Full(name);
+        Disk.BeforeNewNameHook?.Invoke(target);
+        if (OperatingSystem.IsLinux())
+        {
+            if (LinkAt(Held(target), temporary.Name, _handle!, name, 0) == 0)
+            {
+                Delete(temporary.Name); // Before the folder is flushed, so that the disk gets one name for the file.
+                temporary.IsTemporary = false;
+                return true;
+            }
+
+            int error = Marshal.GetLastPInvokeError();
+            const int exists = 17, notImplemented = 38, notSupported = 95;
+            if (error == exists)
+                return false;
+            if (error is not (NotPermitted or notImplemented or notSupported))
+                throw Failure(target, error, inFolder: true);
+            // This file system has no hard links, as FAT and some network mounts don't. The rename below only looks first,
+            // so here two processes can still both be first.
+            if (Status(name) is not null)
+                return false;
+            Check(target, RenameAt(_handle!, temporary.Name, _handle!, name));
+            temporary.IsTemporary = false;
+            return true;
+        }
+
+        try
+        {
+            Move(temporary.Path, target, overwrite: false);
+            temporary.IsTemporary = false;
+            return true;
+        }
+        // UGG override: UGG3106
+        // Guard: answers that the name is taken.
+        // From: a move that fails because another process put a file there first.
+        // Not fixed there: the other process is free to create it.
+        // Proof: PromiseTests.ANewFileGoesOnlyWhereTheNameIsFree
+        // Trace: the caller uses the file that is there.
+        catch (IOException) when (File.Exists(temporary.Path) && File.Exists(target))
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Removes a name. That nothing has it is no error.</summary>
+    public void Delete(string name)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            File.Delete(Full(name));
+            return;
+        }
+
+        if (UnlinkAt(Held(Full(name)), name, 0) != 0 && Marshal.GetLastPInvokeError() is var error && error != NoSuchFile)
+            throw Failure(Full(name), error, inFolder: true);
+    }
+
+    /// <summary>
+    /// For a folder that holds a name this process has just created. Returns when the disk has its names: where the folder
+    /// can't be flushed alone, everything is written to the disk.
+    /// </summary>
+    public void FlushNew()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        int error = TryFlush(out _);
+        ThrowIfTheDiskFailed(error);
+        const int readOnlyFileSystem = 30;
+        if (error is not (0 or readOnlyFileSystem))
+        {
+            Sync();
+            Disk.SyncedHook?.Invoke();
+        }
+    }
+
+    /// <summary>For a folder that holds a file which was there before. Only an error of the disk is one.</summary>
+    public void FlushExisting()
+    {
+        if (!OperatingSystem.IsWindows())
+            ThrowIfTheDiskFailed(TryFlush(out _));
+    }
+
+    /// <summary>
+    /// Flushes the folders above a path, up to one that can't be opened. .NET, or a process that stopped, may have created
+    /// them. Every error is ignored, so that a folder which was there before never stops a start.
+    /// </summary>
+    public static void FlushAbove(string path)
+    {
+        // UGG override: UGG3105
+        // Guard: leaves Windows out, where folders are not flushed.
+        // From: the operating system that the program runs on.
+        // Not fixed there: it is a property of the platform.
+        // Proof: WindowsKeyTests.TheFoldersAboveAPathAreNotFlushedOnWindows
+        // Trace: none; on Windows the move of a new file writes its name through.
+        if (OperatingSystem.IsWindows())
+            return;
+        while (System.IO.Path.GetDirectoryName(path) is { } parent)
+        {
+            using SecretFolder folder = Open(parent);
+            _ = folder.TryFlush(out bool opened);
+            if (!opened)
+                break;
+            path = parent;
+        }
+    }
+
+    private void ThrowIfTheDiskFailed(int error)
+    {
+        const int ioError = 5; // The one number that means the disk reported an error.
+        if (error == ioError)
+            throw new IOException($"The disk reported an error for '{Path}'.");
+    }
+
+    /// <summary>Zero, or the error number. A folder that was opened for its path only can't be flushed, so it is opened again.</summary>
+    private int TryFlush(out bool opened)
+    {
+        int file;
+        if (OperatingSystem.IsLinux())
+        {
+            file = OpenAt(".", DirectoryOnly | CloseOnExec);
+        }
+        else
+        {
+            const int macCloseOnExec = 0x1000000;
+            file = Repeat(() => SysOpen(Path, macCloseOnExec));
+        }
+
+        opened = file >= 0;
+        if (!opened)
+            return _handle is null && OperatingSystem.IsLinux() ? _openError : Marshal.GetLastPInvokeError();
+        try
+        {
+            int error = Disk.ErrorHook?.Invoke(Path) ?? 0;
+            if (error == 0 && Repeat(() => FSync(file)) != 0)
+                error = Marshal.GetLastPInvokeError();
+            if (error == 0)
+                Disk.FlushedHook?.Invoke(Path);
+            return error;
+        }
+        finally
+        {
+            _ = SysClose(file);
+        }
+    }
+
+    public static bool HasFile(string path) => File.Exists(path);
+
+    public static FileAttributes AttributesOf(string path) => File.GetAttributes(path);
+
+    /// <summary>The files in a folder.</summary>
+    public static string[] Files(string folder, string pattern) => Directory.GetFiles(folder, pattern);
+
+    /// <summary>Creates a folder with these rights, and the folders above it that are missing.</summary>
+    public static void CreateDirectory(string path, UnixFileMode mode)
+    {
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(path);
+        else
+            Directory.CreateDirectory(path, mode);
+    }
+
+    /// <summary>
+    /// Whether every account can read what has this path, which has no link in it. Others reach a file only when every
+    /// folder on the way lets them through.
+    /// </summary>
+    public static bool EveryoneCanRead(string path)
+    {
+        if (OperatingSystem.IsWindows() || !File.GetUnixFileMode(path).HasFlag(UnixFileMode.OtherRead))
+            return false;
+        for (string? folder = System.IO.Path.GetDirectoryName(path); folder is not null; folder = System.IO.Path.GetDirectoryName(folder))
+        {
+            if (!File.GetUnixFileMode(folder).HasFlag(UnixFileMode.OtherExecute))
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>The user ID that owns what a path leads to, or null when that can't be found out.</summary>
+    public static uint? OwnerOfPath(string path)
+    {
+        const int currentDirectory = -100;
+        // UGG override: UGG7001
+        // Why: Linux defines this number for the current folder.
+        return OperatingSystem.IsLinux() && Statx(currentDirectory, path, 0, Wanted, out FileStatus status) == 0 ? status.Owner : null;
+    }
+
+    /// <summary>The group ID of an open file, or null when that can't be found out.</summary>
+    internal static uint? GroupOf(SafeFileHandle file) => StatusOf(file)?.Group;
+
+    /// <summary>Changes owner and group of an open file, and says whether it did.</summary>
+    internal static bool ChangeOwner(SafeFileHandle file, uint owner, uint group) => FChown(file, owner, group) == 0;
+
+    /// <summary>Sets the rights of an open file.</summary>
+    internal static void SetMode(SafeFileHandle file, UnixFileMode mode) => File.SetUnixFileMode(file, mode);
+
+    /// <summary>Windows only. Sets the access rules of a file.</summary>
+    internal static void SetRules(string path, FileSecurity security) => new FileInfo(path).SetAccessControl(security);
+
+    internal static FileStatus? StatusOf(SafeFileHandle file)
+    {
+        const int theHandleItself = 0x1000; // Not a name under it.
+        return OperatingSystem.IsLinux() && Statx(file, "", theHandleItself, Wanted, out FileStatus status) == 0 ? status : null;
+    }
+
+    private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+    // The names and numbers below are those of Linux, in linux/stat.h and linux/fcntl.h.
+    private const int WriteOnly = 0x1, Create = 0x40, OnlyNew = 0x80, NonBlocking = 0x800, CloseOnExec = 0x80000, PathOnly = 0x200000;
+    private const int NotPermitted = 1, NoSuchFile = 2, WouldBlock = 11, AccessDenied = 13, NotAFolder = 20, ManyLinks = 40;
+    private const int SharedWithoutWaiting = 1 | 4, ExclusiveWithoutWaiting = 2 | 4;
+    private const int NoFollow = 0x100;
+    private const uint Wanted = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x200; // Type, rights, links, owner, group, size.
+    internal const int TypeBits = 0xF000, ModeBits = 0xFFF;
+    private const int PipeType = 0x1000, FolderType = 0x4000, LinkType = 0xA000, SocketType = 0xC000;
+
+    // The two flags here whose numbers differ between processors.
+    private static bool OtherNumbers =>
+        RuntimeInformation.ProcessArchitecture is Architecture.Arm or Architecture.Armv6 or Architecture.Arm64 or Architecture.Ppc64le;
+
+    private static int NoLink => OtherNumbers ? 0x8000 : 0x20000;
+
+    private static int DirectoryOnly => OtherNumbers ? 0x4000 : 0x10000;
+
+    private SafeFileHandle Held(string path) => _handle ?? throw Failure(path, _openError, inFolder: true);
+
+    /// <summary>A handle, or -1 with the error number; a folder that isn't held has none to give.</summary>
+    private int OpenAt(string name, int flags, int mode = 0) =>
+        _handle is null ? -1 : Repeat(() => SysOpenAt(_handle, name, flags, mode));
+
+    private static void Check(string path, int result)
+    {
+        if (result != 0)
+            throw Failure(path, Marshal.GetLastPInvokeError(), inFolder: true);
+    }
+
+    /// <summary>The error number as the exception that .NET would give. In a folder, a missing name means a missing folder.</summary>
+    private static Exception Failure(string path, int error, bool inFolder = false)
+    {
+        var cause = new Win32Exception(error);
+        string message = $"'{path}' couldn't be opened: {cause.Message}";
+        return error switch
+        {
+            NotPermitted or AccessDenied => new UnauthorizedAccessException(message, cause),
+            NotAFolder => new DirectoryNotFoundException(message, cause),
+            NoSuchFile => inFolder ? new DirectoryNotFoundException(message, cause) : new FileNotFoundException(message, path, cause),
+            _ => new IOException(message, cause)
+        };
+    }
+
+    private static int Repeat(Func<int> call)
+    {
+        const int interrupted = 4;
+        int result;
+        do
+            result = call();
+        while (result < 0 && Marshal.GetLastPInvokeError() == interrupted);
+        return result;
+    }
+
+    /// <summary>Windows and macOS: moves a file within its folder.</summary>
+    private static void Move(string source, string target, bool overwrite)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            File.Move(source, target, overwrite);
+            return;
+        }
+
+        const uint replaceExisting = 0x1;
+        const uint writeThrough = 0x8;
+        if (!MoveFileEx(LongPath(source), LongPath(target), writeThrough | (overwrite ? replaceExisting : 0)))
+        {
+            var cause = new Win32Exception(Marshal.GetLastPInvokeError());
+            const int accessDenied = 5;
+            string message = $"'{target}' couldn't be put in place: {cause.Message}";
+            throw cause.NativeErrorCode == accessDenied ? new UnauthorizedAccessException(message, cause) : new IOException(message, cause);
+        }
+
+        Disk.FlushedHook?.Invoke(Disk.FolderOf(target));
+    }
+
+    // .NET does the same for its own calls: Windows takes a path of 260 characters or more only in this form.
+    private static string LongPath(string path)
+    {
+        path = System.IO.Path.GetFullPath(path);
+        // UGG override: UGG7001
+        // Why: Windows takes a longer path only in this form.
+        return path.Length < 260 || path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path
+            : path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..]
+            : @"\\?\" + path;
+    }
+
+    // The start of struct statx. The size is that of the whole struct, which the system fills.
+    [StructLayout(LayoutKind.Sequential, Size = 256)]
+    internal struct FileStatus
+    {
+        public uint Mask;
+        public uint BlockSize;
+        public ulong Attributes;
+        public uint LinkCount;
+        public uint Owner;
+        public uint Group;
+        public ushort Mode;
+        public ushort Spare;
+        public ulong Inode;
+        public ulong Size;
+    }
+
+    [DllImport("libc", EntryPoint = "open", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int SysOpen(string path, int flags);
+
+    [DllImport("libc", EntryPoint = "openat", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int SysOpenAt(SafeFileHandle folder, string name, int flags, int mode);
+
+    [DllImport("libc", EntryPoint = "readlinkat", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern nint ReadLinkAt(SafeFileHandle folder, string name, byte[] target, nint size);
+
+    [DllImport("libc", EntryPoint = "renameat", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int RenameAt(SafeFileHandle folder, string name, SafeFileHandle newFolder, string newName);
+
+    [DllImport("libc", EntryPoint = "linkat", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int LinkAt(SafeFileHandle folder, string name, SafeFileHandle newFolder, string newName, int flags);
+
+    [DllImport("libc", EntryPoint = "unlinkat", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int UnlinkAt(SafeFileHandle folder, string name, int flags);
+
+    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
+    private static extern int Statx(SafeFileHandle folder, string name, int lookup, uint mask, out FileStatus status);
+
+    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
+    private static extern int Statx(int folder, string path, int lookup, uint mask, out FileStatus status);
+
+    [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
+    private static extern int Flock(SafeFileHandle file, int operation);
+
+    [DllImport("libc", EntryPoint = "fchown")]
+    private static extern int FChown(SafeFileHandle file, uint owner, uint group);
+
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int FSync(int file);
+
+    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static extern int SysClose(int file);
+
+    [DllImport("libc", EntryPoint = "sync")]
+    private static extern void Sync();
+
+    [DllImport("kernel32.dll", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool MoveFileEx(string source, string target, uint flags);
+}
+
+/// <summary>An open file in a <see cref="SecretFolder"/>. Everything about it comes from the open file.</summary>
+internal sealed class SecretFile : IDisposable
+{
+    private readonly SecretFolder _folder;
+    private readonly FileStream _stream;
+    private readonly SecretFolder.FileStatus? _status; // Linux, for a file that was opened to be read.
+
+    internal SecretFile(SecretFolder folder, string name, string path, FileStream stream, SecretFolder.FileStatus? status)
+    {
+        _folder = folder;
+        Name = name;
+        Path = path;
+        _stream = stream;
+        _status = status;
+    }
+
+    public string Path { get; }
+
+    public string Name { get; }
+
+    /// <summary>Whether this is a new file that was never put in place, so that it goes when it is disposed.</summary>
+    internal bool IsTemporary { get; set; }
+
+    public long Length => _status is { } status ? (long)status.Size : _stream.Length;
+
+    public UnixFileMode Mode => _status is { } status ? (UnixFileMode)(status.Mode & SecretFolder.ModeBits)
+        : OperatingSystem.IsWindows() ? UnixFileMode.None
+        : File.GetUnixFileMode(_stream.SafeFileHandle);
+
+    public uint? Owner => _status?.Owner;
+
+    public uint? Group => _status?.Group;
+
+    public uint? LinkCount => _status?.LinkCount;
+
+    public async Task<byte[]> ReadAllAsync(CancellationToken cancellationToken)
+    {
+        _stream.Position = 0;
+        using var content = new MemoryStream();
+        await _stream.CopyToAsync(content, cancellationToken).ConfigureAwait(false);
+        byte[] result = content.ToArray();
+        CryptographicOperations.ZeroMemory(content.GetBuffer()); // The file may be a key.
+        return result;
+    }
+
+    public byte[] ReadAll()
+    {
+        _stream.Position = 0;
+        using var content = new MemoryStream();
+        _stream.CopyTo(content);
+        return content.ToArray();
+    }
+
+    public FilePermissionSnapshot Rights => OperatingSystem.IsWindows()
+        ? FilePermissionSnapshot.FromRules(_stream.GetAccessControl())
+        : new FilePermissionSnapshot(Mode, Owner, Group);
+
+    public void Apply(FilePermissionSnapshot rights) => rights.Apply(_stream);
+
+    /// <summary>Changes the rights of this file, not of whatever has its name by now. Not on Windows.</summary>
+    public void SetMode(UnixFileMode mode) => SecretFolder.SetMode(_stream.SafeFileHandle, mode);
+
+    /// <summary>For a key: the file is its owner's alone.</summary>
+    public void CloseToOthers()
+    {
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+                SecurityIdentifier user = identity.User
+                    ?? throw new InvalidOperationException("The current Windows identity has no security identifier.");
+                var security = new FileSecurity();
+                security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                security.SetAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl, AccessControlType.Allow));
+                SecretFolder.SetRules(Path, security);
+                return;
+            }
+
+            SetMode(UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or InvalidOperationException or PlatformNotSupportedException)
+        {
+            throw new SupprocomSecretsException(
+                "InstallationKeyPermissions", $"Unable to restrict installation key permissions for '{Path}'.", exception);
+        }
+    }
+
+    /// <summary>Writes the whole content of a new file, to the disk, and closes it.</summary>
+    public async Task WriteAllAsync(byte[] content, CancellationToken cancellationToken)
+    {
+        await _stream.WriteAsync(content, cancellationToken).ConfigureAwait(false);
+        await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        _stream.Flush(flushToDisk: true);
+        Close();
+    }
+
+    internal void Close() => _stream.Dispose();
+
+    // The temporary file may hold secrets, so leaving it behind is an error of its own.
+    public void Dispose()
+    {
+        Close();
+        if (!IsTemporary)
+            return;
+        IsTemporary = false;
+        try
+        {
+            _folder.Delete(Name);
+        }
+        // UGG override: UGG3106
+        // Guard: takes a missing folder to mean that there's no temporary file.
+        // From: a folder that was removed while the file was written.
+        // Not fixed there: another program removed it.
+        // Proof: PromiseTests.AFolderRemovedDuringAWriteIsReportedAsAFailedWrite
+        // Trace: none; the write itself fails with its own error.
+        catch (DirectoryNotFoundException)
+        {
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            string holds = Name.StartsWith(".supprocom-key-", StringComparison.Ordinal) ? "it holds a key" : "it may hold secrets";
+            throw new SupprocomSecretsException(
+                "TemporaryFileLeftBehind", $"Delete '{Path}' by hand: {holds}, and it couldn't be removed.", exception);
+        }
+    }
+}
+#pragma warning restore CA1416
