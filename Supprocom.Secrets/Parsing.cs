@@ -128,7 +128,8 @@ internal static partial class SecretDocumentParser
             {
                 throw EnvGrammar.Error(
                     "DuplicateDotenvKey", path, value.FirstLine,
-                    $"'{key}' is already set on line {result.Spans[configurationKey].FirstLine + 1}.");
+                    // Not the name: it may be a piece of a secret, such as a wrapped key that was pasted twice.
+                    $"The name is already set on line {result.Spans[configurationKey].FirstLine + 1}.");
             }
 
             result.Spans.Add(configurationKey, value);

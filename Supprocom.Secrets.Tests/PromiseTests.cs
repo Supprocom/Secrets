@@ -1227,6 +1227,41 @@ public sealed class PromiseTests
         SetMode(_app, OpenFolder);
     }
 
+    [TestCase("a value, with its name twice", "Key=x\nKey=" + Marker + "\n", "DuplicateDotenvKey")]
+    [TestCase("a wrapped second line with '=', pasted twice", "Key=abc\n" + Marker + "=\n" + Marker + "=\n", "DuplicateDotenvKey")]
+    [TestCase("a wrapped second line that is a valid name, pasted twice", "Key=abc\n" + Marker + "=x\nKey2=y\n" + Marker + "=x\n", "DuplicateDotenvKey")]
+    [TestCase("a wrapped second line with '/' and '+'", "Key=abc\n" + Marker + "/+a=\n", "InvalidDotenvKey")]
+    [TestCase("a wrapped second line without '='", "Key=abc\n" + Marker + "\n", "InvalidDotenvAssignment")]
+    [TestCase("quotes that never close", "Key=\"abc\n" + Marker + "\n", "InvalidQuotedValue")]
+    [TestCase("text after the closing quote", "Key=\"" + Marker + "\" " + Marker + "\n", "InvalidQuotedValue")]
+    [TestCase("a broken old block", "SUPPROCOM_LOCAL_OPTIONS={\"A\": \"" + Marker + "\" " + Marker + "}\n", "InvalidLocalOptions")]
+    [TestCase("a line after the old block", "SUPPROCOM_LOCAL_OPTIONS={\"A\": \"b\"}\n" + Marker + "=x\n", "LocalOptionsMustBeFinal")]
+    public void NoErrorShowsAPieceOfALineThatCouldNotBeRead(string situation, string text, string code)
+    {
+        Write(text);
+        var exception = Assert.Throws<SupprocomSecretsException>(() => Start())!;
+        Assert.That(exception.Code, Is.EqualTo(code), situation);
+        Assert.That(exception.Message, Does.Contain(Env));
+        var texts = new List<string> { exception.ToString() };
+        for (Exception? each = exception; each is not null; each = each.InnerException)
+            texts.Add(each.Message);
+        foreach (string shown in texts)
+        {
+            for (int start = 0; start + 6 <= Marker.Length; start++)
+                Assert.That(shown, Does.Not.Contain(Marker.Substring(start, 6)).IgnoreCase, situation);
+        }
+    }
+
+    [Test]
+    public void ADuplicateNameIsFoundByItsTwoLines()
+    {
+        Write("A=1\n" + Marker + "=2\nB=3\n" + Marker + "=4\n");
+        var exception = Assert.Throws<SupprocomSecretsException>(() => Start())!;
+        Assert.That(exception.Message, Is.EqualTo($"'{Env}' line 4: The name is already set on line 2."));
+    }
+
+    private const string Marker = "Zq7Xv9Kp3Wm5Rt8";
+
     [TestCase("InstallationKeyPath in a folder without access")]
     [TestCase("own key without access, and no key at InstallationKeyPath")]
     public void AnOldFileIsNotResetWhenItsKeyCannotBeRead(string where)
