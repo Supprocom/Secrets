@@ -1009,7 +1009,9 @@ internal sealed class SecretFileRuntime
         {
             if (keep is not null)
             {
-                SupprocomSecretsException? unkept = await WriteBesideAsync(keptAt!, keep.Content, null, keep.FailureCode, async () =>
+                // Windows would give the copy the folder's rules, so it gets the file's. Elsewhere a new file is the owner's alone.
+                FilePermissionSnapshot? keptRights = OperatingSystem.IsWindows() ? permissions : null;
+                SupprocomSecretsException? unkept = await WriteBesideAsync(keptAt!, keep.Content, keptRights, keep.FailureCode, async () =>
                 {
                     if (ImportPreservationBeforeInstallHook is { } hook)
                         await hook(cancellationToken).ConfigureAwait(false);

@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Win32.SafeHandles;
@@ -1580,6 +1582,34 @@ public sealed class PromiseTests
             Meanwhile = null;
             action?.Invoke();
             return Task.FromResult<byte[]>([.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
+        }
+    }
+
+    [Test]
+    public void OnWindowsAKeptCopyHasTheRulesOfItsOriginal()
+    {
+        if (!OperatingSystem.IsWindows())
+            Assert.Ignore("Windows access rules.");
+        else
+        {
+            var options = WithRecovery(Options());
+            options.File.Protection = SecretFileProtection.None;
+            File.WriteAllText(Env, "Password=" + Secret + "\nthis is not a setting\n");
+            using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+            var file = new FileInfo(Env);
+            var rules = new FileSecurity();
+            rules.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            rules.AddAccessRule(new FileSystemAccessRule(identity.User!, FileSystemRights.FullControl, AccessControlType.Allow));
+            file.SetAccessControl(rules);
+
+            Start(options);
+
+            var kept = new FileInfo(Directory.GetFiles(_app, ".unreadable-*").Single());
+            IEnumerable<IdentityReference> readers = kept.GetAccessControl(AccessControlSections.Access)
+                .GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>()
+                .Select(rule => rule.IdentityReference);
+            Assert.That(readers, Is.EqualTo(new IdentityReference[] { identity.User! }));
         }
     }
 
