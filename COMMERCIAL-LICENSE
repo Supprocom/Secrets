@@ -16,7 +16,7 @@ SUPPROCOM COMMERCIAL LICENSE, VERSION 4.0
    version 3 (AGPL-3.0), is also available under this license (the "Software"). This covers every such
    Supprocom project.
 3. While you hold an active Subscription (section 2), you may use the Software under this license instead of the
-   AGPL-3.0. Otherwise the AGPL-3.0 applies, except where section 7 or 12.3 gives you a license.
+   AGPL-3.0. Otherwise the AGPL-3.0 applies, except where section 6A, 7 or 12.3 gives you a license.
 
 ## 2. Definitions
 
@@ -70,7 +70,11 @@ SUPPROCOM COMMERCIAL LICENSE, VERSION 4.0
 - "Fallback Version": a Version released before the first day of any run of 12 consecutive Paid Months that the
   Licensee has completed. After a completed Client Subscription, also every Version in a Licensee Product as it
   was delivered to the client from the day of purchase to the end of those 365 days, or by an earlier Delivery
-  that it covers (section 8). These delivered Versions are kept for that product and its further development.
+  that it covers (section 8). These delivered Versions are kept for that product and its further development,
+  unless they are Fallback Versions for another reason too. Each later Version of the same package with the same
+  major and minor version number, other than a pre-release (section 6A.5), is also a Fallback Version, whenever
+  it is released. It is licensed as the earlier one is: where the earlier one is kept only for a delivered
+  product, so is the later one.
 - "Licensee Product": software or a service made by the Licensee, or for it by someone else, that includes,
   links to, or runs the Software.
 - "Delivery" to a client: giving a client or customer, directly or through someone else, source code of a
@@ -116,8 +120,9 @@ all without the obligations of the AGPL-3.0, including the obligation to publish
 users who interact with the Software over a network.
 
 Each time the Licensee completes 12 consecutive Paid Months, the license to every Fallback Version becomes
-perpetual: it lasts for the whole term of copyright, also after the Subscription ends, subject to sections 6, 8 and
-19.
+perpetual: it lasts for the whole term of copyright, also after the Subscription ends, subject to sections 6, 8
+and 19. A later Version that becomes a Fallback Version when it is released has that perpetual license from its
+release.
 
 ## 6. Limits
 
@@ -154,7 +159,7 @@ The Licensee may not:
    package with the same major and minor version number, other than a pre-release (a version number with a
    suffix after "-"), may be put into that product, by the Licensee or the recipient, without a Subscription,
    and the product may be rebuilt for that. A Version put in this way is licensed as the one it replaces was.
-   Section 6.3 does not restrict this.
+   Sections 6.3, 6A.2 and 6A.4 do not restrict this.
 
 ## 7. When the Subscription ends
 
@@ -254,7 +259,8 @@ released with it, and earlier Versions where it says so (as section 4.1 does); e
 under the text they were released with. The Licensor may also change the amounts. A new amount applies from the
 Licensee's next billing period that starts at least 30 days after the Licensor announces it in the repositories
 and on the Licensor's website (https://supprocom.mkn8rn.com/). It never applies to a period already paid. No
-change takes away a perpetual license already granted to a Fallback Version. A Licensee that doesn't accept a
+change takes away a perpetual license already granted to a Fallback Version, or what this text gives for later
+Versions with the same major and minor version number (sections 2 and 6A.5). A Licensee that doesn't accept a
 change may end its Subscription, and section 7 applies.
 
 The Licensor may retire any tier, or stop offering Subscriptions, at any time and without notice. A Subscription

@@ -19,7 +19,7 @@ engleski tekst (odjeljak 17).
    License, verzija 3 (AGPL-3.0), dostupan je i pod ovom licencom ("Softver"). To obuhvaća svaki takav projekt
    Supprocoma.
 3. Dok imate aktivnu Pretplatu (odjeljak 2), Softver smijete koristiti pod ovom licencom umjesto pod AGPL-3.0. U
-   suprotnom vrijedi AGPL-3.0, osim kada licencu imate prema odjeljku 7 ili 12.3.
+   suprotnom vrijedi AGPL-3.0, osim kada licencu imate prema odjeljku 6A, 7 ili 12.3.
 
 ## 2. Definicije
 
@@ -80,8 +80,12 @@ engleski tekst (odjeljak 17).
 - "Pričuvna verzija" ("Fallback Version"): Verzija izdana prije prvog dana bilo kojeg niza od 12 uzastopnih
   Plaćenih mjeseci koji je Stjecatelj licencije navršio. Nakon dovršetka Klijentske pretplate Pričuvna verzija
   je i svaka Verzija sadržana u Proizvodu stjecatelja licencije u obliku u kojem je taj proizvod isporučen
-  klijentu od dana kupnje do kraja tih 365 dana ili ranijom Isporukom koju ta pretplata pokriva (odjeljak 8). Te
-  se isporučene Verzije zadržavaju za taj proizvod i njegov daljnji razvoj.
+  klijentu u razdoblju od dana kupnje do kraja tih 365 dana ili u ranijoj Isporuci koju ta pretplata pokriva
+  (odjeljak 8). Te se isporučene Verzije zadržavaju za taj proizvod i njegov daljnji razvoj, osim ako su
+  Pričuvne verzije i po drugoj osnovi. Svaka kasnija Verzija istog paketa s istim glavnim i sporednim brojem
+  verzije, osim predizdanja (odjeljak 6A.5), također je Pričuvna verzija, bez obzira na to kada je izdana.
+  Licencirana je kao i ona ranija: ako se ranija zadržava samo za isporučeni proizvod, isto vrijedi i za
+  kasniju.
 - "Proizvod stjecatelja licencije" ("Licensee Product"): softver ili usluga koje je izradio Stjecatelj
   licencije, ili netko drugi za njega, a koji uključuju Softver, povezuju se s njim ili ga pokreću.
 - "Isporuka" ("Delivery") klijentu: davanje klijentu ili kupcu, izravno ili putem nekog drugog, izvornog koda
@@ -94,7 +98,7 @@ engleski tekst (odjeljak 17).
 
 Ova se licenca nudi samo osobama koje djeluju u svrhe svoje trgovačke, poslovne, obrtničke ili profesionalne
 djelatnosti. Ne nudi se potrošačima. Potrošač smije koristiti Softver pod AGPL-3.0, a proizvod koji mu je dan
-onako kako dopuštaju odjeljci 6A.1 i 6A.2.
+smije koristiti onako kako dopuštaju odjeljci 6A.1 i 6A.2.
 
 ## 4. Kako se licenca sklapa
 
@@ -130,7 +134,8 @@ Softverom komuniciraju putem mreže.
 
 Svaki put kada Stjecatelj licencije navrši 12 uzastopnih Plaćenih mjeseci, licenca za svaku Pričuvnu verziju
 postaje trajna: vrijedi za cijelo vrijeme trajanja autorskog prava, i nakon prestanka Pretplate, uz primjenu
-odjeljaka 6, 8 i 19.
+odjeljaka 6, 8 i 19. Kasnija Verzija koja izdavanjem postaje Pričuvna verzija ima tu trajnu licencu od svojeg
+izdavanja.
 
 ## 6. Ograničenja
 
@@ -156,7 +161,7 @@ Stjecatelj licencije ne smije:
    njegova kategorija (odjeljak 10), ili trajnu licencu za svaku Verziju u tom proizvodu (odjeljak 7.2).
    Klijentska pretplata smije se kupiti za klijenta (odjeljak 4.2). Klijent je tada Stjecatelj licencije na
    temelju te Pretplate, s istim pravima i obvezama kao da ju je sam kupio. Ništa što kupac učini ili propusti
-   učiniti ne ide na teret klijenta dok mu Davatelj licencije o tome ne piše i ne da mu rok od 30 dana da to
+   učiniti ne ide na teret klijenta dok mu Davatelj licencije o tome ne napiše i ne da mu rok od 30 dana da to
    ispravi. Fizička osoba koja proizvod dobije u svrhe izvan bilo kakve trgovačke, poslovne, obrtničke ili
    profesionalne djelatnosti ne treba Pretplatu te proizvod u te svrhe smije koristiti i mijenjati, neovisno o
    odjeljku 6.3.
@@ -171,13 +176,13 @@ Stjecatelj licencije ne smije:
    licencije ili primatelj smije bez Pretplate u taj proizvod ugraditi svaku kasniju Verziju tog paketa s istim
    glavnim i sporednim brojem verzije, osim predizdanja (verzije čiji broj ima sufiks nakon znaka "-"), a
    proizvod se u tu svrhu smije ponovno izgraditi. Tako ugrađena Verzija licencirana je kao i ona koju
-   zamjenjuje. Odjeljak 6.3 to ne ograničava.
+   zamjenjuje. Odjeljci 6.3, 6A.2 i 6A.4 to ne ograničavaju.
 
 ## 7. Kada Pretplata prestane
 
 1. Licenca za Razdoblje pretplate prema odjeljku 5 prestaje kada prestane Razdoblje pretplate: istekom
-   posljednjeg plaćenog obračunskog razdoblja, nakon što je Pretplata otkazana ili je prestala jer uplata nije
-   uspjela, odnosno zato što se kao Klijentska pretplata ne obnavlja.
+   posljednjeg plaćenog obračunskog razdoblja, nakon što je Pretplata otkazana, nakon što je prestala jer uplata
+   nije uspjela ili zato što se, kao Klijentska pretplata, ne obnavlja.
 2. Nakon toga Stjecatelj licencije zadržava trajnu licencu za svaku Pričuvnu verziju, ako je ima.
 3. Primjerci Proizvoda stjecatelja licencije dani krajnjim korisnicima ili klijentima tijekom Razdoblja
    pretplate ostaju licencirani za njih: za krajnje korisnike prema odjeljcima 6.3 i 6A.5, a za klijente prema
@@ -275,12 +280,13 @@ netaknuta.
 ## 14. Izmjene
 
 Davatelj licencije smije objavljivati nove verzije ove licence. Nova verzija uređuje samo Verzije Softvera
-izdane s njom te ranije Verzije kada to sama određuje (kao što to čini odjeljak 4.1); ranije Verzije inače
-ostaju pod tekstom s kojim su izdane. Davatelj licencije smije mijenjati i iznose. Novi iznos primjenjuje se od
+izdane s njom te ranije Verzije ako to sama određuje (kao što to čini odjeljak 4.1); ranije Verzije inače ostaju
+pod tekstom s kojim su izdane. Davatelj licencije smije mijenjati i iznose. Novi iznos primjenjuje se od
 sljedećeg obračunskog razdoblja Stjecatelja licencije koje počinje najmanje 30 dana nakon što ga Davatelj
 licencije objavi u repozitorijima i na web-stranici Davatelja licencije (https://supprocom.mkn8rn.com/). Nikad
 se ne primjenjuje na već plaćeno razdoblje. Nijedna izmjena ne oduzima trajnu licencu već danu za Pričuvnu
-verziju. Stjecatelj licencije koji ne prihvati izmjenu smije okončati svoju Pretplatu, a u tom se slučaju
+verziju ni ono što ovaj tekst daje za kasnije Verzije s istim glavnim i sporednim brojem verzije (odjeljci 2 i
+6A.5). Stjecatelj licencije koji ne prihvati izmjenu smije okončati svoju Pretplatu, a u tom se slučaju
 primjenjuje odjeljak 7.
 
 Davatelj licencije smije u bilo kojem trenutku i bez najave ukinuti bilo koju razinu ili prestati nuditi
@@ -345,8 +351,8 @@ uključujući svaku trajnu licencu prema odjeljku 5.
    koje preuzme njegovo poslovanje. Davatelj licencije o prijenosu obavještava Stjecatelje licencije u
    repozitorijima.
 2. Kada se Stjecatelj licencije pripoji ili spoji, ili se njegovo poslovanje preuzme u cijelosti, ova licenca
-   prelazi na pravnog sljednika. Pravni sljednik zadržava Pretplatu na razini koja odgovara njegovoj kategoriji,
-   počevši od svojeg sljedećeg obračunskog razdoblja.
+   prelazi na pravnog sljednika. Pravni sljednik zadržava Pretplatu na razini za vlastitu kategoriju, počevši od
+   svojeg sljedećeg obračunskog razdoblja.
 
 ## 22. Bez prava na žigove
 
