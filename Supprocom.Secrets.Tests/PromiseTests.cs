@@ -1940,6 +1940,56 @@ public sealed class PromiseTests
         }
     }
 
+    [TestCase("a file from 0.1.x")]
+    [TestCase("a plain file")]
+    public async Task TheOldKeyStaysWhileAFileStillNeedsIt(string settings)
+    {
+        byte[] old = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        byte[] chosen = [.. Enumerable.Range(101, 32).Select(value => (byte)value)];
+        Variable("DOTNET_RUNNING_IN_CONTAINER", "true");
+        Variable(InstallationKeys.Variable, Convert.ToBase64String(chosen));
+        if (settings == "a plain file")
+            Write("Password=" + Secret + "\n");
+        else
+            File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", old));
+        File.WriteAllBytes(OldKey, old);
+        string backup = Path.Combine(_app, ".env.backup");
+        string value = EnvValueCipher.Encrypt("Token", Secret, old);
+        string text = $"Token=\"{value}\"\nthis line is broken\n";
+        File.WriteAllText(backup, text);
+        string notice = $"'{OldKey}' stays, because '{backup}' still needs it and couldn't be converted (InvalidDotenvAssignment). Repair or delete that file, and the key is removed at the next start. Until then, a copy of this folder can be read.";
+
+        var options = Options();
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        await new SupprocomSecretFileStore(options).SetAsync("Port", "25");
+
+        Assert.That(options.Notices.Single(item => item.Code == "OldKeyStillNeeded").Message, Is.EqualTo(notice));
+        Assert.That(options.Notices.Select(item => item.Code), Does.Not.Contain("OldKeyNotMoved"));
+        Assert.That(File.ReadAllText(backup), Is.EqualTo(text));
+        Assert.That(EnvValueCipher.Decrypt("Token", value, File.ReadAllBytes(OldKey)), Is.EqualTo(Secret));
+
+        File.WriteAllText(backup, $"Token=\"{value}\"\n");
+        Assert.That(Start()["Port"], Is.EqualTo("25"));
+        Assert.That(File.Exists(OldKey), Is.False);
+        string converted = File.ReadAllText(backup).Split('"')[1];
+        Assert.That(EnvValueCipher.Decrypt("Token", converted, chosen), Is.EqualTo(Secret));
+    }
+
+    [Test]
+    public void AFileThatCannotBeConvertedIsNamedWhenTheOldKeyIsKept()
+    {
+        byte[] old = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", old));
+        File.WriteAllBytes(OldKey, old);
+        string backup = Path.Combine(_app, ".env.backup");
+        File.WriteAllText(backup, $"Token=\"{EnvValueCipher.Encrypt("Token", Secret, old)}\"\nthis line is broken\n");
+
+        var options = Options();
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(File.Exists(OldKey), Is.False);
+        Assert.That(options.Notices.Single(item => item.Code == "FileNotChecked").Message, Does.Contain($"'{backup}'"));
+    }
+
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
     private SupprocomSecretsOptions WithRecovery(SupprocomSecretsOptions options)
     {

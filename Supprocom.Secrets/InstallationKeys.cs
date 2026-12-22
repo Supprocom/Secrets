@@ -20,6 +20,9 @@ internal sealed class InstallationKeys(
 
     private string OldPath => Path.Combine(environmentDirectory, ".installation.key");
 
+    // Set while a file needs the old key and there is no other copy of it, so it stays.
+    private bool _oldKeyStillNeeded;
+
     // The app may name the old key itself, also through a link or with other capitals. Then it isn't old.
     private bool HasOldKey =>
         File.Exists(OldPath) && !IsOldPath(options.InstallationKeyPath) && !IsOldPath(StoreKeyPath);
@@ -273,6 +276,9 @@ internal sealed class InstallationKeys(
     /// <summary>Says, on every start, that a copy of the folder can be read because its key is in it.</summary>
     public void WarnAboutKeyInFolder()
     {
+        if (_oldKeyStillNeeded)
+            return; // RetireOldKeyAsync has said why it's there.
+
         if (HasOldKey && OldKeyIsOurs && OldKeyHasNowhereToGo)
         {
             (string code, string reason) = WhyNoKeyCanBeCreated();
@@ -340,6 +346,8 @@ internal sealed class InstallationKeys(
             string? own = FolderForNewKeys();
             if (own is not null)
                 await FileInstallationKeyStore.KeepInDirectoryAsync(own, old, cancellationToken).ConfigureAwait(false);
+            // With no other copy of the key, the files that can't be converted keep it where it is.
+            List<(string Path, string Code)>? stillNeeding = own is null ? [] : null;
             foreach (string path in Directory.GetFiles(environmentDirectory))
             {
                 if (path == OldPath || Path.GetFileName(path) == FileLock.Name)
@@ -358,8 +366,20 @@ internal sealed class InstallationKeys(
                     continue;
                 }
 
-                if (EncryptAgain(path, content, old, key) is { } changed)
+                if (EncryptAgain(path, content, old, key, stillNeeding) is { } changed)
                     await replace(path, changed, rights).ConfigureAwait(false);
+            }
+
+            _oldKeyStillNeeded = stillNeeding is { Count: > 0 };
+            if (stillNeeding is { Count: > 0 })
+            {
+                string files = string.Join(", ", stillNeeding.Select(file => $"'{file.Path}'"));
+                string codes = string.Join(", ", stillNeeding.Select(file => file.Code).Distinct());
+                (string need, string them) = stillNeeding.Count == 1 ? ("needs", "that file") : ("need", "those files");
+                warn(new SupprocomSecretsNotice(
+                    "OldKeyStillNeeded",
+                    $"'{OldPath}' stays, because {files} still {need} it and couldn't be converted ({codes}). Repair or delete {them}, and the key is removed at the next start. Until then, a copy of this folder can be read."));
+                return;
             }
 
             File.Delete(OldPath);
@@ -377,8 +397,12 @@ internal sealed class InstallationKeys(
         }
     }
 
-    /// <summary>The same content under the new key, or <see langword="null"/> when the old key doesn't protect it.</summary>
-    private static byte[]? EncryptAgain(string path, byte[] content, byte[] old, byte[] key)
+    /// <summary>
+    /// The same content under the new key, or <see langword="null"/> when there is nothing to convert or it can't be
+    /// converted. A file that still needs the old key is added to <paramref name="stillNeeding"/>, which is
+    /// <see langword="null"/> when another copy of that key is kept.
+    /// </summary>
+    private byte[]? EncryptAgain(string path, byte[] content, byte[] old, byte[] key, List<(string Path, string Code)>? stillNeeding)
     {
         try
         {
@@ -395,8 +419,26 @@ internal sealed class InstallationKeys(
                     : null);
             return changed == text ? null : Encoding.UTF8.GetBytes(changed);
         }
-        catch (SupprocomSecretsException)
+        catch (SupprocomSecretsException exception)
         {
+            // An envelope that the old key doesn't open, or a file that doesn't name it, gets no help from that key.
+            if (SecretFileProtectionCodec.IsEnvelope(content) ||
+                content.AsSpan().IndexOf(Encoding.ASCII.GetBytes($"{EnvValueCipher.Prefix}{EnvValueCipher.KeyId(old)}:")) < 0)
+            {
+                return null;
+            }
+
+            if (stillNeeding is null)
+            {
+                warn(new SupprocomSecretsNotice(
+                    "FileNotChecked",
+                    $"'{path}' couldn't be converted while the old key was replaced ({exception.Code}). The kept key still opens its values."));
+            }
+            else
+            {
+                stillNeeding.Add((path, exception.Code));
+            }
+
             return null;
         }
     }
