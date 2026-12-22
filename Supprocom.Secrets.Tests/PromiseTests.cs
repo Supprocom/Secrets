@@ -1925,6 +1925,34 @@ public sealed class PromiseTests
         }
     }
 
+    // The files of the settings folder are written again under the new key, but never through a stranger's link.
+    [Test]
+    public void AStrangersLinkIsNotWrittenThroughWhileTheOldKeyIsReplaced()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("The owner of a link is read on Linux.");
+        byte[] old = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        File.WriteAllBytes(OldKey, old);
+        Write("Password=" + Secret + "\n");
+        string target = Path.Combine(_root, "somebody's file");
+        byte[] content = SecretFileProtectionCodec.Encrypt("A=1\n", old);
+        File.WriteAllBytes(target, content);
+        File.CreateSymbolicLink(Path.Combine(_app, "linked"), target);
+        SetMode(_app, (UnixFileMode)0b111_111_111);
+        Func<string, uint?, uint?> actual = SecretFolder.LinkOwnerOf;
+        SecretFolder.LinkOwnerOf = (path, owner) => Path.GetFileName(path) == "linked" ? 4242u : actual(path, owner);
+        try
+        {
+            Assert.That(Code(() => Start()), Is.EqualTo("LinkOfAnotherAccount"));
+            Assert.That(File.ReadAllBytes(target), Is.EqualTo(content));
+            Assert.That(File.Exists(OldKey), Is.True);
+        }
+        finally
+        {
+            SecretFolder.LinkOwnerOf = actual;
+        }
+    }
+
     [Test]
     public async Task ASaveWaitsForAnotherWriterUpToTheConfiguredTime()
     {
