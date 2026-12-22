@@ -1,6 +1,4 @@
 using System.Collections.Concurrent;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -8,9 +6,6 @@ namespace Supprocom.Secrets;
 internal sealed class FileLock : IDisposable
 {
     internal const string Name = ".supprocom.lock";
-    private const int WindowsSharingViolation = unchecked((int)0x80070020);
-    private const int LinuxWouldBlock = 11;
-    private const int MacWouldBlock = 35;
 
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> Gates =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -18,34 +13,72 @@ internal sealed class FileLock : IDisposable
     private readonly SemaphoreSlim _gate;
     private IDisposable? _file;
 
-    private FileLock(SemaphoreSlim gate) => _gate = gate;
+    private FileLock(SemaphoreSlim gate, SecretFolder folder, string file)
+    {
+        _gate = gate;
+        Folder = folder;
+        FileName = file;
+    }
 
+    /// <summary>The folder that is locked.</summary>
+    public SecretFolder Folder { get; }
+
+    /// <summary>The name in <see cref="Folder"/> of the file that the lock was asked for.</summary>
+    public string FileName { get; }
+
+    /// <summary>The lock file.</summary>
+    public string LockPath => Path.Combine(Folder.Path, Name);
+
+    /// <summary>
+    /// Why the lock file couldn't be opened, when there may be other writers: it exists and the folder can be written.
+    /// Otherwise <see langword="null"/>.
+    /// </summary>
+    public Exception? NotLocked { get; private set; }
+
+    /// <summary>Takes the lock of a folder. The lock owns the folder from here on, also when it can't be taken.</summary>
     public static async Task<FileLock> EnterAsync(
-        string directory,
+        SecretFolder folder,
+        string file,
         UnixFileMode mode,
         TimeSpan timeout,
         TimeSpan retryDelay,
         CancellationToken cancellationToken)
     {
-        SemaphoreSlim gate = Gates.GetOrAdd(directory, _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        var result = new FileLock(gate);
+        SemaphoreSlim gate = Gates.GetOrAdd(folder.Path, _ => new SemaphoreSlim(1, 1));
         try
         {
-            string path = Path.Combine(directory, Name);
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            folder.Dispose();
+            throw;
+        }
+
+        var result = new FileLock(gate, folder, file);
+        try
+        {
             long started = Environment.TickCount64;
-            while (!TryOpen(path, mode, out result._file))
+            Exception? failure;
+            while (true)
             {
+                result._file = folder.OpenLock(Name, mode, out failure, out bool busy);
+                if (!busy)
+                    break;
                 if (timeout != Timeout.InfiniteTimeSpan && Environment.TickCount64 - started >= timeout.TotalMilliseconds)
                 {
                     throw new SupprocomSecretsException(
                         "FileLockTimeout",
-                        $"Another process has held '{path}' for longer than {timeout.TotalSeconds:0.###} seconds.");
+                        $"Another process has held '{result.LockPath}' for longer than {timeout.TotalSeconds:0.###} seconds.");
                 }
 
                 await Task.Delay(retryDelay, cancellationToken).ConfigureAwait(false);
             }
 
+            // A folder that doesn't exist or can't be written has no writers to wait for, so it needs no lock. A lock file
+            // that this account can't open doesn't stop it either; the failure is kept, so that a save can say so.
+            if (failure is not null && folder.Has(Name) && folder.CanCreateFile())
+                result.NotLocked = failure;
             return result;
         }
         catch
@@ -58,54 +91,7 @@ internal sealed class FileLock : IDisposable
     public void Dispose()
     {
         _file?.Dispose();
+        Folder.Dispose();
         _gate.Release();
     }
-
-    // A folder that doesn't exist or can't be written has no writers to wait for, so it needs no lock.
-    private static bool TryOpen(string path, UnixFileMode mode, out IDisposable? file)
-    {
-        file = null;
-        if (OperatingSystem.IsLinux())
-            return TryOpenOnLinux(path, mode, out file);
-        try
-        {
-            var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.Read, Share = FileShare.None, BufferSize = 1 };
-            if (!OperatingSystem.IsWindows())
-                options.UnixCreateMode = mode;
-            file = new FileStream(path, options);
-            return true;
-        }
-        catch (IOException exception) when (
-            exception.HResult == WindowsSharingViolation ||
-            (OperatingSystem.IsMacOS() && exception.HResult == MacWouldBlock))
-        {
-            return false;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return true;
-        }
-    }
-
-    // .NET creates a lock file through a link, wherever it leads. Its own lock is this flock, so the two wait for each other.
-    private static bool TryOpenOnLinux(string path, UnixFileMode mode, out IDisposable? file)
-    {
-        file = null;
-        SafeFileHandle? opened = Disk.OpenNotLink(path, mode, out _);
-        if (opened is null)
-            return true; // A link, or nothing that this account can open or create.
-
-        const int exclusiveWithoutWaiting = 2 | 4;
-        if (Flock(opened, exclusiveWithoutWaiting) != 0 && Marshal.GetLastPInvokeError() == LinuxWouldBlock)
-        {
-            opened.Dispose();
-            return false;
-        }
-
-        file = opened;
-        return true;
-    }
-
-    [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
-    private static extern int Flock(SafeFileHandle file, int operation);
 }

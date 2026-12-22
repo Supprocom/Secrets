@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -43,6 +45,7 @@ public sealed class PromiseTests
         Disk.BeforeNewNameHook = null;
         Disk.CreatedHook = null;
         Disk.BeforeRightsHook = null;
+        SecretFolder.StatxIsMissing = false;
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(_app, (UnixFileMode)0b111_111_101);
         Directory.Delete(_root, recursive: true);
@@ -1026,7 +1029,8 @@ public sealed class PromiseTests
             Assert.Ignore("/proc is Linux's, and its fsync fails.");
         int synced = 0;
         Disk.SyncedHook = () => synced++;
-        Disk.FlushNew("/proc");
+        using (SecretFolder folder = SecretFolder.Open("/proc"))
+            folder.FlushNew();
         Assert.That(synced, Is.EqualTo(1));
     }
 
@@ -1080,20 +1084,25 @@ public sealed class PromiseTests
     }
 
     [Test]
-    public void ANewFileGoesOnlyWhereTheNameIsFree()
+    public async Task ANewFileGoesOnlyWhereTheNameIsFree()
     {
-        string source = Path.Combine(_root, "new"), target = Path.Combine(_root, "name");
-        File.WriteAllText(source, "second");
+        string target = Path.Combine(_root, "name");
+        using SecretFolder folder = SecretFolder.Open(_root);
+        using SecretFile added = folder.CreateTemporary("new-");
+        await added.WriteAllAsync("second"u8.ToArray(), CancellationToken.None);
         File.WriteAllText(target, "first");
-        Assert.That(Disk.MoveIfFree(source, target), Is.False);
+        Assert.That(folder.AddIfFree(added, "name"), Is.False);
         Assert.That(File.ReadAllText(target), Is.EqualTo("first"));
-        Assert.That(File.ReadAllText(source), Is.EqualTo("second"));
+        Assert.That(File.ReadAllText(added.Path), Is.EqualTo("second"));
         File.Delete(target);
-        Assert.That(Disk.MoveIfFree(source, target), Is.True);
+        Assert.That(folder.AddIfFree(added, "name"), Is.True);
         Assert.That(File.ReadAllText(target), Is.EqualTo("second"));
-        Assert.That(File.Exists(source), Is.False);
+        Assert.That(File.Exists(added.Path), Is.False);
         if (OperatingSystem.IsLinux())
-            Assert.That(InstallationKeys.NameCountOf(target), Is.EqualTo(1));
+        {
+            using SecretFile put = folder.OpenFile("name")!;
+            Assert.That(put.LinkCount, Is.EqualTo(1));
+        }
     }
 
     [TestCase("644", true)]
@@ -1482,8 +1491,8 @@ public sealed class PromiseTests
         SetMode(_app, (UnixFileMode)folderMode);
         string link = strangers == "file" ? Env : Path.Combine(InstallationKeys.RealPath(_app), "..data");
         string name = Path.GetFileName(link);
-        Func<string, uint?> actual = InstallationKeys.LinkOwnerOf;
-        InstallationKeys.LinkOwnerOf = path => Path.GetFileName(path) == name ? 4242u : actual(path);
+        Func<string, uint?, uint?> actual = SecretFolder.LinkOwnerOf;
+        SecretFolder.LinkOwnerOf = (path, owner) => Path.GetFileName(path) == name ? 4242u : actual(path, owner);
         try
         {
             if (followed)
@@ -1501,7 +1510,7 @@ public sealed class PromiseTests
         }
         finally
         {
-            InstallationKeys.LinkOwnerOf = actual;
+            SecretFolder.LinkOwnerOf = actual;
         }
     }
 
@@ -1641,9 +1650,13 @@ public sealed class PromiseTests
         File.CreateSymbolicLink(Path.Combine(_app, FileLock.Name), elsewhere);
         Write("Password=" + Secret + "\n");
 
-        Assert.That(Start()["Password"], Is.EqualTo(Secret));
+        var options = Options();
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
 
         Assert.That(File.Exists(elsewhere), Is.False);
+        Assert.That(
+            options.Notices.Single(item => item.Code == "SavedWithoutLock").Message,
+            Does.Contain("because that is a link, which isn't followed").And.EndWith("Delete the link."));
     }
 
     [TestCase(".unreadable-made-up")]
@@ -1758,8 +1771,8 @@ public sealed class PromiseTests
         }
 
         Func<string> data = InstallationKeys.DataFolder;
-        Func<SafeFileHandle, uint?> owner = InstallationKeys.KeyOwnerOf;
-        Func<string, uint?> linkOwner = InstallationKeys.LinkOwnerOf;
+        Func<SecretFile, uint?> owner = InstallationKeys.KeyOwnerOf;
+        Func<string, uint?, uint?> linkOwner = SecretFolder.LinkOwnerOf;
         try
         {
             if (place == "old key")
@@ -1770,7 +1783,7 @@ public sealed class PromiseTests
             // The 0.1 form, which a read would rewrite as a file of the app's own.
             File.WriteAllText(chosen, Convert.ToBase64String(key));
             if (place == "link")
-                InstallationKeys.LinkOwnerOf = path => path.EndsWith("chosen.key", StringComparison.Ordinal) ? 4242u : linkOwner(path);
+                SecretFolder.LinkOwnerOf = (path, actual) => path.EndsWith("chosen.key", StringComparison.Ordinal) ? 4242u : linkOwner(path, actual);
             else
                 InstallationKeys.KeyOwnerOf = _ => 4242u;
 
@@ -1787,8 +1800,414 @@ public sealed class PromiseTests
         {
             InstallationKeys.DataFolder = data;
             InstallationKeys.KeyOwnerOf = owner;
-            InstallationKeys.LinkOwnerOf = linkOwner;
+            SecretFolder.LinkOwnerOf = linkOwner;
         }
+    }
+
+    // Whoever can write to the parent folder exchanges the settings folder for a link while a save is running.
+    [Test]
+    public async Task AFileIsWrittenInTheFolderThatIsLockedWhateverItsPathLeadsToByThen()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("Folders are held open on Linux.");
+        Write("Password=" + Secret + "\n");
+        Start();
+        string away = Path.Combine(_root, "moved aside");
+        string elsewhere = Directory.CreateDirectory(Path.Combine(_root, "elsewhere")).FullName;
+        int swapped = 0;
+        Disk.CreatedHook = path =>
+        {
+            if (swapped != 0 || Path.GetDirectoryName(path) != _app)
+                return;
+            swapped++;
+            Directory.Move(_app, away);
+            Directory.CreateSymbolicLink(_app, elsewhere);
+        };
+        try
+        {
+            await new SupprocomSecretFileStore(Options()).SetAsync("Port", "25");
+
+            Assert.That(swapped, Is.EqualTo(1));
+            Assert.That(Directory.EnumerateFileSystemEntries(elsewhere), Is.Empty);
+            Assert.That(File.ReadAllText(Path.Combine(away, ".env")), Does.Contain("Port="));
+        }
+        finally
+        {
+            if (swapped != 0)
+            {
+                Directory.Delete(_app);
+                Directory.Move(away, _app);
+            }
+        }
+    }
+
+    // The app asks its key store between the read and the write, and the link gets another target then.
+    [Test]
+    public async Task TheFileThatWasReadIsTheOneThatIsReplaced()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Making a link needs rights that a Windows account may not have.");
+        string read = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "one")).FullName, ".env");
+        string other = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "two")).FullName, ".env");
+        File.WriteAllText(read, "Password=" + Secret + "\n");
+        File.WriteAllText(other, "Other=made-up\n");
+        File.CreateSymbolicLink(Env, read);
+        var keys = new SwappingKeyStore();
+        var options = Options();
+        options.File.InstallationKeyStore = keys;
+        Start(options);
+        keys.Meanwhile = () =>
+        {
+            File.Delete(Env);
+            File.CreateSymbolicLink(Env, other);
+        };
+
+        await new SupprocomSecretFileStore(options).SetAsync("Port", "25");
+
+        Assert.That(File.ReadAllText(read), Does.Contain("Port="));
+        Assert.That(File.ReadAllText(other), Is.EqualTo("Other=made-up\n"));
+    }
+
+    [TestCase(".env")]
+    [TestCase("key")]
+    public void APipeIsAnErrorAtOnceAndNoEmptyFile(string which)
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("The rule is for Linux.");
+        File.WriteAllText(Path.Combine(_app, ".env.template"), "Password=\n");
+        var options = Options();
+        string pipe = which == "key" ? Path.Combine(_root, "key") : Env;
+        if (which == "key")
+        {
+            Write("Password=" + Secret + "\n");
+            options.File.InstallationKeyPath = pipe;
+        }
+
+        PackageAcceptanceTests.RunProcess("mkfifo", $"\"{pipe}\"", _root, expectedExitCode: 0);
+        Assert.That(CodeAtOnce(options, pipe), Is.EqualTo(which == "key" ? "InstallationKeyReadFailed" : "EnvFileReadFailed"));
+        PackageAcceptanceTests.RunProcess("test", $"-p \"{pipe}\"", _root, expectedExitCode: 0);
+    }
+
+    private string CodeAtOnce(SupprocomSecretsOptions options, string pipe)
+    {
+        Task<string> code = Task.Run(() => Code(() => Start(options)));
+        bool answered = ((IAsyncResult)code).AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(10));
+        if (!answered)
+        {
+            using (new FileStream(pipe, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+            {
+                // Lets a reader that waits for the other end go.
+            }
+        }
+
+        Assert.That(answered, Is.True, "the start waits for the other end of the pipe");
+        return code.GetAwaiter().GetResult();
+    }
+
+    // An old C library has no statx, and some sandboxes forbid it.
+    [Test]
+    public async Task WithoutStatxTheFilesAreReadSavedAndRefusedAsWithIt()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("statx is Linux's.");
+        SecretFolder.StatxIsMissing = true;
+        // A start that took the file for a missing one would put this in its place.
+        File.WriteAllText(Path.Combine(_app, ".env.template"), "Password=\n");
+        Write("Password=" + Secret + "\n");
+
+        Assert.That(Start()["Password"], Is.EqualTo(Secret));
+        await new SupprocomSecretFileStore(Options()).SetAsync("Port", "25");
+        IConfiguration saved = Start();
+        Assert.That(saved["Password"], Is.EqualTo(Secret));
+        Assert.That(saved["Port"], Is.EqualTo("25"));
+
+        File.Delete(Env);
+        PackageAcceptanceTests.RunProcess("mkfifo", $"\"{Env}\"", _root, expectedExitCode: 0);
+        Assert.That(CodeAtOnce(Options(), Env), Is.EqualTo("EnvFileReadFailed"));
+        PackageAcceptanceTests.RunProcess("test", $"-p \"{Env}\"", _root, expectedExitCode: 0);
+    }
+
+    [Test]
+    public void ATemporaryFileThatWasNeverCreatedIsNotReportedAsLeftBehind()
+    {
+        OnlyWhereModesStopThisAccount();
+        string closed = Directory.CreateDirectory(Path.Combine(_root, "closed")).FullName;
+        SetMode(closed, UnixFileMode.None);
+        try
+        {
+            var store = new FileInstallationKeyStore(Path.Combine(closed, "app.key"));
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(async () => await store.GetOrCreateKeyAsync())!;
+            Assert.That(exception.Code, Is.EqualTo("InstallationKeyCreationDenied"));
+        }
+        finally
+        {
+            SetMode(closed, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    // The files of the settings folder are written again under the new key, but never through a stranger's link.
+    [Test]
+    public void AStrangersLinkIsNotWrittenThroughWhileTheOldKeyIsReplaced()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("The owner of a link is read on Linux.");
+        byte[] old = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        File.WriteAllBytes(OldKey, old);
+        Write("Password=" + Secret + "\n");
+        string target = Path.Combine(_root, "somebody's file");
+        byte[] content = SecretFileProtectionCodec.Encrypt("A=1\n", old);
+        File.WriteAllBytes(target, content);
+        File.CreateSymbolicLink(Path.Combine(_app, "linked"), target);
+        SetMode(_app, (UnixFileMode)0b111_111_111);
+        Func<string, uint?, uint?> actual = SecretFolder.LinkOwnerOf;
+        SecretFolder.LinkOwnerOf = (path, owner) => Path.GetFileName(path) == "linked" ? 4242u : actual(path, owner);
+        try
+        {
+            Assert.That(Code(() => Start()), Is.EqualTo("LinkOfAnotherAccount"));
+            Assert.That(File.ReadAllBytes(target), Is.EqualTo(content));
+            Assert.That(File.Exists(OldKey), Is.True);
+        }
+        finally
+        {
+            SecretFolder.LinkOwnerOf = actual;
+        }
+    }
+
+    [Test]
+    public async Task ASaveWaitsForAnotherWriterUpToTheConfiguredTime()
+    {
+        Write("Password=" + Secret + "\n");
+        var options = Options();
+        options.File.LockTimeout = TimeSpan.FromMilliseconds(200);
+        var store = new SupprocomSecretFileStore(options);
+        using (new FileStream(Path.Combine(_app, FileLock.Name), FileMode.OpenOrCreate, FileAccess.Read, FileShare.None))
+        {
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("Port", "25"))!;
+            Assert.That(exception.Code, Is.EqualTo("FileLockTimeout"));
+        }
+
+        await store.SetAsync("Port", "25");
+        Assert.That((await store.LoadAsync())["Port"], Is.EqualTo("25"));
+    }
+
+    [Test]
+    public void AFileThatIsNoEnvFileIsNotNamedBesideTheEncryptedOne()
+    {
+        Write("Password=" + Secret + "\n");
+        File.WriteAllText(Path.Combine(_app, "readme"), "just words");
+        var options = Options();
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(options.Notices.Select(item => item.Code), Does.Not.Contain("ReadableCopies"));
+    }
+
+    [Test]
+    public void AWarningThatCannotBeGivenDoesNotStopTheStart()
+    {
+        OpenToEveryone();
+        Write("Password=" + Secret + "\n");
+        SetMode(Env, (UnixFileMode)0b110_100_100);
+        var options = Options();
+        options.File.Protection = SecretFileProtection.None;
+        options.OnNotice = notice =>
+        {
+            if (notice.Code == "EnvFileReadableByAll")
+                throw new ObjectDisposedException("the error stream");
+        };
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(options.Notices.Select(item => item.Code), Does.Contain("EnvFileReadableByAll"));
+    }
+
+    [Test]
+    public void ASwitchedOffValueOfAnotherAccountStaysAsItIs()
+    {
+        Write("Password=" + Secret + "\n");
+        Start();
+        string switchedOff = "#" + File.ReadAllText(Env);
+        Write(switchedOff);
+        Variable("XDG_DATA_HOME", Path.Combine(_root, "another-account"));
+        Assert.That(Start()["Password"], Is.Null);
+        Assert.That(File.ReadAllText(Env), Is.EqualTo(switchedOff));
+    }
+
+    [Test]
+    public void AFileThatCannotBeReadWhileTheOldKeyIsReplacedIsNamed()
+    {
+        OnlyWhereModesStopThisAccount();
+        byte[] old = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", old));
+        File.WriteAllBytes(OldKey, old);
+        string closed = Path.Combine(_app, "somebody's notes");
+        File.WriteAllText(closed, "notes");
+        SetMode(closed, UnixFileMode.None);
+        var options = Options();
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(File.Exists(OldKey), Is.False);
+        Assert.That(
+            options.Notices.Single(item => item.Code == "FileNotChecked").Message,
+            Is.EqualTo($"'{closed}' couldn't be read while the old key was replaced (UnauthorizedAccessException). If it holds encrypted settings, the kept key still opens it."));
+    }
+
+    [Test]
+    public void AHomeThatCannotBeCreatedLeavesNoPlaceForAKey()
+    {
+        Write("Password=" + Secret + "\n");
+        Func<string> dataFolder = InstallationKeys.DataFolder;
+        InstallationKeys.DataFolder = () => throw new UnauthorizedAccessException();
+        try
+        {
+            var exception = Assert.Throws<SupprocomSecretsException>(() => Start())!;
+            Assert.That(exception.Code, Is.EqualTo("KeyLocationUnavailable"));
+        }
+        finally
+        {
+            InstallationKeys.DataFolder = dataFolder;
+        }
+    }
+
+    [Test]
+    public void ARootFolderIsRefusedAsAKeyPath()
+    {
+        var store = new FileInstallationKeyStore(Path.GetPathRoot(_app)!);
+        var exception = Assert.ThrowsAsync<SupprocomSecretsException>(async () => await store.GetOrCreateKeyAsync())!;
+        Assert.That(exception.Code, Is.EqualTo("InstallationKeyUnavailable"));
+    }
+
+    [Test]
+    public void AFolderRemovedDuringAWriteIsReportedAsAFailedWrite()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Windows doesn't remove a folder with an open file.");
+        Write("Password=" + Secret + "\n");
+        Start();
+        SecretFileRuntime.UnprotectBeforeInstallHook = _ =>
+        {
+            Directory.Delete(_app, recursive: true);
+            return Task.CompletedTask;
+        };
+        try
+        {
+            var store = new SupprocomSecretFileStore(Options());
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.UnprotectAsync())!;
+            Assert.That(exception.Code, Is.EqualTo("ProtectionUnprotectWriteFailed"));
+        }
+        finally
+        {
+            SecretFileRuntime.UnprotectBeforeInstallHook = null;
+            Directory.CreateDirectory(_app);
+        }
+    }
+
+    [Test]
+    public void AKeyFolderRemovedDuringAWriteIsReportedAsAFailedWrite()
+    {
+        string folder = Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName;
+        string path = Path.Combine(folder, "app.key");
+        File.WriteAllText(path, Convert.ToBase64String(new byte[32]));
+        FileInstallationKeyStore.LegacyKeyMigrationBeforeInstallHook = _ =>
+        {
+            Directory.Delete(folder, recursive: true);
+            return Task.CompletedTask;
+        };
+        try
+        {
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(async () => await new FileInstallationKeyStore(path).GetOrCreateKeyAsync())!;
+            Assert.That(exception.Code, Is.EqualTo("InstallationKeyMigrationFailed"));
+        }
+        finally
+        {
+            FileInstallationKeyStore.LegacyKeyMigrationBeforeInstallHook = null;
+        }
+    }
+
+    [Test]
+    public async Task AnOldFormOfKeyInAReadOnlyFolderStaysAsItIs()
+    {
+        OnlyWhereModesStopThisAccount();
+        string folder = Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName;
+        string path = Path.Combine(folder, "app.key");
+        byte[] key = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        File.WriteAllText(path, Convert.ToBase64String(key));
+        SetMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        SetMode(folder, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            Assert.That(await new FileInstallationKeyStore(path).GetOrCreateKeyAsync(), Is.EqualTo(key));
+            Assert.That(File.ReadAllText(path), Is.EqualTo(Convert.ToBase64String(key)));
+        }
+        finally
+        {
+            SetMode(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [TestCase("a file from 0.1.x")]
+    [TestCase("a plain file")]
+    public async Task TheOldKeyStaysWhileAFileStillNeedsIt(string settings)
+    {
+        byte[] old = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        byte[] chosen = [.. Enumerable.Range(101, 32).Select(value => (byte)value)];
+        Variable("DOTNET_RUNNING_IN_CONTAINER", "true");
+        Variable(InstallationKeys.Variable, Convert.ToBase64String(chosen));
+        if (settings == "a plain file")
+            Write("Password=" + Secret + "\n");
+        else
+            File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", old));
+        File.WriteAllBytes(OldKey, old);
+        string backup = Path.Combine(_app, ".env.backup");
+        string value = EnvValueCipher.Encrypt("Token", Secret, old);
+        string text = $"Token=\"{value}\"\nthis line is broken\n";
+        File.WriteAllText(backup, text);
+        string notice = $"'{OldKey}' stays, because '{backup}' still needs it and couldn't be converted (InvalidDotenvAssignment). Repair or delete that file, and the key is removed at the next start. Until then, a copy of this folder can be read.";
+
+        var options = Options();
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        await new SupprocomSecretFileStore(options).SetAsync("Port", "25");
+
+        Assert.That(options.Notices.Single(item => item.Code == "OldKeyStillNeeded").Message, Is.EqualTo(notice));
+        Assert.That(options.Notices.Select(item => item.Code), Does.Not.Contain("OldKeyNotMoved"));
+        Assert.That(File.ReadAllText(backup), Is.EqualTo(text));
+        Assert.That(EnvValueCipher.Decrypt("Token", value, File.ReadAllBytes(OldKey)), Is.EqualTo(Secret));
+
+        File.WriteAllText(backup, $"Token=\"{value}\"\n");
+        Assert.That(Start()["Port"], Is.EqualTo("25"));
+        Assert.That(File.Exists(OldKey), Is.False);
+        string converted = File.ReadAllText(backup).Split('"')[1];
+        Assert.That(EnvValueCipher.Decrypt("Token", converted, chosen), Is.EqualTo(Secret));
+    }
+
+    [Test]
+    public void AFileThatCannotBeConvertedIsNamedWhenTheOldKeyIsKept()
+    {
+        byte[] old = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", old));
+        File.WriteAllBytes(OldKey, old);
+        string backup = Path.Combine(_app, ".env.backup");
+        File.WriteAllText(backup, $"Token=\"{EnvValueCipher.Encrypt("Token", Secret, old)}\"\nthis line is broken\n");
+
+        var options = Options();
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(File.Exists(OldKey), Is.False);
+        Assert.That(options.Notices.Single(item => item.Code == "FileNotChecked").Message, Does.Contain($"'{backup}'"));
+    }
+
+    [Test]
+    public async Task ASaveWithoutTheLockSaysSo()
+    {
+        OnlyWhereModesStopThisAccount();
+        Write("Password=" + Secret + "\n");
+        Start();
+        string lockFile = Path.Combine(_app, FileLock.Name);
+        SetMode(lockFile, UnixFileMode.None);
+        var options = Options();
+        var store = new SupprocomSecretFileStore(options);
+
+        await store.SetAsync("Port", "25");
+        await store.SetAsync("Port", "26");
+
+        Assert.That((await store.LoadAsync())["Port"], Is.EqualTo("26"));
+        Assert.That(
+            options.Notices.Single(item => item.Code == "SavedWithoutLock").Message,
+            Is.EqualTo($"'{Env}' was saved without the lock '{lockFile}', because this account can't open it (UnauthorizedAccessException). If another process saves at the same time, one of the two changes is lost. Give this account the right to read that file."));
     }
 
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
@@ -1878,7 +2297,9 @@ public sealed class PromiseTests
         }
 
         Assert.That(File.ReadAllText(Env), Does.Contain("encrypted:v1:"));
-        Assert.That(InstallationKeys.GroupOf(Env) == uint.Parse(other!), Is.EqualTo(canChange));
+        using SecretFolder folder = SecretFolder.Open(_app);
+        using SecretFile saved = folder.OpenFile(".env")!;
+        Assert.That(saved.Group == uint.Parse(other!), Is.EqualTo(canChange));
         Assert.That(File.GetUnixFileMode(Env), Is.EqualTo(canChange ? shared : owner));
         Assert.That(options.Notices.Any(item => item.Code == "GroupNotKept"), Is.EqualTo(!canChange));
     }
@@ -2378,6 +2799,367 @@ public sealed class PromiseTests
         AssertCopyIsUseless();
         string kept = Path.GetFileName(Directory.GetFiles(_app, ".unreadable-*").Single());
         Assert.That(await new SupprocomSecretFileStore(Options()).ReadKeptCopyAsync(kept), Is.EqualTo(damaged));
+    }
+
+    // 6. After a save that succeeded, a restart gives the saved value; otherwise nothing is saved and the app gets an error.
+
+    [Test]
+    public async Task ASettingThatTheStoreHasCannotBeDeleted()
+    {
+        Write("SUPPROCOM_SECRET_SOURCE=test-store://vault\nMail__Port=25\n");
+        var options = Options();
+        Start(options);
+        var store = new SupprocomSecretFileStore(options);
+        var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.DeleteAsync("Db:Password"))!;
+        Assert.That(refused.Code, Is.EqualTo("KeyComesFromProvider"), "also without a line in the file");
+
+        Write("SUPPROCOM_SECRET_SOURCE=test-store://vault\nDb__Password=old\nMail__Port=25\n");
+        string before = File.ReadAllText(Env);
+        refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => new SupprocomSecretFileStore(Options()).DeleteAsync("db__password"))!;
+        Assert.That(refused.Code, Is.EqualTo("KeyComesFromProvider"));
+        Assert.That(File.ReadAllText(Env), Is.EqualTo(before));
+
+        await store.DeleteAsync("Mail:Port");
+        Assert.That(Start()["Mail:Port"], Is.Null);
+
+        // A person tidies up what the notice names.
+        await store.UpdateDocumentAsync(settings => [.. settings.Where(item => item.Key != "Db:Password")]);
+        Assert.That(await store.ReadDocumentAsync(), Does.Not.Contain("Db__Password"));
+        Write("SUPPROCOM_SECRET_SOURCE=test-store://vault\nDb__Password=old\n");
+        await store.ReplaceDocumentAsync("SUPPROCOM_SECRET_SOURCE=test-store://vault\n");
+        Assert.That(await store.ReadDocumentAsync(), Does.Not.Contain("Db__Password"));
+    }
+
+    [Test]
+    public async Task ASettingThatAnEnvironmentVariableReplacesIsNotSaved()
+    {
+        Write("Db__Password=old\nPort=1\n");
+        Start();
+        Variable("Db__Password", Secret);
+        Variable("Fresh", Secret);
+        var store = new SupprocomSecretFileStore(Options());
+        byte[] before = File.ReadAllBytes(Env);
+        Func<Task>[] saves =
+        [
+            () => store.SetAsync("db:password", "new"),
+            () => store.SetAsync("Db:Password", "old"),
+            () => store.SetAsync("Fresh", "new"),
+            () => store.ReplaceDocumentAsync("Db__Password=new\nPort=1\n"),
+            () => store.UpdateDocumentAsync(settings => [.. settings.Where(item => item.Key == "Port"), new("Db:Password", "new")])
+        ];
+        foreach (Func<Task> save in saves)
+        {
+            var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => save())!;
+            Assert.That(refused.Code, Is.EqualTo("KeyComesFromEnvironment"));
+            Assert.That(refused.Message, Does.Contain("'Db__Password'").Or.Contain("'Fresh'"));
+            Assert.That(refused.Message, Does.Not.Contain(Secret));
+            Assert.That(File.ReadAllBytes(Env), Is.EqualTo(before));
+        }
+
+        // What isn't changed doesn't stand in the way.
+        await store.ReplaceDocumentAsync("Db__Password=old\nPort=2\n");
+        await store.UpdateDocumentAsync(settings => [.. settings.Where(item => item.Key != "Port"), new("Port", "3")]);
+        Assert.That(Start()["Port"], Is.EqualTo("3"));
+
+        await store.SetAsync("Db:Password", Secret);
+        Assert.That(Start()["Db:Password"], Is.EqualTo(Secret));
+
+        var fileWins = Options();
+        fileWins.FileOverridesProcessEnvironment = true;
+        await new SupprocomSecretFileStore(fileWins).SetAsync("Db:Password", "new");
+        Assert.That(Start(fileWins)["Db:Password"], Is.EqualTo("new"));
+
+        await store.DeleteAsync("Db:Password");
+        Assert.That(Start()["Db:Password"], Is.Null);
+
+        // A damaged file is still repaired, as long as no variable stands against what is written.
+        Write("this is not a setting\n");
+        var damaged = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.ReplaceDocumentAsync("Db__Password=new\n"))!;
+        Assert.That(damaged.Code, Is.EqualTo("KeyComesFromEnvironment"));
+        await store.ReplaceDocumentAsync("Port=4\n");
+        Assert.That(Start()["Port"], Is.EqualTo("4"));
+    }
+
+    [Test]
+    public async Task AnAdapterRegisteredWithTheCallIsKnownToLaterSavesOfItsFolderOnly([Values] bool inTheOptions)
+    {
+        const string source = "SUPPROCOM_SECRET_SOURCE=test-store://vault\n";
+        Write(source);
+        var adapter = new TestStoreProvider(() => new() { ["Db:Password"] = "from-store" });
+        var builder = new ConfigurationBuilder();
+        SupprocomSecretsOptions atTheStart = WithoutAdapter(_app);
+        if (inTheOptions)
+            atTheStart.ProviderAdapters.Add(adapter);
+        else
+            builder.AddSupprocomSecretsProvider(adapter);
+        builder.AddSupprocomSecrets(atTheStart).Build();
+
+        var store = new SupprocomSecretFileStore(WithoutAdapter(_app + Path.DirectorySeparatorChar));
+        await store.SetAsync("Mail:Port", "26");
+        Assert.That(await store.ReadDocumentAsync(), Does.Contain("Mail__Port"));
+        var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("Db:Password", "x"))!;
+        Assert.That(refused.Code, Is.EqualTo("KeyComesFromProvider"));
+
+        string other = Directory.CreateDirectory(Path.Combine(_root, "other")).FullName;
+        File.WriteAllText(Path.Combine(other, ".env"), source);
+        refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => new SupprocomSecretFileStore(WithoutAdapter(other)).SetAsync("Mail:Port", "26"))!;
+        Assert.That(refused.Code, Is.EqualTo("ProviderAdapterMissing"));
+
+        static SupprocomSecretsOptions WithoutAdapter(string directory)
+        {
+            var options = new SupprocomSecretsOptions { OnNotice = _ => { } };
+            options.File.Directory = directory;
+            return options;
+        }
+    }
+
+    private const string NothingSaved = "Nothing was saved. ";
+
+    [Test]
+    public void AnErrorWhileSavingSaysFirstThatNothingWasSaved()
+    {
+        Write("SUPPROCOM_SECRET_SOURCE=test-store://vault\nDb__Password=old\n");
+        var store = new SupprocomSecretFileStore(Options());
+        var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("Db:Password", "x"))!;
+        Assert.That(refused.Message, Is.EqualTo(NothingSaved + "The app reads 'Db:Password' from 'vault'. Change it there."));
+
+        Write("this is not a setting\n");
+        foreach ((string name, Func<SupprocomSecretFileStore, Task> run) in Methods)
+        {
+            if (name is "GetStateAsync" or "UnprotectAsync" or "ReplaceDocumentAsync")
+                continue;
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => run(store), name)!;
+            Assert.That(exception.Code, Is.EqualTo("InvalidDotenvAssignment"), name);
+            Assert.That(
+                exception.Message.StartsWith(NothingSaved, StringComparison.Ordinal),
+                Is.EqualTo(name is "SetAsync" or "DeleteAsync" or "UpdateDocumentAsync"), name);
+        }
+
+        var replaced = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.ReplaceDocumentAsync("this is not a setting\n"))!;
+        Assert.That(replaced.Message, Does.StartWith(NothingSaved));
+        var unprotected = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.UnprotectAsync())!;
+        Assert.That(unprotected.Message, Does.Not.Contain(NothingSaved));
+    }
+
+    [Test]
+    public void AnErrorBeforeTheNewFileIsInPlaceSaysThatNothingWasSaved()
+    {
+        Write("{\"A\": \"b\"}");
+        var options = Options();
+        options.File.Import = SecretFileImport.JsonWithCommentsOnce;
+        var cause = new IOException("made-up");
+        SecretFileRuntime.ImportPreservationBeforeInstallHook = _ => Task.FromException(cause);
+        try
+        {
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => new SupprocomSecretFileStore(options).SetAsync("New", "1"))!;
+            Assert.That(exception.Code, Is.EqualTo("ImportPreservationFailed"));
+            Assert.That(exception.Message, Does.StartWith(NothingSaved + "Unable to write"));
+            Assert.That(exception.InnerException, Is.SameAs(cause));
+        }
+        finally
+        {
+            SecretFileRuntime.ImportPreservationBeforeInstallHook = null;
+        }
+
+        Assert.That(File.ReadAllText(Env), Is.EqualTo("{\"A\": \"b\"}"));
+    }
+
+    [Test]
+    public void AnErrorAfterTheNewFileIsInPlaceDoesNotSayThatNothingWasSaved()
+    {
+        OnlyWhereFoldersAreFlushed();
+        Write("A=1\n");
+        Start();
+        byte[] before = File.ReadAllBytes(Env);
+        var store = new SupprocomSecretFileStore(Options());
+        Disk.ErrorHook = path => path == _app && !File.ReadAllBytes(Env).SequenceEqual(before) ? 5 : 0;
+        var exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("New", "2"))!;
+        Disk.ErrorHook = null;
+        Assert.That(exception.Code, Is.EqualTo("EnvFileWriteFailed"));
+        Assert.That(exception.Message, Does.Not.Contain(NothingSaved));
+        Assert.That(Start()["New"], Is.EqualTo("2"));
+    }
+
+    [Test]
+    public async Task InDevelopmentASettingThatTheDevelopmentFileSetsIsNotSaved()
+    {
+        Variable("DOTNET_ENVIRONMENT", "Development");
+        Write("A=base\nB=base\n");
+        string development = Path.Combine(_app, ".dev.env");
+        File.WriteAllText(development + ".template", "A=dev\n");
+        var store = new SupprocomSecretFileStore(Options());
+        Func<Task>[] saves =
+        [
+            () => store.SetAsync("a", "new"),
+            () => store.SetAsync("A", "base"),
+            () => store.DeleteAsync("A"),
+            () => store.UpdateDocumentAsync(settings => [.. settings.Where(item => item.Key != "A"), new("A", "new")])
+        ];
+        foreach (Func<Task> save in saves)
+        {
+            var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => save())!;
+            Assert.That(refused.Code, Is.EqualTo("KeyComesFromDevelopmentFile"));
+            Assert.That(refused.Message, Is.EqualTo(
+                NothingSaved + $"In Development, the app reads '{refused.Message.Split('\'')[1]}' from '{development}'. Change it there."));
+            Assert.That(File.ReadAllText(Env), Is.EqualTo("A=base\nB=base\n"));
+            Assert.That(File.Exists(development), Is.False, "nothing is saved, not even the template");
+        }
+
+        Start();
+        await store.SetAsync("B", "new");
+        await store.SetAsync("C", "new");
+        await store.SetAsync("A", "dev");
+        Assert.That(Start()["A"], Is.EqualTo("dev"));
+        Assert.That(Start()["B"], Is.EqualTo("new"));
+        Assert.That(Assert.ThrowsAsync<SupprocomSecretsException>(() => store.DeleteAsync("A"))!.Code, Is.EqualTo("KeyComesFromDevelopmentFile"));
+        await store.ReplaceDocumentAsync("A=replaced\n");
+
+        // A development file that is the settings file itself hides nothing.
+        var same = Options();
+        same.File.DevelopmentName = ".env";
+        await new SupprocomSecretFileStore(same).SetAsync("A", "new");
+        Assert.That(Start(same)["A"], Is.EqualTo("new"));
+    }
+
+    [Test]
+    public async Task InDevelopmentNothingIsSavedIntoAFileThatIsNotRead()
+    {
+        Variable("DOTNET_ENVIRONMENT", "Development");
+        Write("A=base\n");
+        string development = Path.Combine(_app, ".env.development");
+        File.WriteAllText(development, "B=dev\n");
+        var store = new SupprocomSecretFileStore(Options());
+        Func<Task>[] saves =
+        [
+            () => store.SetAsync("New", "1"),
+            () => store.DeleteAsync("A"),
+            () => store.UpdateDocumentAsync(settings => settings)
+        ];
+        foreach (Func<Task> save in saves)
+        {
+            var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => save())!;
+            Assert.That(refused.Code, Is.EqualTo("KeyComesFromDevelopmentFile"));
+            Assert.That(refused.Message, Is.EqualTo(
+                NothingSaved + $"In Development, the app reads '{development}' instead of '{Env}'. Change it there."));
+            Assert.That(File.ReadAllText(Env), Is.EqualTo("A=base\n"));
+        }
+
+        await store.ReplaceDocumentAsync("A=replaced\n");
+        Assert.That(await store.ReadDocumentAsync(), Does.Contain("replaced"));
+    }
+
+    [Test]
+    public void AStoreThatOnlyTheDevelopmentFileNamesIsKnownToSaves()
+    {
+        Variable("DOTNET_ENVIRONMENT", "Development");
+        Write("Port=1\n");
+        File.WriteAllText(Path.Combine(_app, ".dev.env"), "SUPPROCOM_SECRET_SOURCE=test-store://vault\n");
+        var store = new SupprocomSecretFileStore(Options());
+        foreach (Func<Task> save in new Func<Task>[] { () => store.SetAsync("Db:Password", "x"), () => store.DeleteAsync("Db:Password") })
+        {
+            var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => save())!;
+            Assert.That(refused.Code, Is.EqualTo("KeyComesFromProvider"));
+        }
+
+        Assert.That(File.ReadAllText(Env), Is.EqualTo("Port=1\n"));
+    }
+
+    [Test]
+    public async Task OutsideDevelopmentTheDevelopmentFileStandsInNoWay()
+    {
+        Variable("DOTNET_ENVIRONMENT", "Production");
+        Write("A=base\n");
+        File.WriteAllText(Path.Combine(_app, ".dev.env"), "A=dev\n");
+        var store = new SupprocomSecretFileStore(Options());
+        await store.SetAsync("A", "new");
+        Assert.That(Start()["A"], Is.EqualTo("new"));
+        await store.DeleteAsync("A");
+        Assert.That(Start()["A"], Is.Null);
+    }
+
+    [Test]
+    public void AFileWhoseRightsCannotBeReadIsNamedAndTheAppStarts()
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            Assert.Ignore("Closes a folder to this account, so it needs Unix file modes and an ordinary account.");
+        Write("Password=" + Secret + "\n");
+        string closed = Directory.CreateDirectory(Path.Combine(_root, "closed")).FullName;
+        File.WriteAllText(Path.Combine(closed, "copy"), "Password=" + Secret + "\n");
+        string copy = Path.Combine(_app, ".unreadable-made-up");
+        File.CreateSymbolicLink(copy, Path.Combine(closed, "copy"));
+        File.SetUnixFileMode(closed, UnixFileMode.None);
+        try
+        {
+            var options = Options();
+            options.File.Protection = SecretFileProtection.None;
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+            string[] notices = [.. options.Notices.Where(item => item.Code == "EnvFileReadersUnknown").Select(item => item.Message)];
+            Assert.That(notices, Has.Length.EqualTo(1));
+            Assert.That(notices[0], Does.Contain(copy).And.Contain("UnauthorizedAccessException").And.Not.Contain(Secret));
+
+            // A notice that can't be written doesn't stop the start either.
+            options = Options();
+            options.File.Protection = SecretFileProtection.None;
+            options.OnNotice = _ => throw new IOException("closed");
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        }
+        finally
+        {
+            File.SetUnixFileMode(closed, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [TestCase("Users may read", true)]
+    [TestCase("only Users may read", true)]
+    [TestCase("only Users may read and write", true)]
+    [TestCase("only this account may read", false)]
+    [TestCase("Users may read, and are denied", false)]
+    public async Task OnWindowsAPlainFileThatEveryAccountCanReadIsNamed(string rules, bool named)
+    {
+        if (!OperatingSystem.IsWindows() || NativeLibrary.TryGetExport(NativeLibrary.Load("ntdll.dll"), "wine_get_version", out _))
+            Assert.Ignore("Windows keeps the access rules of a file; Wine doesn't.");
+        Write("Password=" + Secret + "\n");
+        var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+        var security = new FileSecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        bool write = rules.EndsWith("write", StringComparison.Ordinal);
+        if (!rules.StartsWith("only Users", StringComparison.Ordinal))
+            security.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl, AccessControlType.Allow));
+        if (rules.Contains("Users", StringComparison.Ordinal))
+            security.AddAccessRule(new FileSystemAccessRule(users, write ? FileSystemRights.Modify : FileSystemRights.Read, AccessControlType.Allow));
+        if (rules.EndsWith("denied", StringComparison.Ordinal))
+            security.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.ReadData, AccessControlType.Deny));
+        new FileInfo(Env).SetAccessControl(security);
+
+        var options = Options();
+        options.File.Protection = SecretFileProtection.None;
+        Start(options);
+        string[] notices = ReadableByAll(options.Notices);
+        Assert.That(notices, Has.Length.EqualTo(named ? 1 : 0));
+        if (!named)
+            return;
+        Assert.That(notices[0], Does.Contain(Env).And.Not.Contain(Secret));
+
+        // The command from the notice, exactly, closes the file and leaves the app its own access.
+        string command = notices[0][notices[0].IndexOf("icacls ", StringComparison.Ordinal)..];
+        using (Process run = Process.Start(new ProcessStartInfo("cmd", "/c " + command))!)
+        {
+            run.WaitForExit();
+            Assert.That(run.ExitCode, Is.Zero, command);
+        }
+
+        options = Options();
+        options.File.Protection = SecretFileProtection.None;
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(ReadableByAll(options.Notices), Is.Empty);
+        Assert.That(
+            new FileInfo(Env).GetAccessControl().GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>().Select(rule => rule.IdentityReference),
+            Does.Not.Contain(users));
+        if (!write)
+            return;
+        await new SupprocomSecretFileStore(options).SetAsync("Mail:Port", "26");
+        Assert.That(Start(options)["Mail:Port"], Is.EqualTo("26"));
     }
 
     private string Env => Path.Combine(_app, ".env");

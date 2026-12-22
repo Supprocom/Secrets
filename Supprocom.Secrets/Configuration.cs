@@ -1,6 +1,7 @@
 using System.Collections;
 using Microsoft.Extensions.Configuration.EnvironmentVariables;
 using Supprocom.Secrets;
+using UnnecessaryGuardGuard;
 
 namespace Microsoft.Extensions.Configuration;
 
@@ -44,25 +45,26 @@ public static class SupprocomSecretsConfigurationExtensions
     {
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(provider);
-        if (!configuration.Properties.TryGetValue(ManualProvidersProperty, out object? value))
+        if (StoredProviders(configuration) is not { } providers)
         {
-            value = new List<ISecretStoreProvider>();
-            configuration.Properties[ManualProvidersProperty] = value;
+            providers = [];
+            configuration.Properties[ManualProvidersProperty] = providers;
         }
 
-        ((List<ISecretStoreProvider>)value).Add(provider);
+        providers.Add(provider);
         return configuration;
     }
 
-    internal static IReadOnlyList<ISecretStoreProvider> GetManualProviders(IConfigurationBuilder builder)
-    {
-        if (builder.Properties.TryGetValue(ManualProvidersProperty, out object? value) &&
-            value is List<ISecretStoreProvider> providers)
-        {
-            return providers;
-        }
+    internal static IReadOnlyList<ISecretStoreProvider> GetManualProviders(IConfigurationBuilder builder) =>
+        StoredProviders(builder) ?? (IReadOnlyList<ISecretStoreProvider>)[];
 
-        return Array.Empty<ISecretStoreProvider>();
+    // Null until the first provider is added.
+    private static List<ISecretStoreProvider>? StoredProviders(IConfigurationBuilder builder)
+    {
+        if (!builder.Properties.TryGetValue(ManualProvidersProperty, out object? value))
+            return null;
+        return value as List<ISecretStoreProvider>
+            ?? throw new InvalidOperationException($"The configuration property '{ManualProvidersProperty}' holds another object.");
     }
 }
 
@@ -121,6 +123,7 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
     private async Task<IDictionary<string, string?>> LoadDataAsync(CancellationToken cancellationToken)
     {
         var runtime = new SecretFileRuntime(_options);
+        runtime.Remember([.. _options.ProviderAdapters, .. _manualProviders]);
         FileLoadResult local = await runtime.LoadAsync(cancellationToken).ConfigureAwait(false);
         Uri? source = ProviderRuntime.SelectSource(_options, local.SourceDirective);
         if (source is null && !local.AnyFile && !_options.File.Optional)
@@ -171,11 +174,24 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
     /// <summary>A process variable replaces a setting of the same name. Other variables aren't copied.</summary>
     private static void ApplyProcessVariables(Dictionary<string, string?> data)
     {
+        foreach ((string key, (_, string value)) in ProcessVariables())
+        {
+            if (data.ContainsKey(key))
+                data[key] = value;
+        }
+    }
+
+    /// <summary>The process variables, by the name of the setting that each one replaces.</summary>
+    [GuardBoundary]
+    internal static Dictionary<string, (string Name, string Value)> ProcessVariables()
+    {
+        var variables = new Dictionary<string, (string Name, string Value)>(StringComparer.OrdinalIgnoreCase);
         foreach (DictionaryEntry item in Environment.GetEnvironmentVariables())
         {
-            string key = SecretDocumentParser.NormalizeConfigurationKey((string)item.Key);
-            if (data.ContainsKey(key))
-                data[key] = (string?)item.Value;
+            if (item is { Key: string name, Value: string value })
+                variables[SecretDocumentParser.NormalizeConfigurationKey(name)] = (name, value);
         }
+
+        return variables;
     }
 }

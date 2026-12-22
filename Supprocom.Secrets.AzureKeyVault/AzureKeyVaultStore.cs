@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using Azure;
@@ -76,15 +77,15 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
     private static SecretStoreException Explain(RequestFailedException exception, string? secret, string what)
     {
         string answer = $"{exception.Status}{(exception.ErrorCode is { } code ? $" {code}" : "")}";
-        return exception.Status switch
+        return (HttpStatusCode)exception.Status switch
         {
             0 when HasUnknownHost(exception) =>
                 new(SecretStoreFailure.NotFound, "there is no vault with this name, or this machine can't look it up.", exception),
             0 => new(SecretStoreFailure.Unreachable, "the vault didn't answer.", exception),
-            401 => new(SecretStoreFailure.SignInFailed, $"the vault didn't accept the sign-in ({answer}).", exception),
-            403 => new(SecretStoreFailure.AccessDenied, $"the signed-in account has no access to {what} ({answer}).", exception),
-            404 when secret is not null => new(SecretStoreFailure.SecretNotFound, $"there is no secret '{secret}' in the vault.", exception),
-            404 => new(SecretStoreFailure.NotFound, $"there is no vault at this address ({answer}).", exception),
+            HttpStatusCode.Unauthorized => new(SecretStoreFailure.SignInFailed, $"the vault didn't accept the sign-in ({answer}).", exception),
+            HttpStatusCode.Forbidden => new(SecretStoreFailure.AccessDenied, $"the signed-in account has no access to {what} ({answer}).", exception),
+            HttpStatusCode.NotFound when secret is not null => new(SecretStoreFailure.SecretNotFound, $"there is no secret '{secret}' in the vault.", exception),
+            HttpStatusCode.NotFound => new(SecretStoreFailure.NotFound, $"there is no vault at this address ({answer}).", exception),
             _ => new(SecretStoreFailure.RequestFailed, $"{what} failed ({answer}).", exception)
         };
     }

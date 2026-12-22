@@ -1,7 +1,5 @@
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -20,9 +18,12 @@ internal sealed class InstallationKeys(
 
     private string OldPath => Path.Combine(environmentDirectory, ".installation.key");
 
+    // Set while a file needs the old key and there is no other copy of it, so it stays.
+    private bool _oldKeyStillNeeded;
+
     // The app may name the old key itself, also through a link or with other capitals. Then it isn't old.
     private bool HasOldKey =>
-        File.Exists(OldPath) && !IsOldPath(options.InstallationKeyPath) && !IsOldPath(StoreKeyPath);
+        SecretFolder.HasFile(OldPath) && !IsOldPath(options.InstallationKeyPath) && !IsOldPath(StoreKeyPath);
 
     /// <summary>The file of the app's key store, when that is this package's own file store.</summary>
     private string? StoreKeyPath => (options.InstallationKeyStore as FileInstallationKeyStore)?.KeyPath;
@@ -212,7 +213,7 @@ internal sealed class InstallationKeys(
     {
         try
         {
-            return File.GetAttributes(path).HasFlag(FileAttributes.Directory)
+            return SecretFolder.AttributesOf(path).HasFlag(FileAttributes.Directory)
                 ? ($"'{path}' is a folder, not a key file.", null) // Docker makes one where a mounted file is missing.
                 : ($"'{path}' holds another key.", null);
         }
@@ -231,7 +232,7 @@ internal sealed class InstallationKeys(
     {
         try
         {
-            return Directory.GetFiles(folder, "*.key");
+            return SecretFolder.Files(folder, "*.key");
         }
         catch (DirectoryNotFoundException)
         {
@@ -273,6 +274,9 @@ internal sealed class InstallationKeys(
     /// <summary>Says, on every start, that a copy of the folder can be read because its key is in it.</summary>
     public void WarnAboutKeyInFolder()
     {
+        if (_oldKeyStillNeeded)
+            return; // RetireOldKeyAsync has said why it's there.
+
         if (HasOldKey && OldKeyIsOurs && OldKeyHasNowhereToGo)
         {
             (string code, string reason) = WhyNoKeyCanBeCreated();
@@ -327,10 +331,13 @@ internal sealed class InstallationKeys(
     /// one finishes.
     /// </summary>
     public async Task RetireOldKeyAsync(
+        SecretFolder settings,
         byte[] key,
-        Func<string, byte[], FilePermissionSnapshot, Task> replace,
+        Func<SecretFolder, string, byte[], FilePermissionSnapshot, Task> replace,
         CancellationToken cancellationToken)
     {
+        // UGG override: UGG3105
+        // Why: there is nothing to do without an old key that can go.
         if (!MustRetireOldKey)
             return;
 
@@ -340,26 +347,68 @@ internal sealed class InstallationKeys(
             string? own = FolderForNewKeys();
             if (own is not null)
                 await FileInstallationKeyStore.KeepInDirectoryAsync(own, old, cancellationToken).ConfigureAwait(false);
-            foreach (string path in Directory.GetFiles(environmentDirectory))
+            // With no other copy of the key, the files that can't be converted keep it where it is.
+            List<(string Path, string Code)>? stillNeeding = own is null ? [] : null;
+            foreach (string name in settings.Names("*"))
             {
-                if (path == OldPath || Path.GetFileName(path) == FileLock.Name)
+                string path = Path.Combine(environmentDirectory, name);
+                // UGG override: UGG3002
+                // Why: the old key and the lock file hold no settings.
+                if (path == OldPath || name == FileLock.Name)
                     continue;
-                byte[] content;
-                FilePermissionSnapshot rights;
+                // A link is followed to read the file. One of a stranger is refused only when the file has to be written.
+                SupprocomSecretsException? refused = null;
+                SecretFolder? folder = null;
                 try
                 {
-                    (content, rights) = await FilePermissionSnapshot.ReadAsync(path, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception exception) when (own is not null && exception is IOException or UnauthorizedAccessException)
-                {
-                    continue; // Not one of our files. If it is, the kept key still opens it.
-                }
+                    string file;
+                    byte[] content;
+                    FilePermissionSnapshot rights;
+                    try
+                    {
+                        (folder, file) = SecretFolder.Locate(path, (link, owner, holding) => refused ??= SecretFileRuntime.LinkRefusal(link, owner, holding));
+                        using SecretFile source = folder.OpenFile(file) ?? throw new FileNotFoundException($"There is no '{path}'.", path);
+                        rights = source.Rights;
+                        content = await source.ReadAllAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception exception) when (own is not null && exception is IOException or UnauthorizedAccessException)
+                    {
+                        warn(new SupprocomSecretsNotice(
+                            "FileNotChecked",
+                            $"'{path}' couldn't be read while the old key was replaced ({exception.GetType().Name}). If it holds encrypted settings, the kept key still opens it."));
+                        continue;
+                    }
 
-                if (EncryptAgain(path, content, old, key) is { } changed)
-                    await replace(path, changed, rights).ConfigureAwait(false);
+                    if (EncryptAgain(path, content, old, key, stillNeeding) is { } changed)
+                    {
+                        // UGG override: UGG1001
+                        // Why: the check of the links sets it while the path is resolved.
+                        if (refused is not null)
+                            throw refused;
+                        await replace(folder, file, changed, rights).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    folder?.Dispose();
+                }
             }
 
-            File.Delete(OldPath);
+            _oldKeyStillNeeded = stillNeeding is { Count: > 0 };
+            if (stillNeeding is { Count: > 0 })
+            {
+                string files = string.Join(", ", stillNeeding.Select(file => $"'{file.Path}'"));
+                string codes = string.Join(", ", stillNeeding.Select(file => file.Code).Distinct());
+                // UGG override: UGG7001
+                // Why: one file is named in the singular.
+                (string need, string them) = stillNeeding.Count == 1 ? ("needs", "that file") : ("need", "those files");
+                warn(new SupprocomSecretsNotice(
+                    "OldKeyStillNeeded",
+                    $"'{OldPath}' stays, because {files} still {need} it and couldn't be converted ({codes}). Repair or delete {them}, and the key is removed at the next start. Until then, a copy of this folder can be read."));
+                return;
+            }
+
+            settings.Delete(Path.GetFileName(OldPath));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -374,8 +423,12 @@ internal sealed class InstallationKeys(
         }
     }
 
-    /// <summary>The same content under the new key, or <see langword="null"/> when the old key doesn't protect it.</summary>
-    private static byte[]? EncryptAgain(string path, byte[] content, byte[] old, byte[] key)
+    /// <summary>
+    /// The same content under the new key, or <see langword="null"/> when there is nothing to convert or it can't be
+    /// converted. A file that still needs the old key is added to <paramref name="stillNeeding"/>, which is
+    /// <see langword="null"/> when another copy of that key is kept.
+    /// </summary>
+    private byte[]? EncryptAgain(string path, byte[] content, byte[] old, byte[] key, List<(string Path, string Code)>? stillNeeding)
     {
         try
         {
@@ -392,8 +445,26 @@ internal sealed class InstallationKeys(
                     : null);
             return changed == text ? null : Encoding.UTF8.GetBytes(changed);
         }
-        catch (SupprocomSecretsException)
+        catch (SupprocomSecretsException exception)
         {
+            // An envelope that the old key doesn't open, or a file that doesn't name it, gets no help from that key.
+            if (SecretFileProtectionCodec.IsEnvelope(content) ||
+                content.AsSpan().IndexOf(Encoding.ASCII.GetBytes($"{EnvValueCipher.Prefix}{EnvValueCipher.KeyId(old)}:")) < 0)
+            {
+                return null;
+            }
+
+            if (stillNeeding is null)
+            {
+                warn(new SupprocomSecretsNotice(
+                    "FileNotChecked",
+                    $"'{path}' couldn't be converted while the old key was replaced ({exception.Code}). The kept key still opens its values."));
+            }
+            else
+            {
+                stillNeeding.Add((path, exception.Code));
+            }
+
             return null;
         }
     }
@@ -454,6 +525,8 @@ internal sealed class InstallationKeys(
         if (IsContainer())
             yield break;
         string data = "";
+        // UGG override: UGG3106
+        // Why: an account without a usable home has no data folder, and a start that needs a key then says so.
         try
         {
             data = DataFolder();
@@ -479,7 +552,7 @@ internal sealed class InstallationKeys(
         return SecretFileRuntime.CanWriteFolder(folder);
     }
 
-    private static string? OwnKey(string keyId) => KeyFolders().Select(folder => Path.Combine(folder, $"{keyId}.key")).FirstOrDefault(File.Exists);
+    private static string? OwnKey(string keyId) => KeyFolders().Select(folder => Path.Combine(folder, $"{keyId}.key")).FirstOrDefault(SecretFolder.HasFile);
 
     private bool IsInAppFolder(string path) => IsInside(path, environmentDirectory) || IsInside(path, AppContext.BaseDirectory);
 
@@ -501,17 +574,17 @@ internal sealed class InstallationKeys(
         FileSystemInfo item = Directory.Exists(real) ? new DirectoryInfo(real) : new FileInfo(real);
         if (!item.Exists || item.LinkTarget is null)
             return real;
-        FileSystemInfo target;
+        FileSystemInfo? target;
         try
         {
-            target = item.ResolveLinkTarget(returnFinalTarget: true)!;
+            target = item.ResolveLinkTarget(returnFinalTarget: true);
         }
         catch (IOException)
         {
             return real; // A link that leads to itself leads nowhere. Whoever opens it gets the error.
         }
 
-        return RealPath(target.FullName);
+        return target is null ? real : RealPath(target.FullName);
     }
 
     private static bool IsContainer() =>
@@ -552,64 +625,8 @@ internal sealed class InstallationKeys(
             $"The {Variable} variable must hold {FileInstallationKeyStore.KeySize} bytes as Base64.");
     }
 
-    private static bool BelongsToRoot(string path) => OwnerOf(path) == 0;
-
-    /// <summary>The user ID that owns a file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? OwnerOf(string path) => FileFact(path, wanted: 0x8, offset: 20);
-
-    /// <summary>
-    /// In a folder that every account can write to, anybody can put a file or a link. The account that <paramref name="owner"/>
-    /// names is a stranger there unless it's the app's, root or the folder's owner; only a stranger is returned.
-    /// </summary>
-    internal static uint? StrangerIn(string folder, Func<uint?> owner) =>
-        !OperatingSystem.IsWindows() && File.GetUnixFileMode(folder).HasFlag(UnixFileMode.OtherWrite) &&
-        owner() is { } id && id != 0 && id != InstalledProviders.EffectiveUser() &&
-        OwnerOf(folder) is { } holder && id != holder ? id : null;
+    private static bool BelongsToRoot(string path) => SecretFolder.OwnerOfPath(path) == 0;
 
     /// <summary>The user ID that owns an open key file. The tests replace it.</summary>
-    internal static Func<SafeFileHandle, uint?> KeyOwnerOf { get; set; } = OwnerOf;
-
-    /// <summary>The user ID that owns a link itself, not what it leads to. The tests replace it.</summary>
-    internal static Func<string, uint?> LinkOwnerOf { get; set; } = path => FileFact(path, wanted: 0x8, offset: 20, flags: 0x100);
-
-    /// <summary>How many names a file has, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? NameCountOf(string path) => FileFact(path, wanted: 0x4, offset: 16);
-
-    /// <summary>The group ID of a file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? GroupOf(string path) => FileFact(path, wanted: 0x10, offset: 24);
-
-    /// <summary>The user ID that owns an open file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? OwnerOf(SafeFileHandle file) => Fact(result => StatxOpen(file, "", EmptyPath, 0x8, result), offset: 20);
-
-    /// <summary>The group ID of an open file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? GroupOf(SafeFileHandle file) => Fact(result => StatxOpen(file, "", EmptyPath, 0x10, result), offset: 24);
-
-    private const int EmptyPath = 0x1000; // The handle itself, not a name under it.
-
-    private static uint? FileFact(string path, uint wanted, int offset, int flags = 0)
-    {
-        const int currentDirectory = -100;
-        return Fact(result => Statx(currentDirectory, path, flags, wanted, result), offset);
-    }
-
-    private static uint? Fact(Func<byte[], int> statx, int offset)
-    {
-        if (!OperatingSystem.IsLinux())
-            return null;
-        byte[] result = new byte[256];
-        try
-        {
-            return statx(result) == 0 ? BitConverter.ToUInt32(result, offset) : null;
-        }
-        catch (EntryPointNotFoundException)
-        {
-            return null;
-        }
-    }
-
-    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
-    private static extern int Statx(int directory, string path, int flags, uint mask, byte[] result);
-
-    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
-    private static extern int StatxOpen(SafeFileHandle file, string path, int flags, uint mask, byte[] result);
+    internal static Func<SecretFile, uint?> KeyOwnerOf { get; set; } = file => file.Owner;
 }

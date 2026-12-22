@@ -31,6 +31,8 @@ public sealed class AzureKeyVaultProvider : ISecretStoreProvider
     public string Scheme => "azure-keyvault";
 
     /// <summary>How many secrets are fetched at the same time.</summary>
+    // UGG override: UGG7001
+    // Why: this is the default of a setting that the app can change.
     public int ParallelRequests { get; init; } = 16;
 
     /// <inheritdoc/>

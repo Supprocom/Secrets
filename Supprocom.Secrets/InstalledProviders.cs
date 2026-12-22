@@ -31,7 +31,7 @@ internal static class InstalledProviders
 
         try
         {
-            for (string parent = folder; parent != app; parent = Path.GetDirectoryName(parent)!)
+            for (string parent = folder; parent != app && Path.GetDirectoryName(parent) is { } next; parent = next)
                 Check(new DirectoryInfo(parent));
             foreach (FileSystemInfo item in new DirectoryInfo(folder).EnumerateFileSystemInfos("*", new EnumerationOptions
                      {
@@ -67,7 +67,7 @@ internal static class InstalledProviders
     {
         if ((item.UnixFileMode & (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0)
             throw Refused(item.FullName, "other accounts can write to it");
-        if (InstallationKeys.OwnerOf(item.FullName) is not { } owner)
+        if (SecretFolder.OwnerOfPath(item.FullName) is not { } owner)
             throw Refused(item.FullName, "its owner can't be found out on this system");
         if (owner != 0 && owner != EffectiveUser())
             throw Refused(item.FullName, "it belongs to another account");

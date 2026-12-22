@@ -38,10 +38,10 @@ internal static partial class VaultNames
             {
                 key.Append(name[index++]);
             }
-            else if (index + 1 < name.Length && name[index + 1] == '-')
+            else if (name.AsSpan(index).StartsWith("--", StringComparison.Ordinal))
             {
                 key.Append(':');
-                index += 2;
+                index += "--".Length;
             }
             else if (Marker().Match(name, index) is { Success: true } marker)
             {

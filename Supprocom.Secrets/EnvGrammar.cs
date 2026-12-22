@@ -13,6 +13,10 @@ internal readonly record struct EnvValue(string Text, int FirstLine, int Start, 
 /// <summary>Reads and writes one value of an ordinary .env file. Errors name a line, never its content.</summary>
 internal static class EnvGrammar
 {
+    // UGG override: UGG7001
+    // Why: The .env grammar writes \u with four digits.
+    private const int UnicodeDigits = 4;
+
     /// <summary>Reads the value that starts at <paramref name="column"/>; a quoted value may end on a later line.</summary>
     public static EnvValue ReadValue(string[] lines, int line, int column, string path)
     {
@@ -145,10 +149,10 @@ internal static class EnvGrammar
             case 'b': value.Append('\b'); return 1;
             case 'f': value.Append('\f'); return 1;
             case '"' or '\\' or '/' or '$': value.Append(text[column]); return 1;
-            case 'u' when column + 5 <= text.Length &&
-                          ushort.TryParse(text.AsSpan(column + 1, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ushort unit):
+            case 'u' when column + 1 + UnicodeDigits <= text.Length &&
+                          ushort.TryParse(text.AsSpan(column + 1, UnicodeDigits), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ushort unit):
                 value.Append((char)unit);
-                return 5;
+                return UnicodeDigits + 1;
             default: value.Append('\\'); return 0;
         }
     }
