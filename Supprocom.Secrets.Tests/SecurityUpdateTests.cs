@@ -547,6 +547,58 @@ public sealed partial class SecurityUpdateTests
         AssertMode(folder.PathOf(".env"), OwnerOnly);
     }
 
+    [TestCase(".unreadable-x")]
+    [TestCase("app.key")]
+    public async Task RightsAreNotChangedThroughALinkPutThereAfterTheCheck(string name)
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("The rule is for Linux.");
+        using var folder = new Folder();
+        using var elsewhere = new Folder();
+        string target = elsewhere.PathOf("somebody's file");
+        // A copy that starts with byte 1, as Key does, would pass for an encrypted one.
+        byte[] content = name == "app.key" ? Key : Encoding.UTF8.GetBytes("made-up-old");
+        File.WriteAllBytes(target, content);
+        SetMode(target, Readable);
+        string path = folder.PathOf(name);
+        File.WriteAllBytes(path, content);
+        SetMode(path, Readable);
+        folder.Write(".env", "ApiKey=made-up\n", OwnerOnly);
+        int swapped = 0;
+        Action<string, UnixFileMode> real = SecretFile.SetMode;
+        SecretFile.SetMode = (changed, mode) =>
+        {
+            if (changed == path)
+            {
+                swapped++;
+                File.Delete(path);
+                File.CreateSymbolicLink(path, target);
+            }
+
+            real(changed, mode);
+        };
+        try
+        {
+            if (name == "app.key")
+            {
+                var error = Assert.ThrowsAsync<SupprocomSecretsException>(
+                    async () => await new FileInstallationKeyStore(path).ReadExistingKeyAsync())!;
+                Assert.That(error.Code, Is.EqualTo("InstallationKeyPermissions"));
+            }
+            else
+            {
+                await folder.Store().LoadAsync();
+            }
+        }
+        finally
+        {
+            SecretFile.SetMode = real;
+        }
+
+        Assert.That(swapped, Is.EqualTo(1));
+        AssertMode(target, Readable);
+    }
+
     // ---- what exception texts may say ----
 
     private const string Marker = "Zq7mArKeR9xPv3";

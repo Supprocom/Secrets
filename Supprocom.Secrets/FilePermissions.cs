@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -24,9 +27,43 @@ internal static class SecretFile
     /// <summary>Changes a file's rights. Replaced by tests, as this fails only on another account's file.</summary>
     internal static Action<string, UnixFileMode> SetMode { get; set; } = (path, mode) =>
     {
-        if (!OperatingSystem.IsWindows())
+        // Callers have seen that the path is no link, but it may be one by now. Linux changes only a file opened without one.
+        if (OperatingSystem.IsLinux())
+        {
+            using SafeFileHandle file = OpenNotLink(path);
+            File.SetUnixFileMode(file, mode);
+        }
+        else if (!OperatingSystem.IsWindows())
+        {
             File.SetUnixFileMode(path, mode);
+        }
     };
+
+    private static SafeFileHandle OpenNotLink(string path)
+    {
+        const int nonBlocking = 0x800, closeOnExec = 0x80000, interrupted = 4; // Reading is 0.
+        // The one flag here whose number differs between processors.
+        int noLink = RuntimeInformation.ProcessArchitecture is Architecture.Arm or Architecture.Armv6 or Architecture.Arm64 or Architecture.Ppc64le
+            ? 0x8000
+            : 0x20000;
+        int file, error;
+        do
+        {
+            file = Open(path, noLink | nonBlocking | closeOnExec);
+            error = file < 0 ? Marshal.GetLastPInvokeError() : 0;
+        }
+        while (error == interrupted);
+
+        if (file >= 0)
+            return new SafeFileHandle(file, ownsHandle: true);
+        const int notPermitted = 1, accessDenied = 13;
+        var cause = new Win32Exception(error);
+        string message = $"'{path}' couldn't be opened: {cause.Message}";
+        throw error is notPermitted or accessDenied ? new UnauthorizedAccessException(message, cause) : new IOException(message, cause);
+    }
+
+    [DllImport("libc", EntryPoint = "open", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int Open(string path, int flags);
 
     /// <summary>
     /// Creates a new file. On Unix it has mode 600 from its first moment; on Windows it takes the rights of its folder.

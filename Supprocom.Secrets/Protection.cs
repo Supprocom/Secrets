@@ -458,7 +458,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
             {
                 const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite;
                 if (file is null)
-                    File.SetUnixFileMode(path, owner);
+                    SecretFile.SetMode(path, owner);
                 else
                     File.SetUnixFileMode(file, owner);
             }
