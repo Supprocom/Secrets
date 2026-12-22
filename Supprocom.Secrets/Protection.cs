@@ -244,15 +244,22 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                                     UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
         try
         {
-            if (OperatingSystem.IsWindows() || (File.GetUnixFileMode(_path) & others) != 0)
+            if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(_path) & others) == 0)
+                return;
+            // What a link leads to is never changed: whoever can write to the folder could link any file there.
+            if (new FileInfo(_path).LinkTarget is null)
+            {
                 RestrictKeyPermissions(_path);
+                return;
+            }
         }
         catch (Exception exception) when (exception is SupprocomSecretsException or IOException or UnauthorizedAccessException)
         {
-            _warn(new SupprocomSecretsNotice(
-                "KeyPermissionsNotRestricted",
-                $"Other accounts may be able to read the key '{_path}', and its permissions can't be changed."));
         }
+
+        _warn(new SupprocomSecretsNotice(
+            "KeyPermissionsNotRestricted",
+            $"Other accounts may be able to read the key '{_path}', and its permissions can't be changed."));
     }
 
     private byte[] DecodeLegacyKey(byte[] content)

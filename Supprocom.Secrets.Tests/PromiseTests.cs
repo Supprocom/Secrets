@@ -1495,6 +1495,24 @@ public sealed class PromiseTests
         }
     }
 
+    [TestCase(".installation.key")]
+    [TestCase("chosen.key")]
+    public async Task TheRightsOfAKeyAreNeverChangedThroughALink(string name)
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Making a link needs rights that a Windows account may not have.");
+        byte[] key = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        string target = Path.Combine(_root, "somebody's file");
+        File.WriteAllBytes(target, key);
+        SetMode(target, (UnixFileMode)0b110_100_100);
+        string link = Path.Combine(_app, name);
+        File.CreateSymbolicLink(link, target);
+        var notices = new List<SupprocomSecretsNotice>();
+        Assert.That(await new FileInstallationKeyStore(link, notices.Add).ReadExistingKeyAsync(), Is.EqualTo(key));
+        Assert.That(ModeOf(target), Is.EqualTo((UnixFileMode)0b110_100_100));
+        Assert.That(notices.Select(item => item.Code), Is.EqualTo(new[] { "KeyPermissionsNotRestricted" }));
+    }
+
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
     private SupprocomSecretsOptions WithRecovery(SupprocomSecretsOptions options)
     {
