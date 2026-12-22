@@ -4,6 +4,8 @@ Azure Key Vault by changing one line in `.env`. Your code stays the same.
 
 ## Install
 
+Supprocom.Secrets runs on Linux and Windows. macOS isn't supported.
+
 ```shell
 dotnet add package Supprocom.Secrets --version 0.2.1
 ```
