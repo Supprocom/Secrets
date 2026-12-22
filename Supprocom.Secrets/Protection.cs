@@ -251,7 +251,9 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
             // What a link leads to is never changed: whoever can write to the folder could link any file there.
             if (new FileInfo(_path).LinkTarget is null)
             {
-                RestrictKeyPermissions(_path);
+                Disk.BeforeRightsHook?.Invoke(_path);
+                using SafeFileHandle? key = OperatingSystem.IsLinux() ? Disk.OpenNotLink(_path) : null;
+                RestrictKeyPermissions(_path, key);
                 return;
             }
         }

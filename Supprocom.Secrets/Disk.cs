@@ -25,6 +25,9 @@ internal static class Disk
     /// <summary>Lets a test act right after a new file was created, before its rights are set.</summary>
     internal static Action<string>? CreatedHook { get; set; }
 
+    /// <summary>Lets a test act between the check that a file is no link and the change of its rights.</summary>
+    internal static Action<string>? BeforeRightsHook { get; set; }
+
     private const int IoError = 5; // The one number that means the disk reported an error.
     private const int ReadOnlyFileSystem = 30;
 
@@ -44,6 +47,17 @@ internal static class Disk
         int file = Repeat(() => Open(path, flags, (int)(createAs ?? UnixFileMode.None)));
         error = file < 0 ? Marshal.GetLastPInvokeError() : 0;
         return file < 0 ? null : new SafeFileHandle(file, ownsHandle: true);
+    }
+
+    /// <summary>Linux only. The file with this name, to change its rights; a link there is an error.</summary>
+    public static SafeFileHandle OpenNotLink(string path)
+    {
+        if (OpenNotLink(path, createAs: null, out int error) is { } file)
+            return file;
+        const int notPermitted = 1, accessDenied = 13;
+        var cause = new Win32Exception(error);
+        string message = $"'{path}' couldn't be opened: {cause.Message}";
+        throw error is notPermitted or accessDenied ? new UnauthorizedAccessException(message, cause) : new IOException(message, cause);
     }
 
     /// <summary>

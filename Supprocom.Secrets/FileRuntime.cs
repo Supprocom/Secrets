@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Unicode;
+using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -559,8 +560,19 @@ internal sealed class SecretFileRuntime
                 }
 
                 UnixFileMode mode = File.GetUnixFileMode(path);
-                if ((mode & groupAndOthers) != 0 && IsPlainCopy(path))
+                if ((mode & groupAndOthers) == 0 || !IsPlainCopy(path))
+                    continue;
+                Disk.BeforeRightsHook?.Invoke(path);
+                // The name may be a link by now, so on Linux the change is made on the file that is opened without one.
+                if (OperatingSystem.IsLinux())
+                {
+                    using SafeFileHandle copy = Disk.OpenNotLink(path);
+                    File.SetUnixFileMode(copy, mode & ~groupAndOthers);
+                }
+                else
+                {
                     File.SetUnixFileMode(path, mode & ~groupAndOthers);
+                }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {

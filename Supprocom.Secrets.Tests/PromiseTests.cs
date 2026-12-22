@@ -42,6 +42,7 @@ public sealed class PromiseTests
         Disk.SyncedHook = null;
         Disk.BeforeNewNameHook = null;
         Disk.CreatedHook = null;
+        Disk.BeforeRightsHook = null;
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(_app, (UnixFileMode)0b111_111_101);
         Directory.Delete(_root, recursive: true);
@@ -1625,6 +1626,45 @@ public sealed class PromiseTests
         Assert.That(Start()["Password"], Is.EqualTo(Secret));
 
         Assert.That(File.Exists(elsewhere), Is.False);
+    }
+
+    [TestCase(".unreadable-made-up")]
+    [TestCase("chosen.key")]
+    public async Task RightsAreNotChangedThroughALinkPutThereAfterTheCheck(string name)
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("The rule is for Linux.");
+        byte[] content = [.. Enumerable.Range(2, 32).Select(value => (byte)value)];
+        string target = Path.Combine(_root, "somebody's file");
+        File.WriteAllBytes(target, content);
+        SetMode(target, (UnixFileMode)0b110_100_100);
+        string path = Path.Combine(_app, name);
+        File.WriteAllBytes(path, content);
+        SetMode(path, (UnixFileMode)0b110_100_100);
+        int swapped = 0;
+        Disk.BeforeRightsHook = changed =>
+        {
+            if (changed != path)
+                return;
+            swapped++;
+            File.Delete(path);
+            File.CreateSymbolicLink(path, target);
+        };
+
+        if (name == "chosen.key")
+        {
+            await new FileInstallationKeyStore(path, _ => { }).ReadExistingKeyAsync();
+        }
+        else
+        {
+            Write("Password=" + Secret + "\n");
+            var options = Options();
+            options.File.Protection = SecretFileProtection.None;
+            Start(options);
+        }
+
+        Assert.That(swapped, Is.EqualTo(1));
+        Assert.That(ModeOf(target), Is.EqualTo((UnixFileMode)0b110_100_100));
     }
 
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
