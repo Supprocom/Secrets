@@ -103,6 +103,20 @@ public sealed class AzureKeyVaultTests
         Assert.That(exception.Message, Does.Contain("my-vault").And.Contain(status.ToString()).And.Not.Contain("text from the service"));
     }
 
+    [Test]
+    public void ThePlaceholderOfTheReadmeIsRefusedBeforeAnyRequest()
+    {
+        var vault = new Vault { Secrets = { ["A"] = "made-up-a" } };
+        InFolder("", directory =>
+        {
+            File.WriteAllText(Path.Combine(directory, ".env"), "SUPPROCOM_SECRET_SOURCE=azure-keyvault://<your-vault>\n");
+            var exception = Assert.Throws<SupprocomSecretsException>(() => Start(vault, null, directory))!;
+            Assert.That(exception.Code, Is.EqualTo("InvalidSecretSource"));
+            Assert.That(exception.Message, Does.Contain("with your vault's name in place of <your-vault>"));
+        });
+        Assert.That(vault.Requests, Is.Zero);
+    }
+
     [TestCase("")]
     [TestCase("API_KEY=made-up-old\n")]
     public void ADisabledSecretStopsTheStart(string inFile)
@@ -261,12 +275,15 @@ public sealed class AzureKeyVaultTests
 
         public HashSet<string> Hosts { get; } = [];
 
+        public int Requests { get; private set; }
+
         public string? Refused { get; init; }
 
         public Func<HttpResponseMessage>? Failure { get; init; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            Requests++;
             Uri uri = request.RequestUri!;
             if (request.Headers.Authorization is null && Failure is null)
             {

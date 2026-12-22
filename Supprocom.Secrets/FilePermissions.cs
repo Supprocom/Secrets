@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -9,14 +10,14 @@ internal sealed class FilePermissionSnapshot
 {
     private readonly FileSystemAccessRule[]? _windowsRules;
     private readonly bool _windowsRulesProtected;
-    private readonly UnixFileMode? _unixMode;
+    private UnixFileMode? _unixMode;
     private readonly uint? _owner;
     private readonly uint? _group;
 
     /// <summary>Whether <see cref="Apply"/> couldn't give the new file to the group of the old one.</summary>
     public bool LostGroup { get; private set; }
 
-    internal static Func<string, uint, uint, bool> ChangeOwner { get; set; } = (path, owner, group) => Chown(path, owner, group) == 0;
+    internal static Func<SafeFileHandle, uint, uint, bool> ChangeOwner { get; set; } = (file, owner, group) => Chown(file, owner, group) == 0;
 
     private FilePermissionSnapshot(FileSystemAccessRule[] rules, bool rulesProtected)
     {
@@ -31,25 +32,61 @@ internal sealed class FilePermissionSnapshot
         _group = group;
     }
 
+    /// <summary>
+    /// A file's bytes and its rights, taken from one open handle. The new file gets the rights of what was read, not
+    /// those of whatever has the name by the time it is written.
+    /// </summary>
+    public static async Task<(byte[] Content, FilePermissionSnapshot Rights)> ReadAsync(string path, CancellationToken cancellationToken)
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.Open,
+            Access = FileAccess.Read,
+            Share = FileShare.Read,
+            Options = FileOptions.Asynchronous | FileOptions.SequentialScan
+        };
+        await using var file = new FileStream(path, options);
+        FilePermissionSnapshot rights = OperatingSystem.IsWindows()
+            ? FromRules(file.GetAccessControl())
+            : new FilePermissionSnapshot(
+                File.GetUnixFileMode(file.SafeFileHandle), InstallationKeys.OwnerOf(file.SafeFileHandle), InstallationKeys.GroupOf(file.SafeFileHandle));
+        using var content = new MemoryStream();
+        await file.CopyToAsync(content, cancellationToken).ConfigureAwait(false);
+        return (content.ToArray(), rights);
+    }
+
+    private static FilePermissionSnapshot FromRules(FileSecurity security)
+    {
+        var rules = security
+            .GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier))
+            .Cast<FileSystemAccessRule>()
+            .ToArray();
+        return new FilePermissionSnapshot(rules, security.AreAccessRulesProtected);
+    }
+
     public static FilePermissionSnapshot? Capture(string path)
     {
         if (!File.Exists(path))
             return null;
 
         if (OperatingSystem.IsWindows())
-        {
-            FileSecurity security = new FileInfo(path).GetAccessControl(AccessControlSections.Access);
-            var rules = security
-                .GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier))
-                .Cast<FileSystemAccessRule>()
-                .ToArray();
-            return new FilePermissionSnapshot(rules, security.AreAccessRulesProtected);
-        }
+            return FromRules(new FileInfo(path).GetAccessControl(AccessControlSections.Access));
 
         return new FilePermissionSnapshot(File.GetUnixFileMode(path), InstallationKeys.OwnerOf(path), InstallationKeys.GroupOf(path));
     }
 
-    public void Apply(string path)
+    /// <summary>The new file is the owner's alone, whatever the rights of the old one were.</summary>
+    public void CloseToOthers()
+    {
+        if (_unixMode is not null)
+            _unixMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+    }
+
+    /// <summary>
+    /// Gives a new file these rights, on Linux through its open handle: whoever can write to the folder can put a link in
+    /// place of its name. On Windows the open file can't be renamed.
+    /// </summary>
+    public void Apply(FileStream file)
     {
         if (_windowsRules is not null)
         {
@@ -57,7 +94,7 @@ internal sealed class FilePermissionSnapshot
             security.SetAccessRuleProtection(_windowsRulesProtected, preserveInheritance: !_windowsRulesProtected);
             foreach (FileSystemAccessRule rule in _windowsRules)
                 security.AddAccessRule(rule);
-            new FileInfo(path).SetAccessControl(security);
+            new FileInfo(file.Name).SetAccessControl(security);
             return;
         }
 
@@ -66,17 +103,18 @@ internal sealed class FilePermissionSnapshot
         const uint unchanged = uint.MaxValue;
         const UnixFileMode groupRights = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute;
         uint owner = Environment.IsPrivilegedProcess && _owner is { } old ? old : unchanged; // Only root can give a file away.
-        if (_group is { } group && (owner != unchanged || InstallationKeys.GroupOf(path) != group) && !ChangeOwner(path, owner, group))
+        if (_group is { } group && (owner != unchanged || InstallationKeys.GroupOf(file.SafeFileHandle) != group) &&
+            !ChangeOwner(file.SafeFileHandle, owner, group))
         {
             // The rights were meant for the old group, not for the one that this account happens to have.
             LostGroup = (mode & groupRights) != 0;
             mode &= ~groupRights;
         }
 
-        File.SetUnixFileMode(path, mode);
+        File.SetUnixFileMode(file.SafeFileHandle, mode);
     }
 
-    [DllImport("libc", EntryPoint = "chown", CharSet = CharSet.Ansi)]
-    private static extern int Chown(string path, uint owner, uint group);
+    [DllImport("libc", EntryPoint = "fchown")]
+    private static extern int Chown(SafeFileHandle file, uint owner, uint group);
 }
 #pragma warning restore CA1416

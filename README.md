@@ -4,8 +4,10 @@ Azure Key Vault by changing one line in `.env`. Your code stays the same.
 
 ## Install
 
+Supprocom.Secrets runs on Linux and Windows. macOS isn't supported.
+
 ```shell
-dotnet add package Supprocom.Secrets --version 0.2.0
+dotnet add package Supprocom.Secrets --version 0.2.1
 ```
 
 ```csharp
@@ -55,7 +57,7 @@ read. A program running as the same account, or an administrator, can read the k
 Add the adapter once:
 
 ```shell
-dotnet add package Supprocom.Secrets.AzureKeyVault --version 0.2.0
+dotnet add package Supprocom.Secrets.AzureKeyVault --version 0.2.1
 ```
 
 Then add one line to `.env`. Remove it to go back.

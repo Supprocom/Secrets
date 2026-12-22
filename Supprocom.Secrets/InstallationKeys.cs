@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -19,9 +20,15 @@ internal sealed class InstallationKeys(
 
     private string OldPath => Path.Combine(environmentDirectory, ".installation.key");
 
+    // The app may name the old key itself, also through a link or with other capitals. Then it isn't old.
     private bool HasOldKey =>
-        File.Exists(OldPath) &&
-        (options.InstallationKeyPath is null || Path.GetFullPath(options.InstallationKeyPath) != Path.GetFullPath(OldPath));
+        File.Exists(OldPath) && !IsOldPath(options.InstallationKeyPath) && !IsOldPath(StoreKeyPath);
+
+    /// <summary>The file of the app's key store, when that is this package's own file store.</summary>
+    private string? StoreKeyPath => (options.InstallationKeyStore as FileInstallationKeyStore)?.KeyPath;
+
+    private bool IsOldPath(string? path) => path is not null && string.Equals(
+        RealPath(path), RealPath(OldPath), OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
 
     // Root must not take a key from the account that uses it.
     private bool OldKeyIsOurs => OperatingSystem.IsWindows() || !Environment.IsPrivilegedProcess || BelongsToRoot(OldPath);
@@ -34,36 +41,81 @@ internal sealed class InstallationKeys(
     private bool HasConfiguredKey =>
         options.InstallationKeyStore is not null || options.InstallationKeyPath is not null || KeyFromVariable() is not null;
 
-    /// <summary>The key with this ID.</summary>
+    /// <summary>The key with this ID. It says that there's none only when every place could be looked at.</summary>
     public async Task<byte[]> ReadAsync(string keyId, CancellationToken cancellationToken)
     {
-        SupprocomSecretsException? failure = null;
-        foreach (Func<Task<byte[]?>> candidate in Candidates($"{keyId}.key", cancellationToken))
+        SupprocomSecretsException? unread = null; // A key that is there, or may be, and couldn't be read.
+        SupprocomSecretsException? failure = null; // Any other reason.
+        SupprocomSecretsException? configuredFailure = null;
+        bool configured = true; // The first candidate is the place that the app configured.
+        // Each own key's name is known, so its folder isn't listed: entering it is enough.
+        IEnumerable<Func<Task<byte[]?>>> own = KeyFolders()
+            .Select(folder => OwnKeyCandidate(Path.Combine(folder, $"{keyId}.key"), cancellationToken));
+        foreach (Func<Task<byte[]?>> candidate in ChosenCandidates(cancellationToken).Concat(own))
         {
             try
             {
                 if (await candidate().ConfigureAwait(false) is { } key && EnvValueCipher.KeyId(key) == keyId)
                     return key;
             }
+            catch (SupprocomSecretsException exception) when (exception.Code == "InstallationKeyUnavailable")
+            {
+                if (configured)
+                    configuredFailure = exception;
+            }
+            catch (SupprocomSecretsException exception) when (CouldNotBeRead(exception))
+            {
+                unread ??= exception;
+            }
             catch (SupprocomSecretsException exception)
             {
                 failure ??= exception;
             }
+
+            configured = false;
         }
 
-        throw failure ?? new SupprocomSecretsException(
-            "InstallationKeyUnavailable",
-            $"The values in '{environmentDirectory}' were encrypted with key {keyId}, which this account doesn't have.");
+        if (unread is not null)
+            throw unread;
+
+        SupprocomSecretsException? store = options.InstallationKeyStore is null ? null : configuredFailure;
+        (string message, Exception? unseen) = MissingKey(keyId, store?.Message);
+        if (unseen is not null)
+        {
+            throw new SupprocomSecretsException(
+                SecretFileRuntime.CodeOf("InstallationKeyReadFailed", unseen),
+                message,
+                store is null ? unseen : new AggregateException(unseen, store));
+        }
+
+        throw failure ?? (store is null
+            ? new SupprocomSecretsException("InstallationKeyUnavailable", message)
+            : new SupprocomSecretsException("InstallationKeyUnavailable", message, store));
     }
 
     /// <summary>Opens a file that 0.1.x encrypted as a whole. It doesn't name its key, so each known key is tried.</summary>
     public async Task<string> OpenOldFileAsync(byte[] content, string path, CancellationToken cancellationToken)
     {
-        SupprocomSecretsException? failure = null;
-        foreach (Func<Task<byte[]?>> candidate in Candidates("*.key", cancellationToken))
+        SupprocomSecretsException? unread = null; // A key, or a folder of keys, that couldn't be looked at.
+        SupprocomSecretsException? failure = null; // Any other reason.
+        List<Func<Task<byte[]?>>> candidates = [.. ChosenCandidates(cancellationToken)];
+        foreach (string folder in KeyFolders())
         {
             try
             {
+                candidates.AddRange(KeyFiles(folder).Select(file => OwnKeyCandidate(file, cancellationToken)));
+            }
+            catch (SupprocomSecretsException exception)
+            {
+                unread ??= exception;
+            }
+        }
+
+        for (int place = 0; place < candidates.Count; place++)
+        {
+            try
+            {
+                Func<Task<byte[]?>> candidate = candidates[place];
                 if (await candidate().ConfigureAwait(false) is not { } key)
                     continue;
                 try
@@ -75,15 +127,136 @@ internal sealed class InstallationKeys(
                     CryptographicOperations.ZeroMemory(key);
                 }
             }
+            catch (SupprocomSecretsException exception) when (CouldNotBeRead(exception))
+            {
+                unread ??= exception;
+            }
             catch (SupprocomSecretsException exception)
             {
+                // The first candidate is the place that the app configured.
+                if (place == 0 && exception.Code == "InstallationKeyUnavailable")
+                    unread ??= UnseenKeyPath();
                 failure ??= exception;
             }
         }
 
-        throw failure ?? new SupprocomSecretsException(
+        // The key may be where nothing could be read, so that comes before every other reason.
+        throw unread ?? failure ?? new SupprocomSecretsException(
             "InstallationKeyUnavailable",
             $"'{path}' is encrypted, and its key isn't available to this account.");
+    }
+
+    private static bool CouldNotBeRead(SupprocomSecretsException exception) =>
+        exception.Code is "InstallationKeyReadDenied" or "InstallationKeyReadFailed";
+
+    // "There's no key at InstallationKeyPath" may only mean that this account can't look there.
+    private SupprocomSecretsException? UnseenKeyPath()
+    {
+        if (options.InstallationKeyStore is not null || KeyFromVariable() is not null || options.InstallationKeyPath is not { } path)
+            return null;
+        (string sentence, Exception? unseen) = LookedAt(Path.GetFullPath(path));
+        return unseen is null ? null : new SupprocomSecretsException(
+            SecretFileRuntime.CodeOf("InstallationKeyReadFailed", unseen), sentence, unseen);
+    }
+
+    // Says only what was looked at, and asks only for what this app would read.
+    private (string Message, Exception? Unseen) MissingKey(string keyId, string? storeFailure)
+    {
+        Exception? unseen = null;
+        List<string> sentences = [$"The values in '{environmentDirectory}' were encrypted with key {keyId}, and this program doesn't have that key."];
+        string remedy;
+        string[] folders = [.. KeyFolders()];
+        if (options.InstallationKeyStore is not null)
+        {
+            sentences.Add(storeFailure ?? "The app's own key store returned another key.");
+            remedy = $"The app's own key store has to return key {keyId}.";
+        }
+        else if (KeyFromVariable() is not null)
+        {
+            sentences.Add($"The {Variable} variable holds another key.");
+            remedy = $"Set {Variable} to key {keyId}.";
+        }
+        else if (options.InstallationKeyPath is { } path)
+        {
+            Look(Path.GetFullPath(path));
+            remedy = $"Put the file with key {keyId} at '{Path.GetFullPath(path)}', or set InstallationKeyPath to where it is.";
+        }
+        else if (folders.Length == 0)
+        {
+            remedy = $"Set {Variable} to key {keyId}, or InstallationKeyPath to a file with it.";
+        }
+        else
+        {
+            remedy = $"If another account or service started the app first, copy {keyId}.key from its data folder to '{FolderForNewKeys() ?? folders[0]}', readable only for this account. " +
+                     $"If the key came from {Variable} or InstallationKeyPath, set that again.";
+        }
+
+        if (HasOldKey)
+            Look(OldPath);
+        foreach (string folder in folders)
+            Look(Path.Combine(folder, $"{keyId}.key"));
+        sentences.Add(remedy);
+        return (string.Join(" ", sentences), unseen);
+
+        void Look(string path)
+        {
+            (string sentence, Exception? error) = LookedAt(path);
+            sentences.Add(sentence);
+            unseen ??= error;
+        }
+    }
+
+    // File.Exists also says no when this account may not look, so it can't tell the two apart.
+    // With the sentence comes the error when the place couldn't be looked at, so that the text and the code agree.
+    private static (string Sentence, Exception? Unseen) LookedAt(string path)
+    {
+        try
+        {
+            return File.GetAttributes(path).HasFlag(FileAttributes.Directory)
+                ? ($"'{path}' is a folder, not a key file.", null) // Docker makes one where a mounted file is missing.
+                : ($"'{path}' holds another key.", null);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return ($"'{path}' isn't there.", null);
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
+        {
+            return ($"'{path}' can't be opened by this account; check the rights on the file and its folders.", exception);
+        }
+    }
+
+    /// <summary>The keys in a folder, none when there's no folder. A folder that can't be listed isn't an empty one.</summary>
+    private static string[] KeyFiles(string folder)
+    {
+        try
+        {
+            return Directory.GetFiles(folder, "*.key");
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return [];
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
+        {
+            throw new SupprocomSecretsException(
+                SecretFileRuntime.CodeOf("InstallationKeyReadFailed", exception),
+                $"'{folder}' can't be listed by this account, so the key may be in it; check the rights on the folder.",
+                exception);
+        }
+    }
+
+    // A warning never stops a start.
+    private static string[] KeyFilesToWarnAbout(string folder)
+    {
+        try
+        {
+            return KeyFiles(folder);
+        }
+        catch (SupprocomSecretsException)
+        {
+            return [];
+        }
     }
 
     /// <summary>Where a key is, in words for a message.</summary>
@@ -113,12 +286,16 @@ internal sealed class InstallationKeys(
         {
             warn(new SupprocomSecretsNotice("OldKeyNotMoved", $"The key '{OldPath}' can't be moved, because this account can't write to its folder. A copy of the folder can be read while it's there."));
         }
+        else if (StoreKeyPath is { } stored && IsInAppFolder(stored))
+        {
+            warn(new SupprocomSecretsNotice("KeyInProtectedFolder", $"The key of InstallationKeyStore, '{stored}', is in the folder it protects, so a copy of the folder can be read."));
+        }
         else if (options.InstallationKeyStore is null && KeyFromVariable() is null &&
                  options.InstallationKeyPath is { } path && IsInAppFolder(path))
         {
             warn(new SupprocomSecretsNotice("KeyInProtectedFolder", $"InstallationKeyPath '{path}' is in the folder it protects, so a copy of the folder can be read."));
         }
-        else if (!HasConfiguredKey && KeyFolders().Where(IsInAppFolder).Where(Directory.Exists).SelectMany(folder => Directory.GetFiles(folder, "*.key")).ToArray() is { Length: > 0 } inside)
+        else if (!HasConfiguredKey && KeyFolders().Where(IsInAppFolder).SelectMany(KeyFilesToWarnAbout).ToArray() is { Length: > 0 } inside)
         {
             warn(new SupprocomSecretsNotice("KeyInProtectedFolder", $"{string.Join(", ", inside.Select(path => $"'{path}'"))} is in the app's folder, so a copy of the folder can be read. Move the key to a folder outside it, and set InstallationKeyPath to the file."));
         }
@@ -133,7 +310,7 @@ internal sealed class InstallationKeys(
             return await ReadOwnAsync(known, cancellationToken).ConfigureAwait(false);
 
         if (HasOldKey && !CanRetireOldKey)
-            return await FileStore(OldPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
+            return await FileStore(OldPath).ReadExistingKeyToWriteWithAsync(cancellationToken).ConfigureAwait(false);
 
         string own = OwnDirectory();
         byte[] key = await FileInstallationKeyStore.CreateInDirectoryAsync(own, cancellationToken).ConfigureAwait(false);
@@ -151,7 +328,7 @@ internal sealed class InstallationKeys(
     /// </summary>
     public async Task RetireOldKeyAsync(
         byte[] key,
-        Func<string, byte[], Task> replace,
+        Func<string, byte[], FilePermissionSnapshot, Task> replace,
         CancellationToken cancellationToken)
     {
         if (!MustRetireOldKey)
@@ -168,9 +345,10 @@ internal sealed class InstallationKeys(
                 if (path == OldPath || Path.GetFileName(path) == FileLock.Name)
                     continue;
                 byte[] content;
+                FilePermissionSnapshot rights;
                 try
                 {
-                    content = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+                    (content, rights) = await FilePermissionSnapshot.ReadAsync(path, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception exception) when (own is not null && exception is IOException or UnauthorizedAccessException)
                 {
@@ -178,7 +356,7 @@ internal sealed class InstallationKeys(
                 }
 
                 if (EncryptAgain(path, content, old, key) is { } changed)
-                    await replace(path, changed).ConfigureAwait(false);
+                    await replace(path, changed, rights).ConfigureAwait(false);
             }
 
             File.Delete(OldPath);
@@ -220,17 +398,16 @@ internal sealed class InstallationKeys(
         }
     }
 
-    private IEnumerable<Func<Task<byte[]?>>> Candidates(string ownPattern, CancellationToken cancellationToken)
+    // The places outside the own key folders: the configured one, and the key that 0.1.x kept beside the file.
+    private IEnumerable<Func<Task<byte[]?>>> ChosenCandidates(CancellationToken cancellationToken)
     {
         yield return () => ReadConfiguredAsync(create: false, cancellationToken);
         if (HasOldKey)
             yield return async () => await FileStore(OldPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
-        foreach (string folder in KeyFolders().Where(Directory.Exists))
-        {
-            foreach (string path in Directory.GetFiles(folder, ownPattern))
-                yield return async () => await ReadOwnAsync(path, cancellationToken).ConfigureAwait(false);
-        }
     }
+
+    private Func<Task<byte[]?>> OwnKeyCandidate(string path, CancellationToken cancellationToken) =>
+        async () => await ReadOwnAsync(path, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Reads a key from the user's own data folder, where each file is named after the ID of its key.</summary>
     private async Task<byte[]> ReadOwnAsync(string path, CancellationToken cancellationToken)
@@ -245,6 +422,8 @@ internal sealed class InstallationKeys(
     {
         if (options.InstallationKeyStore is { } store)
         {
+            if (create && store is FileInstallationKeyStore file)
+                return await file.GetOrCreateKeyToWriteWithAsync(cancellationToken).ConfigureAwait(false);
             return create
                 ? await store.GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false)
                 : await store.ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
@@ -255,7 +434,7 @@ internal sealed class InstallationKeys(
         if (options.InstallationKeyPath is not { } path)
             return null;
         return create
-            ? await FileStore(path).GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false)
+            ? await FileStore(path).GetOrCreateKeyToWriteWithAsync(cancellationToken).ConfigureAwait(false)
             : await FileStore(path).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -313,14 +492,26 @@ internal sealed class InstallationKeys(
     }
 
     /// <summary>The path without links in it, so that a folder is recognized under any of its names.</summary>
-    private static string RealPath(string path)
+    internal static string RealPath(string path)
     {
         path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         if (Path.GetDirectoryName(path) is not { } parent)
             return path;
         string real = Path.Combine(RealPath(parent), Path.GetFileName(path));
         FileSystemInfo item = Directory.Exists(real) ? new DirectoryInfo(real) : new FileInfo(real);
-        return item.Exists && item.LinkTarget is not null ? RealPath(item.ResolveLinkTarget(returnFinalTarget: true)!.FullName) : real;
+        if (!item.Exists || item.LinkTarget is null)
+            return real;
+        FileSystemInfo target;
+        try
+        {
+            target = item.ResolveLinkTarget(returnFinalTarget: true)!;
+        }
+        catch (IOException)
+        {
+            return real; // A link that leads to itself leads nowhere. Whoever opens it gets the error.
+        }
+
+        return RealPath(target.FullName);
     }
 
     private static bool IsContainer() =>
@@ -366,21 +557,49 @@ internal sealed class InstallationKeys(
     /// <summary>The user ID that owns a file, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? OwnerOf(string path) => FileFact(path, wanted: 0x8, offset: 20);
 
+    /// <summary>
+    /// In a folder that every account can write to, anybody can put a file or a link. The account that <paramref name="owner"/>
+    /// names is a stranger there unless it's the app's, root or the folder's owner; only a stranger is returned.
+    /// </summary>
+    internal static uint? StrangerIn(string folder, Func<uint?> owner) =>
+        !OperatingSystem.IsWindows() && File.GetUnixFileMode(folder).HasFlag(UnixFileMode.OtherWrite) &&
+        owner() is { } id && id != 0 && id != InstalledProviders.EffectiveUser() &&
+        OwnerOf(folder) is { } holder && id != holder ? id : null;
+
+    /// <summary>The user ID that owns an open key file. The tests replace it.</summary>
+    internal static Func<SafeFileHandle, uint?> KeyOwnerOf { get; set; } = OwnerOf;
+
+    /// <summary>The user ID that owns a link itself, not what it leads to. The tests replace it.</summary>
+    internal static Func<string, uint?> LinkOwnerOf { get; set; } = path => FileFact(path, wanted: 0x8, offset: 20, flags: 0x100);
+
     /// <summary>How many names a file has, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? NameCountOf(string path) => FileFact(path, wanted: 0x4, offset: 16);
 
     /// <summary>The group ID of a file, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? GroupOf(string path) => FileFact(path, wanted: 0x10, offset: 24);
 
-    private static uint? FileFact(string path, uint wanted, int offset)
+    /// <summary>The user ID that owns an open file, or <see langword="null"/> when that can't be found out.</summary>
+    internal static uint? OwnerOf(SafeFileHandle file) => Fact(result => StatxOpen(file, "", EmptyPath, 0x8, result), offset: 20);
+
+    /// <summary>The group ID of an open file, or <see langword="null"/> when that can't be found out.</summary>
+    internal static uint? GroupOf(SafeFileHandle file) => Fact(result => StatxOpen(file, "", EmptyPath, 0x10, result), offset: 24);
+
+    private const int EmptyPath = 0x1000; // The handle itself, not a name under it.
+
+    private static uint? FileFact(string path, uint wanted, int offset, int flags = 0)
     {
         const int currentDirectory = -100;
+        return Fact(result => Statx(currentDirectory, path, flags, wanted, result), offset);
+    }
+
+    private static uint? Fact(Func<byte[], int> statx, int offset)
+    {
         if (!OperatingSystem.IsLinux())
             return null;
         byte[] result = new byte[256];
         try
         {
-            return Statx(currentDirectory, path, 0, wanted, result) == 0 ? BitConverter.ToUInt32(result, offset) : null;
+            return statx(result) == 0 ? BitConverter.ToUInt32(result, offset) : null;
         }
         catch (EntryPointNotFoundException)
         {
@@ -390,4 +609,7 @@ internal sealed class InstallationKeys(
 
     [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
     private static extern int Statx(int directory, string path, int flags, uint mask, byte[] result);
+
+    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
+    private static extern int StatxOpen(SafeFileHandle file, string path, int flags, uint mask, byte[] result);
 }

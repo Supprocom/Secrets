@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Unicode;
+using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -202,12 +204,13 @@ internal sealed class SecretFileRuntime
         ValidateDocumentSemantics(SecretDocumentParser.Parse(document, ActivePath));
         CreateDirectory();
         using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
-        byte[] current = File.Exists(ActivePath)
-            ? await ReadFileAsync(ActivePath, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false)
-            : [];
+        byte[] current = [];
+        FilePermissionSnapshot? rights = null;
+        if (File.Exists(ActivePath))
+            (current, rights) = await ReadWithRightsAsync(FollowLink(ActivePath), "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
         string? keyId = KeyIdOf(current);
         bool protect = Protects(keyId is not null || SecretFileProtectionCodec.IsEnvelope(current));
-        await SaveAsync(ActivePath, document, OpenedFile.Missing(ActivePath, protect) with { KeyId = keyId }, cancellationToken).ConfigureAwait(false);
+        await SaveAsync(ActivePath, document, OpenedFile.Missing(ActivePath, protect) with { KeyId = keyId, Rights = rights }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<SecretFileProtectionState> GetStateAsync(CancellationToken cancellationToken)
@@ -216,7 +219,7 @@ internal sealed class SecretFileRuntime
         ValidatePaths();
         using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
         return File.Exists(ActivePath)
-            ? Classify(await ReadFileAsync(ActivePath, "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false), ActivePath)
+            ? Classify(await ReadFileAsync(FollowLink(ActivePath), "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false), ActivePath)
             : SecretFileProtectionState.Missing;
     }
 
@@ -239,7 +242,8 @@ internal sealed class SecretFileRuntime
                 $"Cannot unprotect active file '{ActivePath}' because it does not exist.");
         }
 
-        byte[] content = await ReadFileAsync(ActivePath, "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false);
+        (byte[] content, FilePermissionSnapshot rights) =
+            await ReadWithRightsAsync(FollowLink(ActivePath), "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false);
         if (Classify(content, ActivePath) == SecretFileProtectionState.Plaintext && KeyIdOf(content) is null)
         {
             throw new SupprocomSecretsException(
@@ -253,6 +257,7 @@ internal sealed class SecretFileRuntime
         await InstallAsync(
                 ActivePath,
                 Encoding.UTF8.GetBytes(text),
+                rights,
                 keep: null,
                 UnprotectBeforeInstallHook,
                 "ProtectionUnprotectWriteFailed",
@@ -356,6 +361,9 @@ internal sealed class SecretFileRuntime
             WarnAboutReadableFiles(file.Document);
         }
 
+        if (file.Exists)
+            WarnIfEveryoneCanRead(path, HoldsPlainValue);
+        CheckKeptCopies(file.IsProtected);
         return file;
     }
 
@@ -430,6 +438,149 @@ internal sealed class SecretFileRuntime
         }
     }
 
+    /// <summary>
+    /// Says, on every load, that every account on the machine can read a file with settings in plain text. The file's
+    /// rights are the owner's choice, so they stay. It never stops a start.
+    /// </summary>
+    private void WarnIfEveryoneCanRead(string path, Func<string, bool> isPlain)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        try
+        {
+            string real = InstallationKeys.RealPath(path);
+            if (!File.GetUnixFileMode(real).HasFlag(UnixFileMode.OtherRead))
+                return;
+            // Others reach the file only when every folder on the way lets them through.
+            for (string? folder = Path.GetDirectoryName(real); folder is not null; folder = Path.GetDirectoryName(folder))
+            {
+                if (!File.GetUnixFileMode(folder).HasFlag(UnixFileMode.OtherExecute))
+                    return;
+            }
+
+            if (!isPlain(real))
+                return;
+            string quoted = "'" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+            _options.Notify(new SupprocomSecretsNotice(
+                "EnvFileReadableByAll",
+                $"Every account on this machine can read '{path}', and it holds settings in plain text. To close it: chmod o-rwx {quoted}"));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ObjectDisposedException or SupprocomSecretsException)
+        {
+            // A right or a file that can't be read, or a closed standard error, must not stop the start.
+        }
+    }
+
+    /// <summary>Whether a .env on the disk has a value, active or commented out, that isn't encrypted.</summary>
+    private static bool HoldsPlainValue(string path)
+    {
+        byte[] content = File.ReadAllBytes(path);
+        if (SecretFileProtectionCodec.IsEnvelope(content))
+            return false;
+        ParsedSecretDocument document = SecretDocumentParser.Parse(Encoding.UTF8.GetString(content), path);
+        return document.OldBlock is not null || document.Values.Values.Concat(document.Comments.Select(item => item.Value.Text))
+            .Any(value => value.Length != 0 && !EnvValueCipher.IsEncrypted(value));
+    }
+
+    // A kept copy is plain when it isn't the whole-file format. One that this account can't read can't be told apart.
+    private static bool IsPlainCopy(string path)
+    {
+        try
+        {
+            byte[] content = File.ReadAllBytes(path);
+            return content.Length != 0 && !SecretFileProtectionCodec.IsEnvelope(content);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    // Why a plain kept copy isn't encrypted; null when it can be, or isn't plain.
+    private static string? WhyLeftPlain(string path)
+    {
+        try
+        {
+            byte[] content = File.ReadAllBytes(path);
+            if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content))
+                return null;
+            if (new FileInfo(path).LinkTarget is not null)
+                return "it is a link"; // Encrypting it would change whatever file somebody linked there.
+            // ReadKeptCopyAsync gives back text, so other content would be lost.
+            return Utf8.IsValid(content) ? null : "it isn't UTF-8 text";
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Says which plain kept copies can't be encrypted. Kept copies that stay plain are no file that anybody edits, so
+    /// group and others lose their rights to them (not on Windows). Where that fails and everyone can read one, it is
+    /// said. What a link leads to is never changed: whoever can write to the folder could link any file of the app's
+    /// account there.
+    /// </summary>
+    private void CheckKeptCopies(bool encrypting)
+    {
+        const UnixFileMode groupAndOthers = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                                            UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+        string[] copies;
+        try
+        {
+            copies = [.. KeptCopies()];
+        }
+        catch (SupprocomSecretsException exception)
+        {
+            if (OperatingSystem.IsWindows())
+                return;
+            _options.Notify(new SupprocomSecretsNotice(
+                "KeptCopiesNotChecked",
+                $"'{DirectoryPath}' can't be searched for old copies with settings in plain text ({exception.InnerException?.GetType().Name})."));
+            return;
+        }
+
+        foreach (string path in copies)
+        {
+            if (encrypting && WhyLeftPlain(path) is { } why)
+            {
+                _options.Notify(new SupprocomSecretsNotice(
+                    "KeptCopyNotEncrypted",
+                    $"'{path}' holds settings in plain text and couldn't be encrypted ({why}). Delete it or move it away."));
+            }
+
+            if (OperatingSystem.IsWindows())
+                continue;
+            try
+            {
+                if (new FileInfo(path).LinkTarget is not null)
+                {
+                    WarnIfEveryoneCanRead(path, IsPlainCopy);
+                    continue;
+                }
+
+                UnixFileMode mode = File.GetUnixFileMode(path);
+                if ((mode & groupAndOthers) == 0 || !IsPlainCopy(path))
+                    continue;
+                Disk.BeforeRightsHook?.Invoke(path);
+                // The name may be a link by now, so on Linux the change is made on the file that is opened without one.
+                if (OperatingSystem.IsLinux())
+                {
+                    using SafeFileHandle copy = Disk.OpenNotLink(path);
+                    File.SetUnixFileMode(copy, mode & ~groupAndOthers);
+                }
+                else
+                {
+                    File.SetUnixFileMode(path, mode & ~groupAndOthers);
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                WarnIfEveryoneCanRead(path, IsPlainCopy);
+            }
+        }
+    }
+
     internal static bool CanWriteFolder(string folder)
     {
         string probe = Path.Combine(folder, $".supprocom-{Guid.NewGuid():N}.tmp");
@@ -481,8 +632,53 @@ internal sealed class SecretFileRuntime
         Guard("EnvFileReadFailed", path, () =>
         {
             RefuseFolder(path);
-            return new FileInfo(path) is { LinkTarget: not null } link ? link.ResolveLinkTarget(returnFinalTarget: true)!.FullName : path;
+            if (new FileInfo(path) is not { LinkTarget: not null } link)
+                return path;
+            return OperatingSystem.IsLinux() ? FollowCheckedLinks(path, RefuseLinkOfAStranger) : link.ResolveLinkTarget(returnFinalTarget: true)!.FullName;
         });
+
+    /// <summary>
+    /// Resolves a link step by step and checks each link on the way, links to folders included. What comes out has no
+    /// link in it, and it's what gets read and written, so a link can't be exchanged between the check and the use.
+    /// </summary>
+    internal static string FollowCheckedLinks(string path, Action<string, string> check)
+    {
+        string folder = InstallationKeys.RealPath(Path.GetDirectoryName(path)!);
+        var rest = new Stack<string>([Path.GetFileName(path)]);
+        for (int links = 0; rest.TryPop(out string? name);)
+        {
+            if (name == ".")
+                continue;
+            string next = name == ".." ? Path.GetDirectoryName(folder) ?? folder : Path.Combine(folder, name);
+            if (name == ".." || new FileInfo(next).LinkTarget is not { } target)
+            {
+                folder = next;
+                continue;
+            }
+
+            if (++links > 40)
+                throw new IOException("Too many links.");
+            check(next, folder);
+            if (Path.IsPathRooted(target))
+                folder = "/";
+            string[] parts = target.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            for (int part = parts.Length - 1; part >= 0; part--)
+                rest.Push(parts[part]);
+        }
+
+        return folder;
+    }
+
+    // In a folder that every account can write to, anybody can put a link, so only some owners' links are followed there.
+    private static void RefuseLinkOfAStranger(string link, string folder)
+    {
+        if (InstallationKeys.StrangerIn(folder, () => InstallationKeys.LinkOwnerOf(link)) is { } owner)
+        {
+            throw new SupprocomSecretsException(
+                "LinkOfAnotherAccount",
+                $"'{link}' is a link that belongs to account {owner}, which owns neither the app nor the folder '{folder}', so it isn't followed. Make it a link of the folder's owner, or put the file there.");
+        }
+    }
 
     private static void RefuseFolder(string path)
     {
@@ -518,20 +714,32 @@ internal sealed class SecretFileRuntime
         if (!info.Exists || info.Length == 0)
         {
             RefuseFolder(path);
+            // An empty file that is there keeps its rights.
+            FilePermissionSnapshot? empty = Guard("EnvFileReadFailed", path, () => FilePermissionSnapshot.Capture(FollowLink(path)));
             return File.Exists(templatePath)
-                ? new OpenedFile(await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false), Protects(false), true, NeedsSaving: true)
-                : OpenedFile.Missing(path, Protects(false)) with { Exists = info.Exists };
+                ? new OpenedFile(await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false), Protects(false), true, NeedsSaving: true) { Rights = empty }
+                : OpenedFile.Missing(path, Protects(false)) with { Exists = info.Exists, Rights = empty };
         }
 
-        byte[] content = await ReadFileAsync(path, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
+        (byte[] content, FilePermissionSnapshot rights) =
+            await ReadWithRightsAsync(FollowLink(path), "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
         try
         {
-            return await OpenAsync(content, path, cancellationToken).ConfigureAwait(false);
+            return await OpenAsync(content, path, cancellationToken).ConfigureAwait(false) with { Rights = rights };
         }
         catch (SupprocomSecretsException exception) when (
             recover && _fileOptions.Recovery == SecretFileRecovery.QuarantineAndRestoreTemplate &&
             exception.Code is not ("InstallationKeyReadFailed" or "InstallationKeyReadDenied" or "KeyLocationUnavailable" or "KeyLocationInAppFolder"))
         {
+            // Recovery never writes through a link: what it leads to may be anybody's file.
+            if (new FileInfo(path).LinkTarget is not null)
+            {
+                throw new SupprocomSecretsException(
+                    "RecoveryRefusedForLink",
+                    $"{exception.Message} '{path}' is a link to '{FollowLink(path)}', so it wasn't replaced by the template. Repair that file, or remove the link.",
+                    exception);
+            }
+
             if (!File.Exists(templatePath))
             {
                 throw new SupprocomSecretsException(
@@ -543,6 +751,7 @@ internal sealed class SecretFileRuntime
             ParsedSecretDocument template = await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false);
             return new OpenedFile(template, Protects(false), true, NeedsSaving: true)
             {
+                Rights = rights,
                 Keep = new KeptOriginal(content, ".unreadable-", "RecoveryQuarantineFailed", new SupprocomSecretsNotice(
                     "FileReset", $"{exception.Message} ALL SETTINGS WERE RESET to the template '{templatePath}'."))
             };
@@ -680,10 +889,10 @@ internal sealed class SecretFileRuntime
                     value.Length == 0 || EnvValueCipher.IsEncrypted(value) ? null // An empty value stays visibly empty, ready to be filled in.
                     : sameKey && previous.SealedValues.TryGetValue((name.ToUpperInvariant(), value), out string? old) ? old
                     : EnvValueCipher.Encrypt(name, value, key));
-                if (keep is not null && !SecretFileProtectionCodec.IsEnvelope(keep.Content))
+                if (keep is not null && !SecretFileProtectionCodec.IsEnvelope(keep.Content) && Utf8.IsValid(keep.Content))
                     keep = keep with { Content = SecretFileProtectionCodec.Encrypt(keep.Content, key) };
                 bool hasOtherName = previous.WasPlain && InstallationKeys.NameCountOf(FollowLink(path)) > 1;
-                await InstallAsync(path, Encoding.UTF8.GetBytes(text), keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
+                await InstallAsync(path, Encoding.UTF8.GetBytes(text), previous.Rights, keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
                 if (hasOtherName)
                 {
                     _options.Notify(new SupprocomSecretsNotice(
@@ -702,7 +911,7 @@ internal sealed class SecretFileRuntime
                 await EncryptKeptCopiesAsync(key, cancellationToken).ConfigureAwait(false);
                 await _keys.RetireOldKeyAsync(
                     key,
-                    (other, content) => InstallAsync(other, content, null, null, "EnvFileWriteFailed", cancellationToken),
+                    (other, content, rights) => InstallAsync(other, content, rights, null, null, "EnvFileWriteFailed", cancellationToken),
                     cancellationToken).ConfigureAwait(false);
                 return;
             }
@@ -712,7 +921,7 @@ internal sealed class SecretFileRuntime
             }
         }
 
-        await InstallAsync(path, Encoding.UTF8.GetBytes(text), keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
+        await InstallAsync(path, Encoding.UTF8.GetBytes(text), previous.Rights, keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
         if (!previous.IsProtected && previous.KeyId is not null)
         {
             _options.Notify(new SupprocomSecretsNotice(
@@ -750,20 +959,27 @@ internal sealed class SecretFileRuntime
     {
         foreach (string path in KeptCopies())
         {
-            byte[] content = await ReadFileAsync(path, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
-            if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content))
+            if (new FileInfo(path).LinkTarget is not null)
                 continue;
-            await InstallAsync(path, SecretFileProtectionCodec.Encrypt(content, key), null, null, "EnvFileWriteFailed", cancellationToken)
+            (byte[] content, FilePermissionSnapshot rights) =
+                await ReadWithRightsAsync(path, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
+            if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content) || !Utf8.IsValid(content))
+                continue;
+            rights.CloseToOthers();
+            await InstallAsync(path, SecretFileProtectionCodec.Encrypt(content, key), rights, null, null, "EnvFileWriteFailed", cancellationToken, replaceLink: true)
                 .ConfigureAwait(false);
             _options.Notify(new SupprocomSecretsNotice(
                 "KeptCopyEncrypted", $"'{path}' held settings in plain text and is encrypted now. ReadKeptCopyAsync reads it."));
         }
     }
 
+    // Only the copies that can be encrypted count, so that the others don't get the file saved on every start.
     private bool HasPlainKeptCopy() => KeptCopies().Any(path =>
     {
+        if (new FileInfo(path).LinkTarget is not null)
+            return false;
         using FileStream file = Guard("KeptCopyReadFailed", path, () => File.OpenRead(path));
-        return file.ReadByte() is not (-1 or 1);
+        return file.ReadByte() is not (-1 or 1) && Utf8.IsValid(Guard("KeptCopyReadFailed", path, () => File.ReadAllBytes(path)));
     });
 
     private IEnumerable<string> KeptCopies() => Directory.Exists(DirectoryPath)
@@ -785,26 +1001,33 @@ internal sealed class SecretFileRuntime
             : DecodeText(content, path, "InvalidDocumentEncoding");
     }
 
+    // The rights are those of the file that was read; null for a new file, which is the owner's alone.
     private async Task InstallAsync(
         string path,
         byte[] content,
+        FilePermissionSnapshot? permissions,
         KeptOriginal? keep,
         Func<CancellationToken, Task>? beforeInstall,
         string failureCode,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool replaceLink = false)
     {
         string? keptAt = keep is null ? null : CreateUniqueSibling(path, keep.Prefix);
-        path = FollowLink(path);
-        FilePermissionSnapshot? permissions = Guard(failureCode, path, () => FilePermissionSnapshot.Capture(path));
-        await WriteBesideAsync(path, content, permissions, failureCode, async () =>
+        if (!replaceLink) // A kept copy that has just become a link is replaced, not followed.
+            path = FollowLink(path);
+        SupprocomSecretsException? unflushed = await WriteBesideAsync(path, content, permissions, failureCode, async () =>
         {
             if (keep is not null)
             {
-                await WriteBesideAsync(keptAt!, keep.Content, null, keep.FailureCode, async () =>
+                // Windows would give the copy the folder's rules, so it gets the file's. Elsewhere a new file is the owner's alone.
+                FilePermissionSnapshot? keptRights = OperatingSystem.IsWindows() ? permissions : null;
+                SupprocomSecretsException? unkept = await WriteBesideAsync(keptAt!, keep.Content, keptRights, keep.FailureCode, async () =>
                 {
                     if (ImportPreservationBeforeInstallHook is { } hook)
                         await hook(cancellationToken).ConfigureAwait(false);
                 }, cancellationToken).ConfigureAwait(false);
+                if (unkept is not null)
+                    throw unkept; // The original stays where it is.
             }
 
             if (beforeInstall is not null)
@@ -818,10 +1041,15 @@ internal sealed class SecretFileRuntime
 
         if (keep is not null)
             _options.Notify(keep.Notice with { Message = $"{keep.Notice.Message} The old file is '{keptAt}'." });
+        if (unflushed is not null)
+            throw unflushed; // Only now, so that what happened to the file is told.
     }
 
-    /// <summary>Writes a complete file beside the target and renames it, so a reader never sees half a file.</summary>
-    private static async Task WriteBesideAsync(
+    /// <summary>
+    /// Writes a complete file beside the target and renames it, so a reader never sees half a file. When the file is in
+    /// place but the disk reported an error, that error is returned, not thrown; <see langword="null"/> means all is well.
+    /// </summary>
+    private static async Task<SupprocomSecretsException?> WriteBesideAsync(
         string path,
         byte[] content,
         FilePermissionSnapshot? permissions,
@@ -843,14 +1071,27 @@ internal sealed class SecretFileRuntime
                 options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             await using (var stream = new FileStream(temporary, options))
             {
-                permissions?.Apply(temporary);
+                Disk.CreatedHook?.Invoke(temporary);
+                permissions?.Apply(stream);
                 await stream.WriteAsync(content, cancellationToken).ConfigureAwait(false);
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
 
             await beforeInstall().ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            File.Move(temporary, path, overwrite: true);
+            string done = File.Exists(path) ? "replaced" : "written";
+            Disk.Move(temporary, path, overwrite: true);
+            try
+            {
+                Disk.FlushExisting(Path.GetDirectoryName(path)!);
+            }
+            catch (IOException exception)
+            {
+                return new SupprocomSecretsException(
+                    failureCode, $"'{path}' was {done}, but the disk reported an error, so the change may be lost.", exception);
+            }
+
+            return null;
         }
         catch (Exception exception)
         {
@@ -907,6 +1148,20 @@ internal sealed class SecretFileRuntime
         try
         {
             return await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SupprocomSecretsException(
+                CodeOf(failureCode, exception), $"Unable to read '{path}' ({exception.GetType().Name}).", exception);
+        }
+    }
+
+    private static async Task<(byte[] Content, FilePermissionSnapshot Rights)> ReadWithRightsAsync(
+        string path, string failureCode, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await FilePermissionSnapshot.ReadAsync(path, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -1072,7 +1327,7 @@ internal sealed class SecretFileRuntime
         {
             throw new SupprocomSecretsException(
                 "InvalidSecretSource",
-                "SUPPROCOM_SECRET_SOURCE must be a URI-shaped provider pointer without embedded credentials.");
+                "SUPPROCOM_SECRET_SOURCE isn't a valid address. It must look like azure-keyvault://<your-vault>, with your vault's name in place of <your-vault>, and without a password, ? or #.");
         }
 
         if (uri.Scheme.Equals("env", StringComparison.OrdinalIgnoreCase))
@@ -1128,6 +1383,9 @@ internal sealed class SecretFileRuntime
             new Dictionary<(string Name, string Value), string>();
 
         public string? KeyId { get; init; }
+
+        /// <summary>The rights of the file that was read; <see langword="null"/> when there was none.</summary>
+        public FilePermissionSnapshot? Rights { get; init; }
 
         public KeptOriginal? Keep { get; init; }
 

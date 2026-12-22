@@ -198,7 +198,7 @@ public sealed class HeadlineTests
         Assert.That(text, Does.StartWith("# Settings of a new installation\n").And.Not.Contain(Secret).And.Not.Contain("by hand"));
         PackageAcceptanceTests.ProcessResult copied = StartOnAnotherMachine();
         Assert.That(copied.ExitCode, Is.Not.Zero);
-        Assert.That(copied.CombinedOutput, Does.Contain("this account doesn't have").And.Not.Contain(Secret));
+        Assert.That(copied.CombinedOutput, Does.Contain("this program doesn't have that key").And.Not.Contain(Secret));
 
         File.WriteAllText(Env, "SUPPROCOM_SECRET_SOURCE=test-store://vault\n" + text);
         Assert.That(Start().StandardOutput, Does.Contain("password=from-store port=25 typed=by hand"));
