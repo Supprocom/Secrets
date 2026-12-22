@@ -1623,9 +1623,13 @@ public sealed class PromiseTests
         File.CreateSymbolicLink(Path.Combine(_app, FileLock.Name), elsewhere);
         Write("Password=" + Secret + "\n");
 
-        Assert.That(Start()["Password"], Is.EqualTo(Secret));
+        var options = Options();
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
 
         Assert.That(File.Exists(elsewhere), Is.False);
+        Assert.That(
+            options.Notices.Single(item => item.Code == "SavedWithoutLock").Message,
+            Does.Contain("because that is a link, which isn't followed").And.EndWith("Delete the link."));
     }
 
     [TestCase(".unreadable-made-up")]
@@ -1988,6 +1992,26 @@ public sealed class PromiseTests
         Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
         Assert.That(File.Exists(OldKey), Is.False);
         Assert.That(options.Notices.Single(item => item.Code == "FileNotChecked").Message, Does.Contain($"'{backup}'"));
+    }
+
+    [Test]
+    public async Task ASaveWithoutTheLockSaysSo()
+    {
+        OnlyWhereModesStopThisAccount();
+        Write("Password=" + Secret + "\n");
+        Start();
+        string lockFile = Path.Combine(_app, FileLock.Name);
+        SetMode(lockFile, UnixFileMode.None);
+        var options = Options();
+        var store = new SupprocomSecretFileStore(options);
+
+        await store.SetAsync("Port", "25");
+        await store.SetAsync("Port", "26");
+
+        Assert.That((await store.LoadAsync())["Port"], Is.EqualTo("26"));
+        Assert.That(
+            options.Notices.Single(item => item.Code == "SavedWithoutLock").Message,
+            Is.EqualTo($"'{Env}' was saved without the lock '{lockFile}', because this account can't open it (UnauthorizedAccessException). If another process saves at the same time, one of the two changes is lost. Give this account the right to read that file."));
     }
 
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>

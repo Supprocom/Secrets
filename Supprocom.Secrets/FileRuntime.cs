@@ -203,7 +203,7 @@ internal sealed class SecretFileRuntime
         document = SecretDocumentEditor.Modernize(document, ActivePath, legacy: false);
         ValidateDocumentSemantics(SecretDocumentParser.Parse(document, ActivePath));
         CreateDirectory();
-        using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        using FileLock held = await EnterAsync(cancellationToken).ConfigureAwait(false);
         byte[] current = [];
         FilePermissionSnapshot? rights = null;
         if (File.Exists(ActivePath))
@@ -211,6 +211,7 @@ internal sealed class SecretFileRuntime
         string? keyId = KeyIdOf(current);
         bool protect = Protects(keyId is not null || SecretFileProtectionCodec.IsEnvelope(current));
         await SaveAsync(ActivePath, document, OpenedFile.Missing(ActivePath, protect) with { KeyId = keyId, Rights = rights }, cancellationToken).ConfigureAwait(false);
+        WarnIfSavedWithoutLock(held, ActivePath);
     }
 
     public async Task<SecretFileProtectionState> GetStateAsync(CancellationToken cancellationToken)
@@ -234,7 +235,7 @@ internal sealed class SecretFileRuntime
                 "Unprotect requires installation-bound AES-GCM protection to be configured.");
         }
 
-        using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        using FileLock held = await EnterAsync(cancellationToken).ConfigureAwait(false);
         if (!File.Exists(ActivePath))
         {
             throw new SupprocomSecretsException(
@@ -263,6 +264,7 @@ internal sealed class SecretFileRuntime
                 "ProtectionUnprotectWriteFailed",
                 cancellationToken)
             .ConfigureAwait(false);
+        WarnIfSavedWithoutLock(held, ActivePath);
     }
 
     /// <summary>The settings of a file from 0.1.x, or its exact text when it isn't a .env, such as JSON.</summary>
@@ -320,18 +322,19 @@ internal sealed class SecretFileRuntime
         cancellationToken.ThrowIfCancellationRequested();
         ValidatePaths();
         CreateDirectory();
-        using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        using FileLock held = await EnterAsync(cancellationToken).ConfigureAwait(false);
         OpenedFile file = await OpenOrTemplateAsync(ActivePath, _fileOptions.TemplateName, recover: false, cancellationToken).ConfigureAwait(false);
         string changed = change(file.Document);
         cancellationToken.ThrowIfCancellationRequested();
         await RefuseProviderKeysAsync(file.Document, SecretDocumentParser.Parse(changed, ActivePath), cancellationToken).ConfigureAwait(false);
         await SaveAsync(ActivePath, changed, file, cancellationToken).ConfigureAwait(false);
+        WarnIfSavedWithoutLock(held, ActivePath);
     }
 
     private async Task<OpenedFile> LoadFileAsync(string name, string templateName, bool recover, CancellationToken cancellationToken)
     {
         string path = Path.Combine(DirectoryPath, name);
-        using FileLock _ = await EnterAsync(cancellationToken, path).ConfigureAwait(false);
+        using FileLock held = await EnterAsync(cancellationToken, path).ConfigureAwait(false);
         OpenedFile file = await OpenOrTemplateAsync(path, templateName, recover, cancellationToken).ConfigureAwait(false);
         if (file.NeedsSaving || (file.IsProtected && file.Exists && (_keys.MustRetireOldKey || HasPlainKeptCopy())))
         {
@@ -352,6 +355,7 @@ internal sealed class SecretFileRuntime
             else
             {
                 await SaveOnLoadAsync(path, file, cancellationToken).ConfigureAwait(false);
+                WarnIfSavedWithoutLock(held, path);
             }
         }
 
@@ -365,6 +369,20 @@ internal sealed class SecretFileRuntime
             WarnIfEveryoneCanRead(path, HoldsPlainValue);
         CheckKeptCopies(file.IsProtected);
         return file;
+    }
+
+    private void WarnIfSavedWithoutLock(FileLock held, string path)
+    {
+        if (held.NotLocked is { } reason)
+        {
+            // On Linux a link is never opened, whatever the rights of what it leads to.
+            (string why, string remedy) = OperatingSystem.IsLinux() && new FileInfo(held.LockPath).LinkTarget is not null
+                ? ("that is a link, which isn't followed", "Delete the link.")
+                : ($"this account can't open it ({reason.GetType().Name})", "Give this account the right to read that file.");
+            _options.Notify(new SupprocomSecretsNotice(
+                "SavedWithoutLock",
+                $"'{path}' was saved without the lock '{held.LockPath}', because {why}. If another process saves at the same time, one of the two changes is lost. {remedy}"));
+        }
     }
 
     private async Task SaveOnLoadAsync(string path, OpenedFile file, CancellationToken cancellationToken)

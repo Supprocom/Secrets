@@ -20,6 +20,15 @@ internal sealed class FileLock : IDisposable
 
     private FileLock(SemaphoreSlim gate) => _gate = gate;
 
+    /// <summary>The lock file.</summary>
+    public string LockPath { get; private set; } = "";
+
+    /// <summary>
+    /// Why the lock file couldn't be opened, when there may be other writers: it exists and the folder can be written.
+    /// Otherwise <see langword="null"/>.
+    /// </summary>
+    public Exception? NotLocked { get; private set; }
+
     public static async Task<FileLock> EnterAsync(
         string directory,
         UnixFileMode mode,
@@ -33,8 +42,10 @@ internal sealed class FileLock : IDisposable
         try
         {
             string path = Path.Combine(directory, Name);
+            result.LockPath = path;
             long started = Environment.TickCount64;
-            while (!TryOpen(path, mode, out result._file))
+            Exception? failure;
+            while (!TryOpen(path, mode, out result._file, out failure))
             {
                 if (timeout != Timeout.InfiniteTimeSpan && Environment.TickCount64 - started >= timeout.TotalMilliseconds)
                 {
@@ -46,6 +57,7 @@ internal sealed class FileLock : IDisposable
                 await Task.Delay(retryDelay, cancellationToken).ConfigureAwait(false);
             }
 
+            result.NotLocked = failure;
             return result;
         }
         catch
@@ -61,12 +73,14 @@ internal sealed class FileLock : IDisposable
         _gate.Release();
     }
 
-    // A folder that doesn't exist or can't be written has no writers to wait for, so it needs no lock.
-    private static bool TryOpen(string path, UnixFileMode mode, out IDisposable? file)
+    // A folder that doesn't exist or can't be written has no writers to wait for, so it needs no lock. A lock file that
+    // this account can't open doesn't stop it either; the failure is kept, so that a save can say so.
+    private static bool TryOpen(string path, UnixFileMode mode, out IDisposable? file, out Exception? failure)
     {
         file = null;
+        failure = null;
         if (OperatingSystem.IsLinux())
-            return TryOpenOnLinux(path, mode, out file);
+            return TryOpenOnLinux(path, mode, out file, out failure);
         try
         {
             var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.Read, Share = FileShare.None, BufferSize = 1 };
@@ -89,17 +103,23 @@ internal sealed class FileLock : IDisposable
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            failure = IfThereMayBeOtherWriters(path, exception);
             return true;
         }
     }
 
     // .NET creates a lock file through a link, wherever it leads. Its own lock is this flock, so the two wait for each other.
-    private static bool TryOpenOnLinux(string path, UnixFileMode mode, out IDisposable? file)
+    private static bool TryOpenOnLinux(string path, UnixFileMode mode, out IDisposable? file, out Exception? failure)
     {
         file = null;
-        SafeFileHandle? opened = Disk.OpenNotLink(path, mode, out _);
+        failure = null;
+        SafeFileHandle? opened = Disk.OpenNotLink(path, mode, out int error);
         if (opened is null)
-            return true; // A link, or nothing that this account can open or create.
+        {
+            // A link, or nothing that this account can open or create.
+            failure = IfThereMayBeOtherWriters(path, Disk.CannotOpen(path, error));
+            return true;
+        }
 
         const int exclusiveWithoutWaiting = 2 | 4;
         if (Flock(opened, exclusiveWithoutWaiting) != 0 && Marshal.GetLastPInvokeError() == LinuxWouldBlock)
@@ -111,6 +131,12 @@ internal sealed class FileLock : IDisposable
         file = opened;
         return true;
     }
+
+    // Only when something has the lock's name and the folder can be written; a folder that isn't there has no writers.
+    private static Exception? IfThereMayBeOtherWriters(string path, Exception reason) =>
+        (File.Exists(path) || new FileInfo(path).LinkTarget is not null) && SecretFileRuntime.CanWriteFolder(Disk.FolderOf(path))
+            ? reason
+            : null;
 
     [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
     private static extern int Flock(SafeFileHandle file, int operation);

@@ -59,10 +59,16 @@ internal static class Disk
     {
         if (OpenNotLink(path, createAs: null, out int error) is { } file)
             return file;
+        throw CannotOpen(path, error);
+    }
+
+    /// <summary>What <see cref="OpenNotLink(string, UnixFileMode?, out int)"/> failed with, as an exception.</summary>
+    public static Exception CannotOpen(string path, int error)
+    {
         const int notPermitted = 1, accessDenied = 13;
         var cause = new Win32Exception(error);
         string message = $"'{path}' couldn't be opened: {cause.Message}";
-        throw error is notPermitted or accessDenied ? new UnauthorizedAccessException(message, cause) : new IOException(message, cause);
+        return error is notPermitted or accessDenied ? new UnauthorizedAccessException(message, cause) : new IOException(message, cause);
     }
 
     /// <summary>
