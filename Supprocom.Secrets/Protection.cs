@@ -90,10 +90,25 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
             CryptographicOperations.ZeroMemory(key);
         }
 
-        return await ReadKeyAsync(cancellationToken).ConfigureAwait(false);
+        byte[] existing = await ReadKeyAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // The process that created it may have stopped before the disk had its name.
+            Disk.FlushFolderAndParents(Path.GetDirectoryName(_path)!);
+            return existing;
+        }
+        catch (IOException exception)
+        {
+            CryptographicOperations.ZeroMemory(existing);
+            throw new SupprocomSecretsException(
+                "InstallationKeyCreationFailed", $"The disk didn't confirm that it has the installation key '{_path}'.", exception);
+        }
     }
 
-    /// <summary>Writes a complete key file and moves it into place; false when another process was first.</summary>
+    /// <summary>
+    /// Writes a complete key file and moves it into place; false when another process was first. It returns when the disk has
+    /// the key under its name, so no value is ever encrypted with a key that a power failure could take away.
+    /// </summary>
     private static async Task<bool> InstallAsync(string path, byte[] key, CancellationToken cancellationToken)
     {
         string directory = Path.GetDirectoryName(path)!;
@@ -102,15 +117,18 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         {
             CreatePrivateDirectory(directory);
             await WriteKeyAsync(temporary, key, cancellationToken).ConfigureAwait(false);
+            bool first = true;
             try
             {
-                File.Move(temporary, path);
-                return true;
+                Disk.Move(temporary, path, overwrite: false);
             }
-            catch (IOException) when (File.Exists(path))
+            catch (IOException) when (File.Exists(temporary) && File.Exists(path))
             {
-                return false;
+                first = false;
             }
+
+            Disk.FlushFolderAndParents(directory);
+            return first;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -274,7 +292,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
             if (LegacyKeyMigrationBeforeInstallHook is { } hook)
                 await hook(cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            File.Move(temporary, _path, overwrite: true);
+            Disk.Move(temporary, _path, overwrite: true);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {

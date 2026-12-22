@@ -850,7 +850,7 @@ internal sealed class SecretFileRuntime
 
             await beforeInstall().ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            File.Move(temporary, path, overwrite: true);
+            Disk.Move(temporary, path, overwrite: true);
         }
         catch (Exception exception)
         {
