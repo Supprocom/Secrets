@@ -796,15 +796,17 @@ internal sealed class SecretFileRuntime
         string? keptAt = keep is null ? null : CreateUniqueSibling(path, keep.Prefix);
         path = FollowLink(path);
         FilePermissionSnapshot? permissions = Guard(failureCode, path, () => FilePermissionSnapshot.Capture(path));
-        await WriteBesideAsync(path, content, permissions, failureCode, async () =>
+        SupprocomSecretsException? unflushed = await WriteBesideAsync(path, content, permissions, failureCode, async () =>
         {
             if (keep is not null)
             {
-                await WriteBesideAsync(keptAt!, keep.Content, null, keep.FailureCode, async () =>
+                SupprocomSecretsException? unkept = await WriteBesideAsync(keptAt!, keep.Content, null, keep.FailureCode, async () =>
                 {
                     if (ImportPreservationBeforeInstallHook is { } hook)
                         await hook(cancellationToken).ConfigureAwait(false);
                 }, cancellationToken).ConfigureAwait(false);
+                if (unkept is not null)
+                    throw unkept; // The original stays where it is.
             }
 
             if (beforeInstall is not null)
@@ -818,10 +820,15 @@ internal sealed class SecretFileRuntime
 
         if (keep is not null)
             _options.Notify(keep.Notice with { Message = $"{keep.Notice.Message} The old file is '{keptAt}'." });
+        if (unflushed is not null)
+            throw unflushed; // Only now, so that what happened to the file is told.
     }
 
-    /// <summary>Writes a complete file beside the target and renames it, so a reader never sees half a file.</summary>
-    private static async Task WriteBesideAsync(
+    /// <summary>
+    /// Writes a complete file beside the target and renames it, so a reader never sees half a file. When the file is in
+    /// place but the disk reported an error, that error is returned, not thrown; <see langword="null"/> means all is well.
+    /// </summary>
+    private static async Task<SupprocomSecretsException?> WriteBesideAsync(
         string path,
         byte[] content,
         FilePermissionSnapshot? permissions,
@@ -858,9 +865,11 @@ internal sealed class SecretFileRuntime
             }
             catch (IOException exception)
             {
-                throw new SupprocomSecretsException(
+                return new SupprocomSecretsException(
                     failureCode, $"'{path}' was {done}, but the disk reported an error, so the change may be lost.", exception);
             }
+
+            return null;
         }
         catch (Exception exception)
         {
