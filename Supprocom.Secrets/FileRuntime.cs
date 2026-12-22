@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text;
@@ -122,6 +123,9 @@ internal sealed class SecretFileRuntime
 
     internal static Func<CancellationToken, Task>? UnprotectBeforeInstallHook { get; set; }
 
+    /// <summary>The adapters that were registered with the call that loaded a settings folder.</summary>
+    private static readonly ConcurrentDictionary<string, IReadOnlyList<ISecretStoreProvider>> Registered = new(StringComparer.Ordinal);
+
     private readonly SupprocomSecretsOptions _options;
     private readonly SupprocomSecretFileOptions _fileOptions;
     private readonly InstallationKeys _keys;
@@ -135,6 +139,15 @@ internal sealed class SecretFileRuntime
 
     public string DirectoryPath => Path.GetFullPath(
         _fileOptions.Directory ?? Path.Combine(AppContext.BaseDirectory, "Environment"));
+
+    private string RegisteredUnder => Path.TrimEndingDirectorySeparator(DirectoryPath);
+
+    /// <summary>Keeps these adapters for later saves into this folder, whatever options they are made with.</summary>
+    public void Remember(IReadOnlyList<ISecretStoreProvider> providers)
+    {
+        if (providers.Count != 0)
+            Registered[RegisteredUnder] = [.. providers];
+    }
 
     private string ActivePath => Path.Combine(DirectoryPath, _fileOptions.ActiveName);
 
@@ -688,7 +701,7 @@ internal sealed class SecretFileRuntime
             return;
 
         IReadOnlySet<string> provided = _options.ProviderKeys ??
-            (await ProviderRuntime.LoadAsync(source, _options, [], cancellationToken).ConfigureAwait(false)).Values.Keys
+            (await ProviderRuntime.LoadAsync(source, _options, Registered.GetValueOrDefault(RegisteredUnder, []), cancellationToken).ConfigureAwait(false)).Values.Keys
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (saved.FirstOrDefault(provided.Contains) is { } key)
         {

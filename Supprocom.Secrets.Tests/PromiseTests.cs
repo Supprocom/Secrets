@@ -2878,6 +2878,35 @@ public sealed class PromiseTests
         Assert.That(Start()["Port"], Is.EqualTo("4"));
     }
 
+    [Test]
+    public async Task AnAdapterRegisteredWithTheCallIsKnownToLaterSavesOfItsFolderOnly()
+    {
+        const string source = "SUPPROCOM_SECRET_SOURCE=test-store://vault\n";
+        Write(source);
+        new ConfigurationBuilder()
+            .AddSupprocomSecretsProvider(new TestStoreProvider(() => new() { ["Db:Password"] = "from-store" }))
+            .AddSupprocomSecrets(WithoutAdapter(_app))
+            .Build();
+
+        var store = new SupprocomSecretFileStore(WithoutAdapter(_app + Path.DirectorySeparatorChar));
+        await store.SetAsync("Mail:Port", "26");
+        Assert.That(await store.ReadDocumentAsync(), Does.Contain("Mail__Port"));
+        var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("Db:Password", "x"))!;
+        Assert.That(refused.Code, Is.EqualTo("KeyComesFromProvider"));
+
+        string other = Directory.CreateDirectory(Path.Combine(_root, "other")).FullName;
+        File.WriteAllText(Path.Combine(other, ".env"), source);
+        refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => new SupprocomSecretFileStore(WithoutAdapter(other)).SetAsync("Mail:Port", "26"))!;
+        Assert.That(refused.Code, Is.EqualTo("ProviderAdapterMissing"));
+
+        static SupprocomSecretsOptions WithoutAdapter(string directory)
+        {
+            var options = new SupprocomSecretsOptions { OnNotice = _ => { } };
+            options.File.Directory = directory;
+            return options;
+        }
+    }
+
     private string Env => Path.Combine(_app, ".env");
 
     private string OldKey => Path.Combine(_app, ".installation.key");
