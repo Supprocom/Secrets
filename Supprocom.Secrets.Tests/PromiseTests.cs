@@ -1744,7 +1744,7 @@ public sealed class PromiseTests
         }
 
         Func<string> data = InstallationKeys.DataFolder;
-        Func<SafeFileHandle, uint?> owner = InstallationKeys.KeyOwnerOf;
+        Func<SecretFile, uint?> owner = InstallationKeys.KeyOwnerOf;
         Func<string, uint?, uint?> linkOwner = SecretFolder.LinkOwnerOf;
         try
         {

@@ -1,9 +1,6 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
-using System.Security.AccessControl;
-using System.Security.Principal;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -74,7 +71,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         await keyLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!File.Exists(_path))
+            if (!SecretFolder.HasFile(_path))
             {
                 throw new SupprocomSecretsException(
                     "InstallationKeyUnavailable",
@@ -103,7 +100,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
 
     private async Task<byte[]> GetOrCreateKeyCoreAsync(bool toWriteWith, CancellationToken cancellationToken)
     {
-        if (!File.Exists(_path))
+        if (!SecretFolder.HasFile(_path))
         {
             byte[] key = RandomNumberGenerator.GetBytes(KeySize);
             if (await InstallAsync(_path, key, cancellationToken).ConfigureAwait(false))
@@ -131,32 +128,33 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         if (FlushedKeys.ContainsKey(path))
             return;
         string directory = Disk.FolderOf(path);
-        Disk.FlushExisting(directory);
-        Disk.FlushAbove(directory);
+        using (SecretFolder folder = SecretFolder.Open(directory))
+            folder.FlushExisting();
+        SecretFolder.FlushAbove(directory);
         FlushedKeys.TryAdd(path, true);
     }
 
     /// <summary>
     /// Writes a complete key file and puts it in place; false when another process was first, and then its key stays. It
     /// returns when the disk has the key under its name, so no value is ever encrypted with a key that a power failure
-    /// could take away. Without hard links, two processes can still both be first: see <see cref="Disk.MoveIfFree"/>.
+    /// could take away. Without hard links, two processes can still both be first: see <see cref="SecretFolder.AddIfFree"/>.
     /// </summary>
     private static async Task<bool> InstallAsync(string path, byte[] key, CancellationToken cancellationToken)
     {
         // Only a root folder has no folder of its own.
         string directory = Path.GetDirectoryName(path)
             ?? throw new SupprocomSecretsException("InstallationKeyUnavailable", $"'{path}' is a folder, not a key file.");
-        string temporary = Path.Combine(directory, $".supprocom-key-{Guid.NewGuid():N}.tmp");
         try
         {
             string highest = CreatePrivateDirectory(directory);
-            await WriteKeyAsync(temporary, key, cancellationToken).ConfigureAwait(false);
-            bool first = Disk.MoveIfFree(temporary, path);
+            using SecretFolder folder = SecretFolder.Open(directory);
+            using SecretFile temporary = await WriteKeyAsync(folder, key, cancellationToken).ConfigureAwait(false);
+            bool first = folder.AddIfFree(temporary, Path.GetFileName(path));
 
             if (first)
             {
-                Disk.FlushNew(directory);
-                Disk.FlushAbove(highest);
+                folder.FlushNew();
+                SecretFolder.FlushAbove(highest);
                 FlushedKeys.TryAdd(path, true);
             }
             else
@@ -173,120 +171,129 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                 $"Unable to create installation key '{path}' ({exception.GetType().Name}).",
                 exception);
         }
-        finally
-        {
-            DeleteTemporary(temporary);
-        }
     }
 
     // Whoever can write to the folder of a key can put another key in its place.
     // Returns the highest folder that got a new name, or the folder itself when all of them were there.
     private static string CreatePrivateDirectory(string path)
     {
+        const UnixFileMode ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
         if (OperatingSystem.IsWindows())
         {
-            Directory.CreateDirectory(path);
+            SecretFolder.CreateDirectory(path, ownerOnly);
             return path;
         }
 
-        if (Directory.Exists(path))
-            return path;
+        using (SecretFolder there = SecretFolder.Open(path))
+        {
+            if (there.Exists)
+                return path;
+        }
+
         string? parent = Path.GetDirectoryName(path);
         string highest = parent is null ? path : CreatePrivateDirectory(parent);
-        Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        SecretFolder.CreateDirectory(path, ownerOnly);
         if (parent is not null)
-            Disk.FlushNew(parent);
+        {
+            using SecretFolder above = SecretFolder.Open(parent);
+            above.FlushNew();
+        }
+
         return highest;
     }
 
-    private static async Task WriteKeyAsync(string path, byte[] key, CancellationToken cancellationToken)
+    /// <summary>A new file with the key, only for its owner, that still has to be put in place.</summary>
+    private static async Task<SecretFile> WriteKeyAsync(SecretFolder folder, byte[] key, CancellationToken cancellationToken)
     {
-        var options = new FileStreamOptions
-        {
-            Mode = FileMode.CreateNew,
-            Access = FileAccess.Write,
-            Share = FileShare.None,
-            Options = FileOptions.Asynchronous | FileOptions.WriteThrough
-        };
-        if (!OperatingSystem.IsWindows())
-            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        await using var stream = new FileStream(path, options);
-        Disk.CreatedHook?.Invoke(path);
-        RestrictKeyPermissions(path, stream.SafeFileHandle);
-        await stream.WriteAsync(key, cancellationToken).ConfigureAwait(false);
-        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task<byte[]> ReadKeyAsync(bool toWriteWith, CancellationToken cancellationToken)
-    {
-        RestrictExistingKey();
-
-        byte[] content;
-        SupprocomSecretsException? stranger = null;
+        SecretFile temporary = folder.CreateTemporary(".supprocom-key-");
         try
         {
-            // A link's owner is looked at by its name, the file's on the open file that is read.
-            string file = _path;
-            if (OperatingSystem.IsLinux())
-            {
-                try
-                {
-                    file = SecretFileRuntime.FollowCheckedLinks(_path, (link, folder) =>
-                    {
-                        if (InstallationKeys.StrangerIn(folder, () => InstallationKeys.LinkOwnerOf(link)) is { } owner)
-                            throw KeyOfAStranger(link, owner, folder);
-                    });
-                }
-                catch (SupprocomSecretsException exception)
-                {
-                    stranger = exception;
-                }
-            }
-
-            var reading = new FileStreamOptions { Mode = FileMode.Open, Access = FileAccess.Read, Share = FileShare.Read, Options = FileOptions.Asynchronous };
-            await using var stream = new FileStream(file, reading);
-            string holding = Disk.FolderOf(Path.GetFullPath(file));
-            if (InstallationKeys.StrangerIn(holding, () => InstallationKeys.KeyOwnerOf(stream.SafeFileHandle)) is { } other)
-                stranger ??= KeyOfAStranger(file, other, holding);
-            if (toWriteWith && stranger is not null)
-                throw stranger;
-
-            using var buffer = new MemoryStream();
-            await stream.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
-            content = buffer.ToArray();
-            CryptographicOperations.ZeroMemory(buffer.GetBuffer());
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            throw new SupprocomSecretsException(
-                SecretFileRuntime.CodeOf("InstallationKeyReadFailed", exception),
-                $"Unable to read installation key '{_path}' ({exception.GetType().Name}).",
-                exception);
-        }
-
-        if (content.Length == KeySize)
-            return content;
-
-        byte[] key;
-        try
-        {
-            key = DecodeLegacyKey(content);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(content);
-        }
-
-        try
-        {
-            // A rewritten file would be the app's own, and a stranger's key in it would pass for one.
-            if (stranger is null)
-                await MigrateLegacyKeyAsync(key, cancellationToken).ConfigureAwait(false);
-            return key;
+            temporary.CloseToOthers();
+            await temporary.WriteAllAsync(key, cancellationToken).ConfigureAwait(false);
+            return temporary;
         }
         catch
         {
-            CryptographicOperations.ZeroMemory(key);
+            temporary.Dispose();
+            throw;
+        }
+    }
+
+    // The key is opened once: its owner, its folder and its rights are looked at on what is read.
+    private async Task<byte[]> ReadKeyAsync(bool toWriteWith, CancellationToken cancellationToken)
+    {
+        byte[] content;
+        SupprocomSecretsException? stranger = null;
+        SecretFolder? folder = null;
+        try
+        {
+            bool linked = false;
+            try
+            {
+                (folder, string name) = SecretFolder.Locate(_path, (link, owner, holding) =>
+                {
+                    linked = true;
+                    if (holding.Stranger(owner) is { } id)
+                        stranger ??= KeyOfAStranger(link, id, holding.Path);
+                });
+                using SecretFile file = OpenKey(folder, name);
+                CloseKeyToOthers(file, linked);
+                if (folder.Stranger(InstallationKeys.KeyOwnerOf(file)) is { } other)
+                    stranger ??= KeyOfAStranger(file.Path, other, folder.Path);
+                if (toWriteWith && stranger is not null)
+                    throw stranger;
+                content = await file.ReadAllAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                throw new SupprocomSecretsException(
+                    SecretFileRuntime.CodeOf("InstallationKeyReadFailed", exception),
+                    $"Unable to read installation key '{_path}' ({exception.GetType().Name}).",
+                    exception);
+            }
+
+            if (content.Length == KeySize)
+                return content;
+
+            byte[] key;
+            try
+            {
+                key = DecodeLegacyKey(content);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(content);
+            }
+
+            try
+            {
+                // A rewritten file would be the app's own, and a stranger's key in it would pass for one.
+                // Where the path is a link, the new file takes the link's place.
+                if (stranger is null)
+                    await MigrateLegacyKeyAsync(linked ? null : folder, key, cancellationToken).ConfigureAwait(false);
+                return key;
+            }
+            catch
+            {
+                CryptographicOperations.ZeroMemory(key);
+                throw;
+            }
+        }
+        finally
+        {
+            folder?.Dispose();
+        }
+    }
+
+    private SecretFile OpenKey(SecretFolder folder, string name)
+    {
+        try
+        {
+            return folder.OpenFile(name) ?? throw new FileNotFoundException($"There is no '{_path}'.", _path);
+        }
+        catch (UnauthorizedAccessException) when (folder.ModeOf(name) is { } mode && (mode & Others) != 0)
+        {
+            WarnKeyNotRestricted();
             throw;
         }
     }
@@ -296,32 +303,34 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         $"'{path}' belongs to account {owner}, which owns neither the app nor the folder '{folder}', where every account can write, " +
         "so nothing was written with this key. Put a key of the app's account there, or keep the key in a folder that only the app can write to.");
 
+    private const UnixFileMode Others = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                                        UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+
     // A key on a read-only mount works as it is. Its owner is told when other accounts can read it.
-    private void RestrictExistingKey()
+    private void CloseKeyToOthers(SecretFile file, bool linked)
     {
-        const UnixFileMode others = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
-                                    UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
-        try
+        if (!OperatingSystem.IsWindows() && (file.Mode & Others) == 0)
+            return;
+        // What a link leads to is never changed: whoever can write to the folder could link any file there.
+        if (!linked)
         {
-            if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(_path) & others) == 0)
-                return;
-            // What a link leads to is never changed: whoever can write to the folder could link any file there.
-            if (new FileInfo(_path).LinkTarget is null)
+            Disk.BeforeRightsHook?.Invoke(_path);
+            try
             {
-                Disk.BeforeRightsHook?.Invoke(_path);
-                using SafeFileHandle? key = OperatingSystem.IsLinux() ? Disk.OpenNotLink(_path) : null;
-                RestrictKeyPermissions(_path, key);
+                file.CloseToOthers();
                 return;
             }
-        }
-        catch (Exception exception) when (exception is SupprocomSecretsException or IOException or UnauthorizedAccessException)
-        {
+            catch (SupprocomSecretsException)
+            {
+            }
         }
 
-        _warn(new SupprocomSecretsNotice(
-            "KeyPermissionsNotRestricted",
-            $"Other accounts may be able to read the key '{_path}', and its permissions can't be changed."));
+        WarnKeyNotRestricted();
     }
+
+    private void WarnKeyNotRestricted() => _warn(new SupprocomSecretsNotice(
+        "KeyPermissionsNotRestricted",
+        $"Other accounts may be able to read the key '{_path}', and its permissions can't be changed."));
 
     private byte[] DecodeLegacyKey(byte[] content)
     {
@@ -362,14 +371,16 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         return decoded;
     }
 
-    private async Task MigrateLegacyKeyAsync(byte[] key, CancellationToken cancellationToken)
+    private async Task MigrateLegacyKeyAsync(SecretFolder? located, byte[] key, CancellationToken cancellationToken)
     {
-        string temporary = Path.Combine(Disk.FolderOf(_path), $".supprocom-key-{Guid.NewGuid():N}.tmp");
+        using SecretFolder? opened = located is null ? SecretFolder.Open(Disk.FolderOf(_path)) : null;
+        SecretFolder folder = located ?? opened!;
         try
         {
+            SecretFile written;
             try
             {
-                await WriteKeyAsync(temporary, key, cancellationToken).ConfigureAwait(false);
+                written = await WriteKeyAsync(folder, key, cancellationToken).ConfigureAwait(false);
             }
             // UGG override: UGG3106
             // Guard: leaves a key of the old form as it is when its folder can't be written.
@@ -382,11 +393,14 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                 return; // A read-only folder keeps the Base64 form, which reads the same.
             }
 
-            if (LegacyKeyMigrationBeforeInstallHook is { } hook)
-                await hook(cancellationToken).ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
-            Disk.Move(temporary, _path, overwrite: true);
-            Disk.FlushAbove(_path); // Both forms of the key read the same, so no error here matters.
+            using (written)
+            {
+                if (LegacyKeyMigrationBeforeInstallHook is { } hook)
+                    await hook(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                folder.Replace(written, Path.GetFileName(_path));
+                SecretFolder.FlushAbove(_path); // Both forms of the key read the same, so no error here matters.
+            }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -394,10 +408,6 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                 SecretFileRuntime.CodeOf("InstallationKeyMigrationFailed", exception),
                 $"Unable to replace the legacy installation key file '{_path}' with its canonical raw form.",
                 exception);
-        }
-        finally
-        {
-            DeleteTemporary(temporary);
         }
     }
 
@@ -410,83 +420,6 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                 "InvalidInstallationKey",
                 $"Installation key file '{_path}' is invalid. {reason}",
                 inner);
-
-    private static void DeleteTemporary(string path)
-    {
-        try
-        {
-            File.Delete(path);
-        }
-        // UGG override: UGG3106
-        // Guard: takes a missing folder to mean that there's no temporary file.
-        // From: a key's folder that was removed while the key was written.
-        // Not fixed there: another program removed it.
-        // Proof: PromiseTests.AKeyFolderRemovedDuringAWriteIsReportedAsAFailedWrite
-        // Trace: none; the write itself fails with its own error.
-        catch (DirectoryNotFoundException)
-        {
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            throw new SupprocomSecretsException(
-                "TemporaryFileLeftBehind",
-                $"Delete '{path}' by hand: it holds a key, and it couldn't be removed.",
-                exception);
-        }
-    }
-
-    // With an open file, Linux changes that file, whatever has its name by now.
-    private static void RestrictKeyPermissions(string path, SafeFileHandle? file = null)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            try
-            {
-                using WindowsIdentity identity = WindowsIdentity.GetCurrent();
-                SecurityIdentifier? user = identity.User;
-                if (user is null)
-                    throw new InvalidOperationException("The current Windows identity has no security identifier.");
-
-                var file = new FileInfo(path);
-                var security = new FileSecurity();
-                security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-                security.SetAccessRule(new FileSystemAccessRule(
-                    user,
-                    FileSystemRights.FullControl,
-                    AccessControlType.Allow));
-                file.SetAccessControl(security);
-                return;
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
-            {
-                throw new SupprocomSecretsException(
-                    "InstallationKeyPermissions",
-                    $"Unable to restrict installation key permissions for '{path}'.",
-                    exception);
-            }
-        }
-
-        if (!OperatingSystem.IsWindows())
-        {
-            try
-            {
-                const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-                if (file is null)
-                    File.SetUnixFileMode(path, owner);
-                else
-                    File.SetUnixFileMode(file, owner);
-            }
-            catch (Exception exception) when (
-                exception is IOException or UnauthorizedAccessException or InvalidOperationException or
-                PlatformNotSupportedException)
-            {
-                throw new SupprocomSecretsException(
-                    "InstallationKeyPermissions",
-                    $"Unable to restrict installation key permissions for '{path}'.",
-                    exception);
-            }
-        }
-    }
 }
 
 internal static class SecretFileProtectionCodec

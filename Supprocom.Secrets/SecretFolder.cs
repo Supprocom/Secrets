@@ -211,6 +211,8 @@ internal sealed class SecretFolder : IDisposable
             return new SecretFile(this, name, path, new FileStream(path, options), status: null);
         }
 
+        if (_handle is null)
+            return null; // There is no such folder, or this account can't get to it.
         int file = OpenAt(name, NoLink | NonBlocking | CloseOnExec); // Reading is 0.
         if (file < 0)
         {

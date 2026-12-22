@@ -25,7 +25,7 @@ internal sealed class InstallationKeys(
 
     // The app may name the old key itself, also through a link or with other capitals. Then it isn't old.
     private bool HasOldKey =>
-        File.Exists(OldPath) && !IsOldPath(options.InstallationKeyPath) && !IsOldPath(StoreKeyPath);
+        SecretFolder.HasFile(OldPath) && !IsOldPath(options.InstallationKeyPath) && !IsOldPath(StoreKeyPath);
 
     /// <summary>The file of the app's key store, when that is this package's own file store.</summary>
     private string? StoreKeyPath => (options.InstallationKeyStore as FileInstallationKeyStore)?.KeyPath;
@@ -215,7 +215,7 @@ internal sealed class InstallationKeys(
     {
         try
         {
-            return File.GetAttributes(path).HasFlag(FileAttributes.Directory)
+            return SecretFolder.AttributesOf(path).HasFlag(FileAttributes.Directory)
                 ? ($"'{path}' is a folder, not a key file.", null) // Docker makes one where a mounted file is missing.
                 : ($"'{path}' holds another key.", null);
         }
@@ -234,7 +234,7 @@ internal sealed class InstallationKeys(
     {
         try
         {
-            return Directory.GetFiles(folder, "*.key");
+            return SecretFolder.Files(folder, "*.key");
         }
         catch (DirectoryNotFoundException)
         {
@@ -530,7 +530,7 @@ internal sealed class InstallationKeys(
         return SecretFileRuntime.CanWriteFolder(folder);
     }
 
-    private static string? OwnKey(string keyId) => KeyFolders().Select(folder => Path.Combine(folder, $"{keyId}.key")).FirstOrDefault(File.Exists);
+    private static string? OwnKey(string keyId) => KeyFolders().Select(folder => Path.Combine(folder, $"{keyId}.key")).FirstOrDefault(SecretFolder.HasFile);
 
     private bool IsInAppFolder(string path) => IsInside(path, environmentDirectory) || IsInside(path, AppContext.BaseDirectory);
 
@@ -593,7 +593,7 @@ internal sealed class InstallationKeys(
             $"The {Variable} variable must hold {FileInstallationKeyStore.KeySize} bytes as Base64.");
     }
 
-    private static bool BelongsToRoot(string path) => OwnerOf(path) == 0;
+    private static bool BelongsToRoot(string path) => SecretFolder.OwnerOfPath(path) == 0;
 
     /// <summary>The user ID that owns a file, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? OwnerOf(string path) => StatusOf(path, StatusFields.Owner)?.Owner;
@@ -608,7 +608,7 @@ internal sealed class InstallationKeys(
         OwnerOf(folder) is { } holder && id != holder ? id : null;
 
     /// <summary>The user ID that owns an open key file. The tests replace it.</summary>
-    internal static Func<SafeFileHandle, uint?> KeyOwnerOf { get; set; } = OwnerOf;
+    internal static Func<SecretFile, uint?> KeyOwnerOf { get; set; } = file => file.Owner;
 
     /// <summary>The user ID that owns a link itself, not what it leads to.</summary>
     internal static uint? LinkOwnerOf(string path) =>
