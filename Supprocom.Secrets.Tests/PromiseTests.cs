@@ -1783,6 +1783,119 @@ public sealed class PromiseTests
         }
     }
 
+    // Whoever can write to the parent folder exchanges the settings folder for a link while a save is running.
+    [Test]
+    public async Task AFileIsWrittenInTheFolderThatIsLockedWhateverItsPathLeadsToByThen()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("Folders are held open on Linux.");
+        Write("Password=" + Secret + "\n");
+        Start();
+        string away = Path.Combine(_root, "moved aside");
+        string elsewhere = Directory.CreateDirectory(Path.Combine(_root, "elsewhere")).FullName;
+        int swapped = 0;
+        Disk.CreatedHook = path =>
+        {
+            if (swapped != 0 || Path.GetDirectoryName(path) != _app)
+                return;
+            swapped++;
+            Directory.Move(_app, away);
+            Directory.CreateSymbolicLink(_app, elsewhere);
+        };
+        try
+        {
+            await new SupprocomSecretFileStore(Options()).SetAsync("Port", "25");
+
+            Assert.That(swapped, Is.EqualTo(1));
+            Assert.That(Directory.EnumerateFileSystemEntries(elsewhere), Is.Empty);
+            Assert.That(File.ReadAllText(Path.Combine(away, ".env")), Does.Contain("Port="));
+        }
+        finally
+        {
+            if (swapped != 0)
+            {
+                Directory.Delete(_app);
+                Directory.Move(away, _app);
+            }
+        }
+    }
+
+    // The app asks its key store between the read and the write, and the link gets another target then.
+    [Test]
+    public async Task TheFileThatWasReadIsTheOneThatIsReplaced()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Making a link needs rights that a Windows account may not have.");
+        string read = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "one")).FullName, ".env");
+        string other = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "two")).FullName, ".env");
+        File.WriteAllText(read, "Password=" + Secret + "\n");
+        File.WriteAllText(other, "Other=made-up\n");
+        File.CreateSymbolicLink(Env, read);
+        var keys = new SwappingKeyStore();
+        var options = Options();
+        options.File.InstallationKeyStore = keys;
+        Start(options);
+        keys.Meanwhile = () =>
+        {
+            File.Delete(Env);
+            File.CreateSymbolicLink(Env, other);
+        };
+
+        await new SupprocomSecretFileStore(options).SetAsync("Port", "25");
+
+        Assert.That(File.ReadAllText(read), Does.Contain("Port="));
+        Assert.That(File.ReadAllText(other), Is.EqualTo("Other=made-up\n"));
+    }
+
+    [TestCase(".env")]
+    [TestCase("key")]
+    public void APipeIsAnErrorAtOnceAndNoEmptyFile(string which)
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("The rule is for Linux.");
+        File.WriteAllText(Path.Combine(_app, ".env.template"), "Password=\n");
+        var options = Options();
+        string pipe = which == "key" ? Path.Combine(_root, "key") : Env;
+        if (which == "key")
+        {
+            Write("Password=" + Secret + "\n");
+            options.File.InstallationKeyPath = pipe;
+        }
+
+        PackageAcceptanceTests.RunProcess("mkfifo", $"\"{pipe}\"", _root, expectedExitCode: 0);
+        Task<string> code = Task.Run(() => Code(() => Start(options)));
+        bool answered = ((IAsyncResult)code).AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(10));
+        if (!answered)
+        {
+            using (new FileStream(pipe, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+            {
+                // Lets a reader that waits for the other end go.
+            }
+        }
+
+        Assert.That(answered, Is.True, "the start waits for the other end of the pipe");
+        Assert.That(code.GetAwaiter().GetResult(), Is.EqualTo(which == "key" ? "InstallationKeyReadFailed" : "EnvFileReadFailed"));
+        PackageAcceptanceTests.RunProcess("test", $"-p \"{pipe}\"", _root, expectedExitCode: 0);
+    }
+
+    [Test]
+    public void ATemporaryFileThatWasNeverCreatedIsNotReportedAsLeftBehind()
+    {
+        OnlyWhereModesStopThisAccount();
+        string closed = Directory.CreateDirectory(Path.Combine(_root, "closed")).FullName;
+        SetMode(closed, UnixFileMode.None);
+        try
+        {
+            var store = new FileInstallationKeyStore(Path.Combine(closed, "app.key"));
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(async () => await store.GetOrCreateKeyAsync())!;
+            Assert.That(exception.Code, Is.EqualTo("InstallationKeyCreationDenied"));
+        }
+        finally
+        {
+            SetMode(closed, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
     [Test]
     public async Task ASaveWaitsForAnotherWriterUpToTheConfiguredTime()
     {
