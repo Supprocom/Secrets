@@ -575,15 +575,13 @@ internal sealed class InstallationKeys(
         if (!item.Exists || item.LinkTarget is null)
             return real;
         FileSystemInfo? target;
-        // UGG override: UGG3106
-        // Why: a link that leads to itself leads nowhere, and whoever opens it gets the error.
         try
         {
             target = item.ResolveLinkTarget(returnFinalTarget: true);
         }
         catch (IOException)
         {
-            return real;
+            return real; // A link that leads to itself leads nowhere. Whoever opens it gets the error.
         }
 
         return target is null ? real : RealPath(target.FullName);
