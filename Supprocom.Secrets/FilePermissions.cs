@@ -32,20 +32,45 @@ internal sealed class FilePermissionSnapshot
         _group = group;
     }
 
+    /// <summary>
+    /// A file's bytes and its rights, taken from one open handle. The new file gets the rights of what was read, not
+    /// those of whatever has the name by the time it is written.
+    /// </summary>
+    public static async Task<(byte[] Content, FilePermissionSnapshot Rights)> ReadAsync(string path, CancellationToken cancellationToken)
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.Open,
+            Access = FileAccess.Read,
+            Share = FileShare.Read,
+            Options = FileOptions.Asynchronous | FileOptions.SequentialScan
+        };
+        await using var file = new FileStream(path, options);
+        FilePermissionSnapshot rights = OperatingSystem.IsWindows()
+            ? FromRules(file.GetAccessControl())
+            : new FilePermissionSnapshot(
+                File.GetUnixFileMode(file.SafeFileHandle), InstallationKeys.OwnerOf(file.SafeFileHandle), InstallationKeys.GroupOf(file.SafeFileHandle));
+        using var content = new MemoryStream();
+        await file.CopyToAsync(content, cancellationToken).ConfigureAwait(false);
+        return (content.ToArray(), rights);
+    }
+
+    private static FilePermissionSnapshot FromRules(FileSecurity security)
+    {
+        var rules = security
+            .GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier))
+            .Cast<FileSystemAccessRule>()
+            .ToArray();
+        return new FilePermissionSnapshot(rules, security.AreAccessRulesProtected);
+    }
+
     public static FilePermissionSnapshot? Capture(string path)
     {
         if (!File.Exists(path))
             return null;
 
         if (OperatingSystem.IsWindows())
-        {
-            FileSecurity security = new FileInfo(path).GetAccessControl(AccessControlSections.Access);
-            var rules = security
-                .GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier))
-                .Cast<FileSystemAccessRule>()
-                .ToArray();
-            return new FilePermissionSnapshot(rules, security.AreAccessRulesProtected);
-        }
+            return FromRules(new FileInfo(path).GetAccessControl(AccessControlSections.Access));
 
         return new FilePermissionSnapshot(File.GetUnixFileMode(path), InstallationKeys.OwnerOf(path), InstallationKeys.GroupOf(path));
     }

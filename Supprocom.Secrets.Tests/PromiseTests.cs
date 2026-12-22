@@ -1542,6 +1542,47 @@ public sealed class PromiseTests
         Assert.That(ModeOf(target), Is.EqualTo((UnixFileMode)0b110_000_000));
     }
 
+    // Whoever can write to the folder, but can't read the file, puts an open file of their own at its name between the
+    // read and the write. The app asks its key store in between.
+    [Test]
+    public async Task APlainFileGetsTheRightsOfTheFileThatWasReadNotOfAnotherPutThereMeanwhile()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Unix file modes.");
+        var keys = new SwappingKeyStore();
+        var options = Options();
+        options.File.InstallationKeyStore = keys;
+        Write("Password=" + Secret + "\n");
+        Start(options);
+        SetMode(Env, (UnixFileMode)0b110_000_000);
+        keys.Meanwhile = () =>
+        {
+            File.Move(Env, Path.Combine(_root, "moved aside"));
+            File.WriteAllText(Env, "");
+            SetMode(Env, (UnixFileMode)0b110_110_110);
+        };
+
+        await new SupprocomSecretFileStore(options).UnprotectAsync();
+
+        Assert.That(File.ReadAllText(Env), Does.Contain(Secret));
+        Assert.That(ModeOf(Env), Is.EqualTo((UnixFileMode)0b110_000_000));
+    }
+
+    private sealed class SwappingKeyStore : IInstallationKeyStore
+    {
+        public Action? Meanwhile { get; set; }
+
+        public Task<byte[]> GetOrCreateKeyAsync(CancellationToken cancellationToken = default) => ReadExistingKeyAsync(cancellationToken);
+
+        public Task<byte[]> ReadExistingKeyAsync(CancellationToken cancellationToken = default)
+        {
+            Action? action = Meanwhile;
+            Meanwhile = null;
+            action?.Invoke();
+            return Task.FromResult<byte[]>([.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
+        }
+    }
+
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
     private SupprocomSecretsOptions WithRecovery(SupprocomSecretsOptions options)
     {

@@ -203,12 +203,13 @@ internal sealed class SecretFileRuntime
         ValidateDocumentSemantics(SecretDocumentParser.Parse(document, ActivePath));
         CreateDirectory();
         using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
-        byte[] current = File.Exists(ActivePath)
-            ? await ReadFileAsync(FollowLink(ActivePath), "EnvFileReadFailed", cancellationToken).ConfigureAwait(false)
-            : [];
+        byte[] current = [];
+        FilePermissionSnapshot? rights = null;
+        if (File.Exists(ActivePath))
+            (current, rights) = await ReadWithRightsAsync(FollowLink(ActivePath), "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
         string? keyId = KeyIdOf(current);
         bool protect = Protects(keyId is not null || SecretFileProtectionCodec.IsEnvelope(current));
-        await SaveAsync(ActivePath, document, OpenedFile.Missing(ActivePath, protect) with { KeyId = keyId }, cancellationToken).ConfigureAwait(false);
+        await SaveAsync(ActivePath, document, OpenedFile.Missing(ActivePath, protect) with { KeyId = keyId, Rights = rights }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<SecretFileProtectionState> GetStateAsync(CancellationToken cancellationToken)
@@ -240,7 +241,8 @@ internal sealed class SecretFileRuntime
                 $"Cannot unprotect active file '{ActivePath}' because it does not exist.");
         }
 
-        byte[] content = await ReadFileAsync(FollowLink(ActivePath), "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false);
+        (byte[] content, FilePermissionSnapshot rights) =
+            await ReadWithRightsAsync(FollowLink(ActivePath), "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false);
         if (Classify(content, ActivePath) == SecretFileProtectionState.Plaintext && KeyIdOf(content) is null)
         {
             throw new SupprocomSecretsException(
@@ -254,6 +256,7 @@ internal sealed class SecretFileRuntime
         await InstallAsync(
                 ActivePath,
                 Encoding.UTF8.GetBytes(text),
+                rights,
                 keep: null,
                 UnprotectBeforeInstallHook,
                 "ProtectionUnprotectWriteFailed",
@@ -701,15 +704,18 @@ internal sealed class SecretFileRuntime
         if (!info.Exists || info.Length == 0)
         {
             RefuseFolder(path);
+            // An empty file that is there keeps its rights.
+            FilePermissionSnapshot? empty = Guard("EnvFileReadFailed", path, () => FilePermissionSnapshot.Capture(FollowLink(path)));
             return File.Exists(templatePath)
-                ? new OpenedFile(await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false), Protects(false), true, NeedsSaving: true)
-                : OpenedFile.Missing(path, Protects(false)) with { Exists = info.Exists };
+                ? new OpenedFile(await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false), Protects(false), true, NeedsSaving: true) { Rights = empty }
+                : OpenedFile.Missing(path, Protects(false)) with { Exists = info.Exists, Rights = empty };
         }
 
-        byte[] content = await ReadFileAsync(FollowLink(path), "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
+        (byte[] content, FilePermissionSnapshot rights) =
+            await ReadWithRightsAsync(FollowLink(path), "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
         try
         {
-            return await OpenAsync(content, path, cancellationToken).ConfigureAwait(false);
+            return await OpenAsync(content, path, cancellationToken).ConfigureAwait(false) with { Rights = rights };
         }
         catch (SupprocomSecretsException exception) when (
             recover && _fileOptions.Recovery == SecretFileRecovery.QuarantineAndRestoreTemplate &&
@@ -735,6 +741,7 @@ internal sealed class SecretFileRuntime
             ParsedSecretDocument template = await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false);
             return new OpenedFile(template, Protects(false), true, NeedsSaving: true)
             {
+                Rights = rights,
                 Keep = new KeptOriginal(content, ".unreadable-", "RecoveryQuarantineFailed", new SupprocomSecretsNotice(
                     "FileReset", $"{exception.Message} ALL SETTINGS WERE RESET to the template '{templatePath}'."))
             };
@@ -875,7 +882,7 @@ internal sealed class SecretFileRuntime
                 if (keep is not null && !SecretFileProtectionCodec.IsEnvelope(keep.Content) && Utf8.IsValid(keep.Content))
                     keep = keep with { Content = SecretFileProtectionCodec.Encrypt(keep.Content, key) };
                 bool hasOtherName = previous.WasPlain && InstallationKeys.NameCountOf(FollowLink(path)) > 1;
-                await InstallAsync(path, Encoding.UTF8.GetBytes(text), keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
+                await InstallAsync(path, Encoding.UTF8.GetBytes(text), previous.Rights, keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
                 if (hasOtherName)
                 {
                     _options.Notify(new SupprocomSecretsNotice(
@@ -894,7 +901,7 @@ internal sealed class SecretFileRuntime
                 await EncryptKeptCopiesAsync(key, cancellationToken).ConfigureAwait(false);
                 await _keys.RetireOldKeyAsync(
                     key,
-                    (other, content) => InstallAsync(other, content, null, null, "EnvFileWriteFailed", cancellationToken),
+                    (other, content, rights) => InstallAsync(other, content, rights, null, null, "EnvFileWriteFailed", cancellationToken),
                     cancellationToken).ConfigureAwait(false);
                 return;
             }
@@ -904,7 +911,7 @@ internal sealed class SecretFileRuntime
             }
         }
 
-        await InstallAsync(path, Encoding.UTF8.GetBytes(text), keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
+        await InstallAsync(path, Encoding.UTF8.GetBytes(text), previous.Rights, keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
         if (!previous.IsProtected && previous.KeyId is not null)
         {
             _options.Notify(new SupprocomSecretsNotice(
@@ -944,10 +951,12 @@ internal sealed class SecretFileRuntime
         {
             if (new FileInfo(path).LinkTarget is not null)
                 continue;
-            byte[] content = await ReadFileAsync(path, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
+            (byte[] content, FilePermissionSnapshot rights) =
+                await ReadWithRightsAsync(path, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
             if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content) || !Utf8.IsValid(content))
                 continue;
-            await InstallAsync(path, SecretFileProtectionCodec.Encrypt(content, key), null, null, "EnvFileWriteFailed", cancellationToken, ownerOnly: true)
+            rights.CloseToOthers();
+            await InstallAsync(path, SecretFileProtectionCodec.Encrypt(content, key), rights, null, null, "EnvFileWriteFailed", cancellationToken, replaceLink: true)
                 .ConfigureAwait(false);
             _options.Notify(new SupprocomSecretsNotice(
                 "KeptCopyEncrypted", $"'{path}' held settings in plain text and is encrypted now. ReadKeptCopyAsync reads it."));
@@ -982,21 +991,20 @@ internal sealed class SecretFileRuntime
             : DecodeText(content, path, "InvalidDocumentEncoding");
     }
 
+    // The rights are those of the file that was read; null for a new file, which is the owner's alone.
     private async Task InstallAsync(
         string path,
         byte[] content,
+        FilePermissionSnapshot? permissions,
         KeptOriginal? keep,
         Func<CancellationToken, Task>? beforeInstall,
         string failureCode,
         CancellationToken cancellationToken,
-        bool ownerOnly = false)
+        bool replaceLink = false)
     {
         string? keptAt = keep is null ? null : CreateUniqueSibling(path, keep.Prefix);
-        if (!ownerOnly) // A kept copy that has just become a link is replaced, not followed.
+        if (!replaceLink) // A kept copy that has just become a link is replaced, not followed.
             path = FollowLink(path);
-        FilePermissionSnapshot? permissions = Guard(failureCode, path, () => FilePermissionSnapshot.Capture(path));
-        if (ownerOnly)
-            permissions?.CloseToOthers();
         SupprocomSecretsException? unflushed = await WriteBesideAsync(path, content, permissions, failureCode, async () =>
         {
             if (keep is not null)
@@ -1128,6 +1136,20 @@ internal sealed class SecretFileRuntime
         try
         {
             return await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SupprocomSecretsException(
+                CodeOf(failureCode, exception), $"Unable to read '{path}' ({exception.GetType().Name}).", exception);
+        }
+    }
+
+    private static async Task<(byte[] Content, FilePermissionSnapshot Rights)> ReadWithRightsAsync(
+        string path, string failureCode, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await FilePermissionSnapshot.ReadAsync(path, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -1349,6 +1371,9 @@ internal sealed class SecretFileRuntime
             new Dictionary<(string Name, string Value), string>();
 
         public string? KeyId { get; init; }
+
+        /// <summary>The rights of the file that was read; <see langword="null"/> when there was none.</summary>
+        public FilePermissionSnapshot? Rights { get; init; }
 
         public KeptOriginal? Keep { get; init; }
 

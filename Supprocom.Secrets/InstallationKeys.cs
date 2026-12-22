@@ -318,7 +318,7 @@ internal sealed class InstallationKeys(
     /// </summary>
     public async Task RetireOldKeyAsync(
         byte[] key,
-        Func<string, byte[], Task> replace,
+        Func<string, byte[], FilePermissionSnapshot, Task> replace,
         CancellationToken cancellationToken)
     {
         if (!MustRetireOldKey)
@@ -335,9 +335,10 @@ internal sealed class InstallationKeys(
                 if (path == OldPath || Path.GetFileName(path) == FileLock.Name)
                     continue;
                 byte[] content;
+                FilePermissionSnapshot rights;
                 try
                 {
-                    content = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+                    (content, rights) = await FilePermissionSnapshot.ReadAsync(path, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception exception) when (own is not null && exception is IOException or UnauthorizedAccessException)
                 {
@@ -345,7 +346,7 @@ internal sealed class InstallationKeys(
                 }
 
                 if (EncryptAgain(path, content, old, key) is { } changed)
-                    await replace(path, changed).ConfigureAwait(false);
+                    await replace(path, changed, rights).ConfigureAwait(false);
             }
 
             File.Delete(OldPath);
@@ -540,6 +541,9 @@ internal sealed class InstallationKeys(
 
     /// <summary>The group ID of a file, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? GroupOf(string path) => FileFact(path, wanted: 0x10, offset: 24);
+
+    /// <summary>The user ID that owns an open file, or <see langword="null"/> when that can't be found out.</summary>
+    internal static uint? OwnerOf(SafeFileHandle file) => Fact(result => StatxOpen(file, "", EmptyPath, 0x8, result), offset: 20);
 
     /// <summary>The group ID of an open file, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? GroupOf(SafeFileHandle file) => Fact(result => StatxOpen(file, "", EmptyPath, 0x10, result), offset: 24);
