@@ -430,14 +430,14 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                 if (user is null)
                     throw new InvalidOperationException("The current Windows identity has no security identifier.");
 
-                var file = new FileInfo(path);
+                var info = new FileInfo(path);
                 var security = new FileSecurity();
                 security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
                 security.SetAccessRule(new FileSystemAccessRule(
                     user,
                     FileSystemRights.FullControl,
                     AccessControlType.Allow));
-                file.SetAccessControl(security);
+                info.SetAccessControl(security);
                 return;
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
