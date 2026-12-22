@@ -3079,9 +3079,10 @@ public sealed class PromiseTests
 
     [TestCase("Users may read", true)]
     [TestCase("only Users may read", true)]
+    [TestCase("only Users may read and write", true)]
     [TestCase("only this account may read", false)]
     [TestCase("Users may read, and are denied", false)]
-    public void OnWindowsAPlainFileThatEveryAccountCanReadIsNamed(string rules, bool named)
+    public async Task OnWindowsAPlainFileThatEveryAccountCanReadIsNamed(string rules, bool named)
     {
         if (!OperatingSystem.IsWindows() || NativeLibrary.TryGetExport(NativeLibrary.Load("ntdll.dll"), "wine_get_version", out _))
             Assert.Ignore("Windows keeps the access rules of a file; Wine doesn't.");
@@ -3089,10 +3090,11 @@ public sealed class PromiseTests
         var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
         var security = new FileSecurity();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        if (rules != "only Users may read")
+        bool write = rules.EndsWith("write", StringComparison.Ordinal);
+        if (!rules.StartsWith("only Users", StringComparison.Ordinal))
             security.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl, AccessControlType.Allow));
         if (rules.Contains("Users", StringComparison.Ordinal))
-            security.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.Read, AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(users, write ? FileSystemRights.Modify : FileSystemRights.Read, AccessControlType.Allow));
         if (rules.EndsWith("denied", StringComparison.Ordinal))
             security.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.ReadData, AccessControlType.Deny));
         new FileInfo(Env).SetAccessControl(security);
@@ -3122,6 +3124,10 @@ public sealed class PromiseTests
             new FileInfo(Env).GetAccessControl().GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
                 .Cast<FileSystemAccessRule>().Select(rule => rule.IdentityReference),
             Does.Not.Contain(users));
+        if (!write)
+            return;
+        await new SupprocomSecretFileStore(options).SetAsync("Mail:Port", "26");
+        Assert.That(Start(options)["Mail:Port"], Is.EqualTo("26"));
     }
 
     private string Env => Path.Combine(_app, ".env");

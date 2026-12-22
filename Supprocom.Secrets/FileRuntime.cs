@@ -605,13 +605,15 @@ internal sealed class SecretFileRuntime
             string close;
             if (OperatingSystem.IsWindows())
             {
-                IReadOnlyList<(string Name, string Sid)> groups = SecretFolder.GroupsThatCanRead(real);
+                IReadOnlyList<(string Name, string Sid, bool CanWrite)> groups = SecretFolder.GroupsThatCanRead(real);
                 if (groups.Count == 0 || !isPlain(real))
                     return;
                 who = $"Every account in {string.Join(" or ", groups.Select(group => $"'{group.Name}'"))}";
-                // The account that runs the app may read only through one of these groups, so it gets a right of its own.
+                // The account that runs the app may have its access only through one of these groups, so it gets the same
+                // access of its own: M to change the file, or R to read it.
                 using WindowsIdentity account = WindowsIdentity.GetCurrent();
-                close = $"icacls \"{path}\" /inheritance:d /grant *{account.User}:R /remove:g {string.Join(" ", groups.Select(group => "*" + group.Sid))}";
+                string access = groups.Any(group => group.CanWrite) ? "M" : "R";
+                close = $"icacls \"{path}\" /inheritance:d /grant *{account.User}:{access} /remove:g {string.Join(" ", groups.Select(group => "*" + group.Sid))}";
             }
             else
             {
