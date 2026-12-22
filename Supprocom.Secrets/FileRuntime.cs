@@ -297,6 +297,7 @@ internal sealed class SecretFileRuntime
         string name = NormalizeMutationKey(key);
         return ChangeAsync(
             document => SecretDocumentEditor.Set(document.RawText, ActivePath, name, value),
+            value is null ? name : null,
             cancellationToken);
     }
 
@@ -324,11 +325,12 @@ internal sealed class SecretFileRuntime
                         .Select(item => new KeyValuePair<string, string?>(item.Key, item.Value)));
                 return SecretDocumentEditor.Apply(document.RawText, ActivePath, changes);
             },
+            named: null,
             cancellationToken);
     }
 
     /// <summary>Opens the active file, changes its text and saves it once, so a failure leaves the file untouched.</summary>
-    private async Task ChangeAsync(Func<ParsedSecretDocument, string> change, CancellationToken cancellationToken)
+    private async Task ChangeAsync(Func<ParsedSecretDocument, string> change, string? named, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidatePaths();
@@ -337,7 +339,8 @@ internal sealed class SecretFileRuntime
         OpenedFile file = await OpenOrTemplateAsync(held, ActivePath, _fileOptions.TemplateName, recover: false, cancellationToken).ConfigureAwait(false);
         string changed = change(file.Document);
         cancellationToken.ThrowIfCancellationRequested();
-        await RefuseProviderKeysAsync(file.Document, SecretDocumentParser.Parse(changed, ActivePath), cancellationToken).ConfigureAwait(false);
+        ParsedSecretDocument after = SecretDocumentParser.Parse(changed, ActivePath);
+        await RefuseProviderKeysAsync(file.Document.SourceDirective, Saved(file.Document.Values, after, named), cancellationToken).ConfigureAwait(false);
         await SaveAsync(held, ActivePath, changed, file, cancellationToken).ConfigureAwait(false);
         WarnIfSavedWithoutLock(held, ActivePath);
     }
@@ -615,19 +618,27 @@ internal sealed class SecretFileRuntime
         return folder.CanCreateFile();
     }
 
-    /// <summary>
-    /// A setting that the provider has too would never be used, so saving it here is refused. The names come from the
-    /// app's own start, or from the provider when the configuration wasn't loaded with these options.
-    /// </summary>
-    private async Task RefuseProviderKeysAsync(ParsedSecretDocument before, ParsedSecretDocument after, CancellationToken cancellationToken)
+    /// <summary>The settings that are new or changed, and the one that the caller names to be deleted.</summary>
+    private static List<string> Saved(IReadOnlyDictionary<string, string> before, ParsedSecretDocument after, string? named)
     {
-        string[] saved =
+        List<string> saved =
         [
             .. after.Values
-                .Where(item => !before.Values.TryGetValue(item.Key, out string? old) || old != item.Value)
+                .Where(item => !before.TryGetValue(item.Key, out string? old) || old != item.Value)
                 .Select(item => item.Key)
         ];
-        if (saved.Length == 0 || ProviderRuntime.SelectSource(_options, before.SourceDirective) is not { } source)
+        if (named is not null)
+            saved.Add(named);
+        return saved;
+    }
+
+    /// <summary>
+    /// A setting that the provider has too would never be used, so saving or deleting it here is refused. The names come
+    /// from the app's own start, or from the provider when the configuration wasn't loaded with these options.
+    /// </summary>
+    private async Task RefuseProviderKeysAsync(string? fromFile, List<string> saved, CancellationToken cancellationToken)
+    {
+        if (saved.Count == 0 || ProviderRuntime.SelectSource(_options, fromFile) is not { } source)
             return;
 
         IReadOnlySet<string> provided = _options.ProviderKeys ??

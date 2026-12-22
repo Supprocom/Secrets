@@ -2799,6 +2799,35 @@ public sealed class PromiseTests
         Assert.That(await new SupprocomSecretFileStore(Options()).ReadKeptCopyAsync(kept), Is.EqualTo(damaged));
     }
 
+    // 6. After a save that succeeded, a restart gives the saved value; otherwise nothing is saved and the app gets an error.
+
+    [Test]
+    public async Task ASettingThatTheStoreHasCannotBeDeleted()
+    {
+        Write("SUPPROCOM_SECRET_SOURCE=test-store://vault\nMail__Port=25\n");
+        var options = Options();
+        Start(options);
+        var store = new SupprocomSecretFileStore(options);
+        var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.DeleteAsync("Db:Password"))!;
+        Assert.That(refused.Code, Is.EqualTo("KeyComesFromProvider"), "also without a line in the file");
+
+        Write("SUPPROCOM_SECRET_SOURCE=test-store://vault\nDb__Password=old\nMail__Port=25\n");
+        string before = File.ReadAllText(Env);
+        refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => new SupprocomSecretFileStore(Options()).DeleteAsync("db__password"))!;
+        Assert.That(refused.Code, Is.EqualTo("KeyComesFromProvider"));
+        Assert.That(File.ReadAllText(Env), Is.EqualTo(before));
+
+        await store.DeleteAsync("Mail:Port");
+        Assert.That(Start()["Mail:Port"], Is.Null);
+
+        // A person tidies up what the notice names.
+        await store.UpdateDocumentAsync(settings => [.. settings.Where(item => item.Key != "Db:Password")]);
+        Assert.That(await store.ReadDocumentAsync(), Does.Not.Contain("Db__Password"));
+        Write("SUPPROCOM_SECRET_SOURCE=test-store://vault\nDb__Password=old\n");
+        await store.ReplaceDocumentAsync("SUPPROCOM_SECRET_SOURCE=test-store://vault\n");
+        Assert.That(await store.ReadDocumentAsync(), Does.Not.Contain("Db__Password"));
+    }
+
     private string Env => Path.Combine(_app, ".env");
 
     private string OldKey => Path.Combine(_app, ".installation.key");
