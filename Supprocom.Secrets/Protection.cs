@@ -118,8 +118,9 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
     }
 
     /// <summary>
-    /// Writes a complete key file and moves it into place; false when another process was first. It returns when the disk has
-    /// the key under its name, so no value is ever encrypted with a key that a power failure could take away.
+    /// Writes a complete key file and puts it in place; false when another process was first, and then its key stays. It
+    /// returns when the disk has the key under its name, so no value is ever encrypted with a key that a power failure
+    /// could take away. Without hard links, two processes can still both be first: see <see cref="Disk.MoveIfFree"/>.
     /// </summary>
     private static async Task<bool> InstallAsync(string path, byte[] key, CancellationToken cancellationToken)
     {
@@ -129,15 +130,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         {
             string highest = CreatePrivateDirectory(directory);
             await WriteKeyAsync(temporary, key, cancellationToken).ConfigureAwait(false);
-            bool first = true;
-            try
-            {
-                Disk.Move(temporary, path, overwrite: false);
-            }
-            catch (IOException) when (File.Exists(temporary) && File.Exists(path))
-            {
-                first = false;
-            }
+            bool first = Disk.MoveIfFree(temporary, path);
 
             if (first)
             {

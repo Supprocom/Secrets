@@ -36,6 +36,7 @@ public sealed class PromiseTests
         Disk.FlushedHook = null;
         Disk.ErrorHook = null;
         Disk.SyncedHook = null;
+        Disk.BeforeNewNameHook = null;
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(_app, (UnixFileMode)0b111_111_101);
         Directory.Delete(_root, recursive: true);
@@ -1016,6 +1017,72 @@ public sealed class PromiseTests
         Disk.SyncedHook = () => synced++;
         Disk.FlushNew("/proc");
         Assert.That(synced, Is.EqualTo(1));
+    }
+
+    // The gap inside .NET's own move, between its look and its rename, can't be reached from in here. The order
+    // forced from outside (a process stopped at the system call) covers that.
+    [Test]
+    public void TheSecondToMakeAKeyUsesTheOneThatIsThere()
+    {
+        string folder = Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName;
+        string key = Path.Combine(folder, "app.key");
+        // The other app names the same file in another way, as another process has its own way to it.
+        string otherName;
+        if (OperatingSystem.IsWindows())
+        {
+            otherName = @"\\?\" + key;
+        }
+        else
+        {
+            Directory.CreateSymbolicLink(Path.Combine(_root, "other-name"), folder);
+            otherName = Path.Combine(_root, "other-name", "app.key");
+        }
+
+        string otherApp = Directory.CreateDirectory(Path.Combine(_root, "other-app")).FullName;
+        File.WriteAllText(Path.Combine(otherApp, ".env"), "Password=" + Secret + "\n");
+        Write("Password=" + Secret + "\n");
+        SupprocomSecretsOptions For(string app, string path)
+        {
+            var options = Options();
+            options.File.Directory = app;
+            options.File.InstallationKeyPath = path;
+            return options;
+        }
+
+        byte[]? theirs = null;
+        // The first start has found no key and has written its own; the other one's whole first start runs now.
+        Disk.BeforeNewNameHook = _ =>
+        {
+            Disk.BeforeNewNameHook = null;
+            Assert.That(Start(For(otherApp, otherName))["Password"], Is.EqualTo(Secret));
+            theirs = File.ReadAllBytes(key);
+        };
+        Assert.That(Start(For(_app, key))["Password"], Is.EqualTo(Secret));
+
+        Assert.That(File.ReadAllBytes(key), Is.EqualTo(theirs), "the key was replaced");
+        string id = EnvValueCipher.KeyId(theirs!);
+        Assert.That(File.ReadAllText(Env), Does.Contain($"encrypted:v1:{id}:"));
+        Assert.That(File.ReadAllText(Path.Combine(otherApp, ".env")), Does.Contain($"encrypted:v1:{id}:"));
+        Assert.That(Directory.GetFiles(folder), Is.EqualTo(new[] { key }));
+        foreach (string app in new[] { _app, otherApp })
+            Assert.That(Start(For(app, key))["Password"], Is.EqualTo(Secret));
+    }
+
+    [Test]
+    public void ANewFileGoesOnlyWhereTheNameIsFree()
+    {
+        string source = Path.Combine(_root, "new"), target = Path.Combine(_root, "name");
+        File.WriteAllText(source, "second");
+        File.WriteAllText(target, "first");
+        Assert.That(Disk.MoveIfFree(source, target), Is.False);
+        Assert.That(File.ReadAllText(target), Is.EqualTo("first"));
+        Assert.That(File.ReadAllText(source), Is.EqualTo("second"));
+        File.Delete(target);
+        Assert.That(Disk.MoveIfFree(source, target), Is.True);
+        Assert.That(File.ReadAllText(target), Is.EqualTo("second"));
+        Assert.That(File.Exists(source), Is.False);
+        if (OperatingSystem.IsLinux())
+            Assert.That(InstallationKeys.NameCountOf(target), Is.EqualTo(1));
     }
 
     [TestCase("InstallationKeyPath in a folder without access")]

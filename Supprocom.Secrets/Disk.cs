@@ -18,6 +18,9 @@ internal static class Disk
     /// <summary>Lets a test see that everything was written to the disk at once.</summary>
     internal static Action? SyncedHook { get; set; }
 
+    /// <summary>Lets a test act right before a new file is put in place, when the name was free a moment ago.</summary>
+    internal static Action<string>? BeforeNewNameHook { get; set; }
+
     private const int IoError = 5; // The one number that means the disk reported an error.
     private const int ReadOnlyFileSystem = 30;
 
@@ -44,6 +47,48 @@ internal static class Disk
         }
 
         FlushedHook?.Invoke(Path.GetDirectoryName(target)!);
+    }
+
+    /// <summary>
+    /// Moves a new file to a name only if nothing has that name, and says whether it did. On Linux, File.Move only looks
+    /// first and then renames, so of two processes both could be first, and one would replace the other's file. A hard
+    /// link can't replace anything.
+    /// </summary>
+    public static bool MoveIfFree(string source, string target)
+    {
+        BeforeNewNameHook?.Invoke(target);
+        if (OperatingSystem.IsLinux())
+        {
+            if (Link(source, target) == 0)
+            {
+                File.Delete(source); // Before the folder is flushed, so that the disk gets one name for the file.
+                return true;
+            }
+
+            int error = Marshal.GetLastPInvokeError();
+            const int notPermitted = 1, accessDenied = 13, exists = 17, notImplemented = 38, notSupported = 95;
+            if (error == exists)
+                return false;
+            if (error is not (notPermitted or notImplemented or notSupported))
+            {
+                var cause = new Win32Exception(error);
+                string message = $"'{target}' couldn't be put in place: {cause.Message}";
+                throw error == accessDenied ? new UnauthorizedAccessException(message, cause) : new IOException(message, cause);
+            }
+
+            // This file system has no hard links, as FAT and some network mounts don't. The move below only looks first
+            // and then renames, so here two processes can still both be first.
+        }
+
+        try
+        {
+            Move(source, target, overwrite: false);
+            return true;
+        }
+        catch (IOException) when (File.Exists(source) && File.Exists(target))
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -141,6 +186,9 @@ internal static class Disk
 
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
     private static extern int FSync(int file);
+
+    [DllImport("libc", EntryPoint = "link", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int Link(string existing, string added);
 
     [DllImport("libc", EntryPoint = "close", SetLastError = true)]
     private static extern int Close(int file);
