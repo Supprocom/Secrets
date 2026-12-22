@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -3073,6 +3074,7 @@ public sealed class PromiseTests
     }
 
     [TestCase("Users may read", true)]
+    [TestCase("only Users may read", true)]
     [TestCase("only this account may read", false)]
     [TestCase("Users may read, and are denied", false)]
     public void OnWindowsAPlainFileThatEveryAccountCanReadIsNamed(string rules, bool named)
@@ -3083,8 +3085,9 @@ public sealed class PromiseTests
         var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
         var security = new FileSecurity();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        security.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl, AccessControlType.Allow));
-        if (rules.StartsWith("Users", StringComparison.Ordinal))
+        if (rules != "only Users may read")
+            security.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl, AccessControlType.Allow));
+        if (rules.Contains("Users", StringComparison.Ordinal))
             security.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.Read, AccessControlType.Allow));
         if (rules.EndsWith("denied", StringComparison.Ordinal))
             security.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.ReadData, AccessControlType.Deny));
@@ -3095,8 +3098,26 @@ public sealed class PromiseTests
         Start(options);
         string[] notices = ReadableByAll(options.Notices);
         Assert.That(notices, Has.Length.EqualTo(named ? 1 : 0));
-        if (named)
-            Assert.That(notices[0], Does.Contain(Env).And.Contain("/inheritance:d /remove:g *S-1-5-32-545").And.Not.Contain(Secret));
+        if (!named)
+            return;
+        Assert.That(notices[0], Does.Contain(Env).And.Not.Contain(Secret));
+
+        // The command from the notice, exactly, closes the file and leaves the app its own access.
+        string command = notices[0][notices[0].IndexOf("icacls ", StringComparison.Ordinal)..];
+        using (Process run = Process.Start(new ProcessStartInfo("cmd", "/c " + command))!)
+        {
+            run.WaitForExit();
+            Assert.That(run.ExitCode, Is.Zero, command);
+        }
+
+        options = Options();
+        options.File.Protection = SecretFileProtection.None;
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(ReadableByAll(options.Notices), Is.Empty);
+        Assert.That(
+            new FileInfo(Env).GetAccessControl().GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>().Select(rule => rule.IdentityReference),
+            Does.Not.Contain(users));
     }
 
     private string Env => Path.Combine(_app, ".env");

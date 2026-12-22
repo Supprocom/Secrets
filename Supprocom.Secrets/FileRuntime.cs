@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Unicode;
 using Microsoft.Extensions.Configuration;
@@ -607,7 +608,9 @@ internal sealed class SecretFileRuntime
                 if (groups.Count == 0 || !isPlain(real))
                     return;
                 who = $"Every account in {string.Join(" or ", groups.Select(group => $"'{group.Name}'"))}";
-                close = $"icacls \"{path}\" /inheritance:d /remove:g {string.Join(" ", groups.Select(group => "*" + group.Sid))}";
+                // The account that runs the app may read only through one of these groups, so it gets a right of its own.
+                using WindowsIdentity account = WindowsIdentity.GetCurrent();
+                close = $"icacls \"{path}\" /inheritance:d /grant *{account.User}:R /remove:g {string.Join(" ", groups.Select(group => "*" + group.Sid))}";
             }
             else
             {
