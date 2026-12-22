@@ -92,13 +92,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
             bool installed = false;
             try
             {
-                await using (FileStream stream = new(
-                                 temporary,
-                                 FileMode.CreateNew,
-                                 FileAccess.Write,
-                                 FileShare.None,
-                                 bufferSize: 4096,
-                                 options: FileOptions.Asynchronous | FileOptions.WriteThrough))
+                await using (FileStream stream = SecretFile.Create(temporary, bufferSize: 4096))
                 {
                     RestrictKeyPermissions(temporary);
                     await stream.WriteAsync(key, cancellationToken).ConfigureAwait(false);
@@ -260,13 +254,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         bool installed = false;
         try
         {
-            await using (FileStream stream = new(
-                             temporary,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 4096,
-                             options: FileOptions.Asynchronous | FileOptions.WriteThrough))
+            await using (FileStream stream = SecretFile.Create(temporary, bufferSize: 4096))
             {
                 RestrictKeyPermissions(temporary);
                 await stream.WriteAsync(key, cancellationToken).ConfigureAwait(false);
@@ -409,26 +397,33 @@ internal static class SecretFileProtectionCodec
     {
         ValidateKey(key);
         byte[] plainBytes = Encoding.UTF8.GetBytes(plaintext);
-        byte[] nonce = RandomNumberGenerator.GetBytes(NonceSize);
-        byte[] cipher = new byte[plainBytes.Length];
-        byte[] tag = new byte[TagSize];
-
         try
         {
-            using var aes = new AesGcm(key, TagSize);
-            aes.Encrypt(nonce, plainBytes, cipher, tag);
-
-            byte[] envelope = new byte[1 + nonce.Length + cipher.Length + tag.Length];
-            envelope[0] = Version;
-            nonce.CopyTo(envelope, 1);
-            cipher.CopyTo(envelope, 1 + nonce.Length);
-            tag.CopyTo(envelope, 1 + nonce.Length + cipher.Length);
-            return envelope;
+            return Encrypt(plainBytes.AsSpan(), key);
         }
         finally
         {
             CryptographicOperations.ZeroMemory(plainBytes);
         }
+    }
+
+    /// <summary>The same format for a file's exact bytes, which needn't be text.</summary>
+    public static byte[] Encrypt(ReadOnlySpan<byte> plainBytes, ReadOnlySpan<byte> key)
+    {
+        ValidateKey(key);
+        byte[] nonce = RandomNumberGenerator.GetBytes(NonceSize);
+        byte[] cipher = new byte[plainBytes.Length];
+        byte[] tag = new byte[TagSize];
+
+        using var aes = new AesGcm(key, TagSize);
+        aes.Encrypt(nonce, plainBytes, cipher, tag);
+
+        byte[] envelope = new byte[1 + nonce.Length + cipher.Length + tag.Length];
+        envelope[0] = Version;
+        nonce.CopyTo(envelope, 1);
+        cipher.CopyTo(envelope, 1 + nonce.Length);
+        tag.CopyTo(envelope, 1 + nonce.Length + cipher.Length);
+        return envelope;
     }
 
     public static string Decrypt(ReadOnlySpan<byte> envelope, ReadOnlySpan<byte> key, string path)

@@ -3,6 +3,7 @@ using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.Unicode;
 
 namespace Supprocom.Secrets;
 
@@ -126,6 +127,9 @@ internal sealed class SecretFileRuntime
         cancellationToken.ThrowIfCancellationRequested();
         ValidateFileNames();
         Directory.CreateDirectory(DirectoryPath);
+        bool protect = _fileOptions.Protection == SecretFileProtection.InstallationBoundAesGcm;
+        if (!protect)
+            CloseKeptCopies();
         DevelopmentSelection? development = SelectDevelopment();
 
         var files = new List<PhysicalFile>();
@@ -153,6 +157,20 @@ internal sealed class SecretFileRuntime
                         cancellationToken)
                     .ConfigureAwait(false));
             }
+        }
+
+        // After the files, so that the key has just proven to be the right one.
+        if (protect)
+        {
+            foreach (string copy in KeptCopies())
+                await EncryptOldCopyAsync(copy, cancellationToken).ConfigureAwait(false);
+        }
+
+        foreach (PhysicalFile file in files)
+        {
+            // The warning says that the file holds settings, so one with a value has to be there.
+            if (file.Document.Values.Values.Concat(file.Document.LocalOptions.Values).Any(value => value.Length != 0))
+                SecretFile.WarnIfEveryoneCanRead(file.Path);
         }
 
         string? source = null;
@@ -683,6 +701,10 @@ internal sealed class SecretFileRuntime
             temporary = null;
             ParsedSecretDocument restored = SecretDocumentParser.Parse(template.RawText, activePath);
             _ = originalBytes;
+            if (_fileOptions.Protection == SecretFileProtection.InstallationBoundAesGcm)
+                await EncryptNewCopyAsync(quarantinePath, cancellationToken).ConfigureAwait(false);
+            else
+                SecretFile.CloseNewCopy(quarantinePath);
             return new PhysicalFile(restored, activePath);
         }
         catch (Exception exception) when (
@@ -846,6 +868,9 @@ internal sealed class SecretFileRuntime
                 cancellationToken,
                 permissions)
             .ConfigureAwait(false);
+        string? leftPlain = _fileOptions.Protection == SecretFileProtection.InstallationBoundAesGcm
+            ? SecretFile.PlainTargetOfLink(path)
+            : null;
         try
         {
             File.Move(temporary, path, overwrite: true);
@@ -854,6 +879,13 @@ internal sealed class SecretFileRuntime
         finally
         {
             DeleteTemporaryFile(temporary);
+        }
+
+        if (leftPlain is not null)
+        {
+            SecretFile.Report(
+                $"Supprocom.Secrets: '{leftPlain}' still holds settings in plain text. '{Path.GetFileName(path)}' was a link " +
+                "to it and is now an encrypted file of its own. Delete it or move it away.");
         }
     }
 
@@ -905,13 +937,7 @@ internal sealed class SecretFileRuntime
         string temporary = Path.Combine(directory, $".supprocom-{Guid.NewGuid():N}.tmp");
         try
         {
-            await using (FileStream stream = new(
-                             temporary,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 81920,
-                             options: FileOptions.Asynchronous | FileOptions.WriteThrough))
+            await using (FileStream stream = SecretFile.Create(temporary, bufferSize: 81920))
             {
                 permissions?.Apply(temporary);
                 await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
@@ -1002,34 +1028,42 @@ internal sealed class SecretFileRuntime
         CancellationToken cancellationToken)
     {
         string sibling = CreateUniqueSibling(activePath, ".pre-supprocom-import-");
-        string temporary = CreateUniqueSibling(activePath, ".pre-supprocom-import-tmp-");
-        FilePermissionSnapshot? permissions = FilePermissionSnapshot.Capture(activePath);
+        // A new file is for this account only. On Windows the copy gets the active file's rules, as before.
+        FilePermissionSnapshot? permissions = OperatingSystem.IsWindows()
+            ? FilePermissionSnapshot.Capture(activePath)
+            : null;
+        byte[] content = originalBytes;
+        if (_fileOptions.Protection == SecretFileProtection.InstallationBoundAesGcm &&
+            !SecretFileProtectionCodec.IsEnvelope(originalBytes))
+        {
+            byte[] key = await GetInstallationKeyAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                content = SecretFileProtectionCodec.Encrypt(originalBytes.AsSpan(), key);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key);
+            }
+        }
+
+        string? temporary = null;
         try
         {
-            await using (FileStream stream = new(
-                             temporary,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 81920,
-                             options: FileOptions.Asynchronous | FileOptions.WriteThrough))
+            temporary = await PreparePayloadFileAsync(activePath, content, permissions, cancellationToken)
+                .ConfigureAwait(false);
+            if (new FileInfo(temporary).Length != content.Length)
             {
-                permissions?.Apply(temporary);
-                await stream.WriteAsync(originalBytes, cancellationToken).ConfigureAwait(false);
-                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-                if (stream.Length != originalBytes.Length)
-                {
-                    throw new SupprocomSecretsException(
-                        "ImportPreservationFailed",
-                        "The preserved import source did not contain the complete original document.");
-                }
+                throw new SupprocomSecretsException(
+                    "ImportPreservationFailed",
+                    "The preserved import source did not contain the complete original document.");
             }
 
             if (ImportPreservationBeforeInstallHook is { } hook)
                 await hook(cancellationToken).ConfigureAwait(false);
 
             File.Move(temporary, sibling);
-            temporary = string.Empty;
+            temporary = null;
         }
         catch (OperationCanceledException)
         {
@@ -1046,6 +1080,142 @@ internal sealed class SecretFileRuntime
                 "ImportPreservationFailed",
                 "Unable to preserve the exact original import document.",
                 exception);
+        }
+        finally
+        {
+            DeleteTemporaryFile(temporary);
+        }
+    }
+
+    // The copies of this and earlier versions that lie beside the files: imported and unreadable originals.
+    private IEnumerable<string> KeptCopies()
+    {
+        try
+        {
+            return Directory.GetFiles(DirectoryPath)
+                .Where(path => Path.GetFileName(path) is { } name &&
+                    (name.StartsWith(".pre-supprocom-", StringComparison.Ordinal) ||
+                     name.StartsWith(".unreadable-", StringComparison.Ordinal)))
+                .ToArray();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            if (_fileOptions.Protection == SecretFileProtection.InstallationBoundAesGcm)
+            {
+                SecretFile.Report(
+                    $"Supprocom.Secrets: '{DirectoryPath}' can't be searched for old copies with settings in plain text " +
+                    $"({exception.GetType().Name}).");
+            }
+
+            return [];
+        }
+    }
+
+    /// <summary>Without protection a kept copy stays plain, but only this account may read it.</summary>
+    private void CloseKeptCopies()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        foreach (string path in KeptCopies())
+        {
+            try
+            {
+                byte[] content = File.ReadAllBytes(path);
+                if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content))
+                    continue;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // It can't be told to be encrypted, so it is closed like a plain one.
+            }
+
+            SecretFile.Close(path);
+        }
+    }
+
+    /// <summary>A copy from before this start: the app started with it so far, so it goes on doing so.</summary>
+    private async Task EncryptOldCopyAsync(string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await EncryptKeptCopyAsync(path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (FileNotFoundException)
+        {
+            // Removed since it was listed, or a link that leads nowhere.
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            SecretFile.ReportNotEncrypted(path, exception.GetType().Name);
+        }
+    }
+
+    /// <summary>The copy that this start makes of an unreadable file: failing to encrypt it is an error.</summary>
+    private async Task EncryptNewCopyAsync(string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await EncryptKeptCopyAsync(path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // A missing permission has another remedy than, say, a full disk, so it has a code of its own.
+            throw new SupprocomSecretsException(
+                exception is UnauthorizedAccessException ? "EnvFileWriteDenied" : "EnvFileWriteFailed",
+                $"Unable to encrypt the kept copy '{path}'.",
+                exception);
+        }
+    }
+
+    /// <summary>
+    /// Encrypts a plain kept copy in the whole-file format, beside it and moved into place. A copy that is a link, or
+    /// that nobody could read again once encrypted, stays as it is and is named.
+    /// </summary>
+    private async Task EncryptKeptCopyAsync(string path, CancellationToken cancellationToken)
+    {
+        bool isLink = new FileInfo(path).LinkTarget is not null;
+        byte[] content = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+        if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content))
+            return;
+
+        // What a link leads to may be any file of this account, so it is never changed.
+        if (isLink)
+        {
+            SecretFile.ReportNotEncrypted(path, "it is a link");
+            return;
+        }
+
+        // Decryption gives text, so other bytes would be lost.
+        if (!Utf8.IsValid(content))
+        {
+            SecretFile.Close(path);
+            SecretFile.ReportNotEncrypted(path, "it isn't UTF-8 text");
+            return;
+        }
+
+        byte[] key = await GetInstallationKeyAsync(cancellationToken).ConfigureAwait(false);
+        byte[] envelope;
+        try
+        {
+            envelope = SecretFileProtectionCodec.Encrypt(content.AsSpan(), key);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(content);
+        }
+
+        // On Windows the copy keeps its rules; elsewhere the encrypted copy is for this account only.
+        FilePermissionSnapshot? permissions = OperatingSystem.IsWindows()
+            ? FilePermissionSnapshot.Capture(path)
+            : null;
+        string temporary = await PreparePayloadFileAsync(path, envelope, permissions, cancellationToken)
+            .ConfigureAwait(false);
+        try
+        {
+            File.Move(temporary, path, overwrite: true);
+            temporary = string.Empty;
         }
         finally
         {

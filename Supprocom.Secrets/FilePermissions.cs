@@ -1,9 +1,214 @@
+using System.Collections.Concurrent;
 using System.Security.AccessControl;
 using System.Security.Principal;
 
 namespace Supprocom.Secrets;
 
 #pragma warning disable CA1416
+/// <summary>Creates files that only this account can read, and keeps plain files from staying open to others unnoticed.</summary>
+internal static class SecretFile
+{
+    private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+    private const UnixFileMode GroupAndOthers =
+        UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+        UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+
+    /// <summary>Called with the path right after a file was created, before its rights can be changed. For tests.</summary>
+    internal static Action<string>? CreatedHook { get; set; }
+
+    /// <summary>Reads a file's rights. Replaced by tests, as no account can make its own files refuse this.</summary>
+    internal static Func<string, UnixFileMode> GetMode { get; set; } =
+        path => OperatingSystem.IsWindows() ? default : File.GetUnixFileMode(path);
+
+    /// <summary>Changes a file's rights. Replaced by tests, as this fails only on another account's file.</summary>
+    internal static Action<string, UnixFileMode> SetMode { get; set; } = (path, mode) =>
+    {
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(path, mode);
+    };
+
+    /// <summary>
+    /// Creates a new file. On Unix it has mode 600 from its first moment; on Windows it takes the rights of its folder.
+    /// </summary>
+    public static FileStream Create(string path, int bufferSize)
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            BufferSize = bufferSize,
+            Options = FileOptions.Asynchronous | FileOptions.WriteThrough
+        };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = OwnerOnly;
+
+        var stream = new FileStream(path, options);
+        CreatedHook?.Invoke(path);
+        return stream;
+    }
+
+    /// <summary>
+    /// Takes all rights of group and others away from a plain file. Warns when that fails and others can read it.
+    /// </summary>
+    public static void Close(string path, UnixFileMode? mode = null)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        try
+        {
+            // What a link leads to may be any file of this account, so its rights are never changed.
+            if (new FileInfo(path).LinkTarget is not null)
+            {
+                WarnIfEveryoneCanRead(path);
+                return;
+            }
+
+            UnixFileMode current = GetMode(path);
+            UnixFileMode wanted = mode ?? current & ~GroupAndOthers;
+            if (wanted != current)
+                SetMode(path, wanted);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            WarnIfEveryoneCanRead(path);
+        }
+    }
+
+    /// <summary>Takes the rights of group and others from a new copy, which had those of the file it was moved from.</summary>
+    public static void CloseNewCopy(string path) => Close(path, OwnerOnly);
+
+    // Each line once in a process, so that an app which reloads often doesn't fill its log.
+    private static readonly ConcurrentDictionary<string, bool> Reported = new(StringComparer.Ordinal);
+
+    /// <summary>Writes a line to standard error, once. It never fails.</summary>
+    public static void Report(string line)
+    {
+        try
+        {
+            if (Reported.TryAdd(line, true))
+                Console.Error.WriteLine(line);
+        }
+        catch (Exception)
+        {
+            // A closed or broken standard error must not stop the start.
+        }
+    }
+
+    public static void ReportNotEncrypted(string path, string reason) => Report(
+        $"Supprocom.Secrets: '{path}' holds settings in plain text and couldn't be encrypted ({reason}). " +
+        "Delete it or move it away.");
+
+    /// <summary>Names a plain file that every account on the machine can read. It never fails.</summary>
+    public static void WarnIfEveryoneCanRead(string path)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        try
+        {
+            if (!EveryoneCanRead(path) || IsEmptyOrEncrypted(path))
+                return;
+
+            string quoted = "'" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+            Report(
+                $"Supprocom.Secrets: Every account on this machine can read '{path}', and it holds settings in plain text. " +
+                $"To close it: chmod o-rwx {quoted}");
+        }
+        catch (Exception)
+        {
+            // A right that can't be read must not stop the start.
+        }
+    }
+
+    /// <summary>Where a link leads, if plain text is there that replacing the link would leave behind.</summary>
+    public static string? PlainTargetOfLink(string path)
+    {
+        if (OperatingSystem.IsWindows())
+            return null;
+
+        try
+        {
+            if (new FileInfo(path).LinkTarget is null)
+                return null;
+
+            string target = RealPath(path);
+            return IsEmptyOrEncrypted(target) ? null : target;
+        }
+        catch (Exception)
+        {
+            // Looking must not stop the start.
+            return null;
+        }
+    }
+
+    private static bool IsEmptyOrEncrypted(string path)
+    {
+        try
+        {
+            byte[] content = File.ReadAllBytes(path);
+            return content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false; // Others can read what this account can't, so it can't be told to be encrypted.
+        }
+    }
+
+    // The file, and every folder on its real path, has to let others in. The group's rights don't count.
+    private static bool EveryoneCanRead(string path)
+    {
+        string real = RealPath(path);
+        if (!GetMode(real).HasFlag(UnixFileMode.OtherRead))
+            return false;
+
+        for (string? folder = Path.GetDirectoryName(real); folder is not null; folder = Path.GetDirectoryName(folder))
+        {
+            if (!GetMode(folder).HasFlag(UnixFileMode.OtherExecute))
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>The path with every link on the way resolved.</summary>
+    internal static string RealPath(string path)
+    {
+        var parts = new LinkedList<string>(Path.GetFullPath(path).Split('/', StringSplitOptions.RemoveEmptyEntries));
+        string real = "/";
+        int links = 0;
+        while (parts.First is { } first)
+        {
+            parts.RemoveFirst();
+            if (first.Value == ".")
+                continue;
+            if (first.Value == "..")
+            {
+                real = Path.GetDirectoryName(real) ?? "/";
+                continue;
+            }
+
+            string next = Path.Combine(real, first.Value);
+            if (new FileInfo(next).LinkTarget is not { } target)
+            {
+                real = next;
+                continue;
+            }
+
+            if (++links > 40)
+                throw new IOException("Too many links.");
+            if (target.StartsWith('/'))
+                real = "/";
+            foreach (string part in target.Split('/', StringSplitOptions.RemoveEmptyEntries).Reverse())
+                parts.AddFirst(part);
+        }
+
+        return real;
+    }
+}
+
 internal sealed class FilePermissionSnapshot
 {
     private readonly FileSystemAccessRule[]? _windowsRules;

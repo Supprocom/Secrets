@@ -28,6 +28,9 @@ internal sealed class ParsedSecretDocument
     public JsonNode? LocalOptionsNode { get; set; }
 
     public string? SourceDirective { get; set; }
+
+    /// <summary>The line of SUPPROCOM_SECRET_SOURCE, for messages that mustn't quote it.</summary>
+    public int? SourceLine { get; set; }
 }
 
 internal static class SecretDocumentParser
@@ -54,6 +57,7 @@ internal static class SecretDocumentParser
         string normalized = NormalizeNewlines(text);
         string[] lines = normalized.Split('\n');
         var result = new ParsedSecretDocument(path, text);
+        var firstLines = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         for (int index = 0; index < lines.Length; index++)
         {
@@ -102,27 +106,30 @@ internal static class SecretDocumentParser
                 if (result.SourceDirective is not null)
                     throw Error(
                         "DuplicateSecretSource",
-                        $"Duplicate SUPPROCOM_SECRET_SOURCE assignment in '{path}' at line {index + 1}.");
+                        $"Duplicate SUPPROCOM_SECRET_SOURCE assignment in '{path}' at line {index + 1}. The first is at line {result.SourceLine}.");
 
-                string source = ParseScalarValue(value, path, index + 1, key);
+                string source = ParseScalarValue(value, path, index + 1, "The quoted value of SUPPROCOM_SECRET_SOURCE");
                 if (source.Length == 0)
                     throw Error(
                         "EmptySecretSource",
                         $"SUPPROCOM_SECRET_SOURCE is empty in '{path}' at line {index + 1}.");
 
                 result.SourceDirective = source;
+                result.SourceLine = index + 1;
                 continue;
             }
 
             string configurationKey = NormalizeConfigurationKey(key);
             if (!result.Values.TryAdd(
                     configurationKey,
-                    ParseScalarValue(value, path, index + 1, key)))
+                    ParseScalarValue(value, path, index + 1, "The quoted value")))
             {
                 throw Error(
                     "DuplicateDotenvKey",
-                    $"Duplicate configuration key '{key}' in '{path}' at line {index + 1}.");
+                    $"Duplicate configuration key in '{path}' at line {index + 1}. The same key is at line {firstLines[configurationKey]}.");
             }
+
+            firstLines.Add(configurationKey, index + 1);
         }
 
         return result;
@@ -359,7 +366,7 @@ internal static class SecretDocumentParser
         }
     }
 
-    private static string ParseScalarValue(string value, string path, int line, string key)
+    private static string ParseScalarValue(string value, string path, int line, string what)
     {
         string trimmed = value.Trim();
         if (!trimmed.StartsWith('"'))
@@ -377,7 +384,7 @@ internal static class SecretDocumentParser
         {
             throw Error(
                 "InvalidQuotedValue",
-                $"Quoted value for '{key}' in '{path}' at line {line} is not a valid JSON string.");
+                $"{what} in '{path}' at line {line} is not a valid JSON string.");
         }
     }
 
@@ -399,7 +406,7 @@ internal static class SecretDocumentParser
             {
                 throw Error(
                     "InvalidDotenvKey",
-                    $"Assignment key '{key}' in '{path}' at line {line} contains an unsupported character.");
+                    $"An assignment key in '{path}' at line {line} contains an unsupported character.");
             }
         }
     }
