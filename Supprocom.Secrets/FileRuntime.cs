@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Unicode;
+using Microsoft.Extensions.Configuration;
 
 namespace Supprocom.Secrets;
 
@@ -200,7 +201,8 @@ internal sealed class SecretFileRuntime
         cancellationToken.ThrowIfCancellationRequested();
         ValidatePaths();
         document = SecretDocumentEditor.Modernize(document, ActivePath, legacy: false);
-        ValidateDocumentSemantics(SecretDocumentParser.Parse(document, ActivePath));
+        ParsedSecretDocument after = SecretDocumentParser.Parse(document, ActivePath);
+        ValidateDocumentSemantics(after);
         CreateDirectory();
         using HeldFiles held = await EnterAsync(cancellationToken).ConfigureAwait(false);
         byte[] current = [];
@@ -209,6 +211,23 @@ internal sealed class SecretFileRuntime
         {
             if (file is not null)
                 (current, rights) = await ReadWithRightsAsync(file, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
+        }
+
+        // The old values are only opened when a variable stands against one of the new ones.
+        if (EnvironmentRefusal(after, after.Values.Keys) is { } conflict)
+        {
+            OpenedFile old;
+            try
+            {
+                old = await OpenAsync(current, ActivePath, cancellationToken).ConfigureAwait(false);
+            }
+            catch (SupprocomSecretsException)
+            {
+                throw conflict; // The old values can't be read, as before a repair, so every setting counts as new.
+            }
+
+            if (EnvironmentRefusal(after, Saved(old.Document.Values, after, named: null)) is { } refusal)
+                throw refusal;
         }
 
         string? keyId = KeyIdOf(current);
@@ -297,7 +316,7 @@ internal sealed class SecretFileRuntime
         string name = NormalizeMutationKey(key);
         return ChangeAsync(
             document => SecretDocumentEditor.Set(document.RawText, ActivePath, name, value),
-            value is null ? name : null,
+            name,
             cancellationToken);
     }
 
@@ -340,7 +359,10 @@ internal sealed class SecretFileRuntime
         string changed = change(file.Document);
         cancellationToken.ThrowIfCancellationRequested();
         ParsedSecretDocument after = SecretDocumentParser.Parse(changed, ActivePath);
-        await RefuseProviderKeysAsync(file.Document.SourceDirective, Saved(file.Document.Values, after, named), cancellationToken).ConfigureAwait(false);
+        List<string> saved = Saved(file.Document.Values, after, named);
+        if (EnvironmentRefusal(after, saved) is { } refusal)
+            throw refusal;
+        await RefuseProviderKeysAsync(file.Document.SourceDirective, saved, cancellationToken).ConfigureAwait(false);
         await SaveAsync(held, ActivePath, changed, file, cancellationToken).ConfigureAwait(false);
         WarnIfSavedWithoutLock(held, ActivePath);
     }
@@ -618,7 +640,9 @@ internal sealed class SecretFileRuntime
         return folder.CanCreateFile();
     }
 
-    /// <summary>The settings that are new or changed, and the one that the caller names to be deleted.</summary>
+    /// <summary>
+    /// The settings that are new or changed, and the one that the caller names to be saved or deleted, changed or not.
+    /// </summary>
     private static List<string> Saved(IReadOnlyDictionary<string, string> before, ParsedSecretDocument after, string? named)
     {
         List<string> saved =
@@ -630,6 +654,28 @@ internal sealed class SecretFileRuntime
         if (named is not null)
             saved.Add(named);
         return saved;
+    }
+
+    /// <summary>
+    /// Why one of these settings can't be saved: a process variable with another value would replace it at the next
+    /// start. <see langword="null"/> when none would.
+    /// </summary>
+    private SupprocomSecretsException? EnvironmentRefusal(ParsedSecretDocument after, IEnumerable<string> keys)
+    {
+        if (_options.FileOverridesProcessEnvironment)
+            return null;
+        Dictionary<string, (string Name, string Value)> variables = SupprocomSecretsConfigurationProvider.ProcessVariables();
+        foreach (string key in keys)
+        {
+            if (after.Values.TryGetValue(key, out string? value) && variables.TryGetValue(key, out var variable) && variable.Value != value)
+            {
+                return new SupprocomSecretsException(
+                    "KeyComesFromEnvironment",
+                    $"The environment variable '{variable.Name}' has another value for '{key}', and the app uses that one. Change or remove the variable.");
+            }
+        }
+
+        return null;
     }
 
     /// <summary>

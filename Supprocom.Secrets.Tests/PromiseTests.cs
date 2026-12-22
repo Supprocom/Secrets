@@ -2828,6 +2828,56 @@ public sealed class PromiseTests
         Assert.That(await store.ReadDocumentAsync(), Does.Not.Contain("Db__Password"));
     }
 
+    [Test]
+    public async Task ASettingThatAnEnvironmentVariableReplacesIsNotSaved()
+    {
+        Write("Db__Password=old\nPort=1\n");
+        Start();
+        Variable("Db__Password", Secret);
+        Variable("Fresh", Secret);
+        var store = new SupprocomSecretFileStore(Options());
+        byte[] before = File.ReadAllBytes(Env);
+        Func<Task>[] saves =
+        [
+            () => store.SetAsync("db:password", "new"),
+            () => store.SetAsync("Db:Password", "old"),
+            () => store.SetAsync("Fresh", "new"),
+            () => store.ReplaceDocumentAsync("Db__Password=new\nPort=1\n"),
+            () => store.UpdateDocumentAsync(settings => [.. settings.Where(item => item.Key == "Port"), new("Db:Password", "new")])
+        ];
+        foreach (Func<Task> save in saves)
+        {
+            var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => save())!;
+            Assert.That(refused.Code, Is.EqualTo("KeyComesFromEnvironment"));
+            Assert.That(refused.Message, Does.Contain("'Db__Password'").Or.Contain("'Fresh'"));
+            Assert.That(refused.Message, Does.Not.Contain(Secret));
+            Assert.That(File.ReadAllBytes(Env), Is.EqualTo(before));
+        }
+
+        // What isn't changed doesn't stand in the way.
+        await store.ReplaceDocumentAsync("Db__Password=old\nPort=2\n");
+        await store.UpdateDocumentAsync(settings => [.. settings.Where(item => item.Key != "Port"), new("Port", "3")]);
+        Assert.That(Start()["Port"], Is.EqualTo("3"));
+
+        await store.SetAsync("Db:Password", Secret);
+        Assert.That(Start()["Db:Password"], Is.EqualTo(Secret));
+
+        var fileWins = Options();
+        fileWins.FileOverridesProcessEnvironment = true;
+        await new SupprocomSecretFileStore(fileWins).SetAsync("Db:Password", "new");
+        Assert.That(Start(fileWins)["Db:Password"], Is.EqualTo("new"));
+
+        await store.DeleteAsync("Db:Password");
+        Assert.That(Start()["Db:Password"], Is.Null);
+
+        // A damaged file is still repaired, as long as no variable stands against what is written.
+        Write("this is not a setting\n");
+        var damaged = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.ReplaceDocumentAsync("Db__Password=new\n"))!;
+        Assert.That(damaged.Code, Is.EqualTo("KeyComesFromEnvironment"));
+        await store.ReplaceDocumentAsync("Port=4\n");
+        Assert.That(Start()["Port"], Is.EqualTo("4"));
+    }
+
     private string Env => Path.Combine(_app, ".env");
 
     private string OldKey => Path.Combine(_app, ".installation.key");

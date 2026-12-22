@@ -171,17 +171,26 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
     }
 
     /// <summary>A process variable replaces a setting of the same name. Other variables aren't copied.</summary>
-    [GuardBoundary]
     private static void ApplyProcessVariables(Dictionary<string, string?> data)
     {
+        foreach ((string key, (_, string value)) in ProcessVariables())
+        {
+            if (data.ContainsKey(key))
+                data[key] = value;
+        }
+    }
+
+    /// <summary>The process variables, by the name of the setting that each one replaces.</summary>
+    [GuardBoundary]
+    internal static Dictionary<string, (string Name, string Value)> ProcessVariables()
+    {
+        var variables = new Dictionary<string, (string Name, string Value)>(StringComparer.OrdinalIgnoreCase);
         foreach (DictionaryEntry item in Environment.GetEnvironmentVariables())
         {
             if (item is { Key: string name, Value: string value })
-            {
-                string key = SecretDocumentParser.NormalizeConfigurationKey(name);
-                if (data.ContainsKey(key))
-                    data[key] = value;
-            }
+                variables[SecretDocumentParser.NormalizeConfigurationKey(name)] = (name, value);
         }
+
+        return variables;
     }
 }
