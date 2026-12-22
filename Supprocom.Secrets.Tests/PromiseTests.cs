@@ -2975,6 +2975,103 @@ public sealed class PromiseTests
         Assert.That(Start()["New"], Is.EqualTo("2"));
     }
 
+    [Test]
+    public async Task InDevelopmentASettingThatTheDevelopmentFileSetsIsNotSaved()
+    {
+        Variable("DOTNET_ENVIRONMENT", "Development");
+        Write("A=base\nB=base\n");
+        string development = Path.Combine(_app, ".dev.env");
+        File.WriteAllText(development + ".template", "A=dev\n");
+        var store = new SupprocomSecretFileStore(Options());
+        Func<Task>[] saves =
+        [
+            () => store.SetAsync("a", "new"),
+            () => store.SetAsync("A", "base"),
+            () => store.DeleteAsync("A"),
+            () => store.UpdateDocumentAsync(settings => [.. settings.Where(item => item.Key != "A"), new("A", "new")])
+        ];
+        foreach (Func<Task> save in saves)
+        {
+            var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => save())!;
+            Assert.That(refused.Code, Is.EqualTo("KeyComesFromDevelopmentFile"));
+            Assert.That(refused.Message, Is.EqualTo(
+                NothingSaved + $"In Development, the app reads '{refused.Message.Split('\'')[1]}' from '{development}'. Change it there."));
+            Assert.That(File.ReadAllText(Env), Is.EqualTo("A=base\nB=base\n"));
+            Assert.That(File.Exists(development), Is.False, "nothing is saved, not even the template");
+        }
+
+        Start();
+        await store.SetAsync("B", "new");
+        await store.SetAsync("C", "new");
+        await store.SetAsync("A", "dev");
+        Assert.That(Start()["A"], Is.EqualTo("dev"));
+        Assert.That(Start()["B"], Is.EqualTo("new"));
+        Assert.That(Assert.ThrowsAsync<SupprocomSecretsException>(() => store.DeleteAsync("A"))!.Code, Is.EqualTo("KeyComesFromDevelopmentFile"));
+        await store.ReplaceDocumentAsync("A=replaced\n");
+
+        // A development file that is the settings file itself hides nothing.
+        var same = Options();
+        same.File.DevelopmentName = ".env";
+        await new SupprocomSecretFileStore(same).SetAsync("A", "new");
+        Assert.That(Start(same)["A"], Is.EqualTo("new"));
+    }
+
+    [Test]
+    public async Task InDevelopmentNothingIsSavedIntoAFileThatIsNotRead()
+    {
+        Variable("DOTNET_ENVIRONMENT", "Development");
+        Write("A=base\n");
+        string development = Path.Combine(_app, ".env.development");
+        File.WriteAllText(development, "B=dev\n");
+        var store = new SupprocomSecretFileStore(Options());
+        Func<Task>[] saves =
+        [
+            () => store.SetAsync("New", "1"),
+            () => store.DeleteAsync("A"),
+            () => store.UpdateDocumentAsync(settings => settings)
+        ];
+        foreach (Func<Task> save in saves)
+        {
+            var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => save())!;
+            Assert.That(refused.Code, Is.EqualTo("KeyComesFromDevelopmentFile"));
+            Assert.That(refused.Message, Is.EqualTo(
+                NothingSaved + $"In Development, the app reads '{development}' instead of '{Env}'. Change it there."));
+            Assert.That(File.ReadAllText(Env), Is.EqualTo("A=base\n"));
+        }
+
+        await store.ReplaceDocumentAsync("A=replaced\n");
+        Assert.That(await store.ReadDocumentAsync(), Does.Contain("replaced"));
+    }
+
+    [Test]
+    public void AStoreThatOnlyTheDevelopmentFileNamesIsKnownToSaves()
+    {
+        Variable("DOTNET_ENVIRONMENT", "Development");
+        Write("Port=1\n");
+        File.WriteAllText(Path.Combine(_app, ".dev.env"), "SUPPROCOM_SECRET_SOURCE=test-store://vault\n");
+        var store = new SupprocomSecretFileStore(Options());
+        foreach (Func<Task> save in new Func<Task>[] { () => store.SetAsync("Db:Password", "x"), () => store.DeleteAsync("Db:Password") })
+        {
+            var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => save())!;
+            Assert.That(refused.Code, Is.EqualTo("KeyComesFromProvider"));
+        }
+
+        Assert.That(File.ReadAllText(Env), Is.EqualTo("Port=1\n"));
+    }
+
+    [Test]
+    public async Task OutsideDevelopmentTheDevelopmentFileStandsInNoWay()
+    {
+        Variable("DOTNET_ENVIRONMENT", "Production");
+        Write("A=base\n");
+        File.WriteAllText(Path.Combine(_app, ".dev.env"), "A=dev\n");
+        var store = new SupprocomSecretFileStore(Options());
+        await store.SetAsync("A", "new");
+        Assert.That(Start()["A"], Is.EqualTo("new"));
+        await store.DeleteAsync("A");
+        Assert.That(Start()["A"], Is.Null);
+    }
+
     [TestCase("Users may read", true)]
     [TestCase("only this account may read", false)]
     [TestCase("Users may read, and are denied", false)]

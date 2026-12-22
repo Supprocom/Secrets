@@ -392,25 +392,72 @@ internal sealed class SecretFileRuntime
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidatePaths();
+        DevelopmentSelection? development = SelectDevelopment();
         CreateDirectory();
         using HeldFiles held = await EnterAsync(cancellationToken).ConfigureAwait(false);
-        OpenedFile file = await OpenOrTemplateAsync(held, ActivePath, _fileOptions.TemplateName, recover: false, cancellationToken).ConfigureAwait(false);
+        OpenedFile file = await OpenOrTemplateAsync(held.Folder, held.Name, held.Settings, ActivePath, _fileOptions.TemplateName, recover: false, cancellationToken)
+            .ConfigureAwait(false);
+        (string Path, ParsedSecretDocument Document)? beside = development is { } selected
+            ? await ReadDevelopmentAsync(selected, held, cancellationToken).ConfigureAwait(false)
+            : null;
+        if (beside is (var unread, _) && development?.Composition == SecretFileComposition.Replace)
+        {
+            throw new SupprocomSecretsException(
+                "KeyComesFromDevelopmentFile", $"In Development, the app reads '{unread}' instead of '{ActivePath}'. Change it there.");
+        }
+
         string changed = change(file.Document);
         cancellationToken.ThrowIfCancellationRequested();
         ParsedSecretDocument after = SecretDocumentParser.Parse(changed, ActivePath);
         List<string> saved = Saved(file.Document.Values, after, named);
         if (EnvironmentRefusal(after, saved) is { } refusal)
             throw refusal;
-        await RefuseProviderKeysAsync(file.Document.SourceDirective, saved, cancellationToken).ConfigureAwait(false);
+        await RefuseProviderKeysAsync(file.Document.SourceDirective ?? beside?.Document.SourceDirective, saved, cancellationToken)
+            .ConfigureAwait(false);
+        if (beside is (var path, var overlay))
+            RefuseDevelopmentKeys(path, overlay, after, saved);
         await SaveAsync(held, ActivePath, changed, file, cancellationToken, inPlace).ConfigureAwait(false);
         WarnIfSavedWithoutLock(held, ActivePath);
+    }
+
+    /// <summary>
+    /// The development file as the start reads it, without saving anything; <see langword="null"/> when it is the settings
+    /// file itself. The settings folder is locked already.
+    /// </summary>
+    private async Task<(string Path, ParsedSecretDocument Document)?> ReadDevelopmentAsync(
+        DevelopmentSelection selected, HeldFiles held, CancellationToken cancellationToken)
+    {
+        string path = Path.Combine(DirectoryPath, selected.Name);
+        (SecretFolder folder, string name) = Locate(path);
+        using (folder)
+        {
+            if (folder.Path == held.Folder.Path && name == held.Name)
+                return null;
+            OpenedFile file = await OpenOrTemplateAsync(folder, name, held.Settings, path, selected.TemplateName, recover: false, cancellationToken)
+                .ConfigureAwait(false);
+            return (path, file.Document);
+        }
+    }
+
+    /// <summary>A setting that the development file sets too, to another value or after being deleted, comes from there.</summary>
+    private static void RefuseDevelopmentKeys(string path, ParsedSecretDocument overlay, ParsedSecretDocument after, List<string> saved)
+    {
+        foreach (string key in saved)
+        {
+            if (overlay.Values.TryGetValue(key, out string? there) && !(after.Values.TryGetValue(key, out string? value) && value == there))
+            {
+                throw new SupprocomSecretsException(
+                    "KeyComesFromDevelopmentFile", $"In Development, the app reads '{key}' from '{path}'. Change it there.");
+            }
+        }
     }
 
     private async Task<OpenedFile> LoadFileAsync(string name, string templateName, bool recover, CancellationToken cancellationToken)
     {
         string path = Path.Combine(DirectoryPath, name);
         using HeldFiles held = await EnterAsync(cancellationToken, path).ConfigureAwait(false);
-        OpenedFile file = await OpenOrTemplateAsync(held, path, templateName, recover, cancellationToken).ConfigureAwait(false);
+        OpenedFile file = await OpenOrTemplateAsync(held.Folder, held.Name, held.Settings, path, templateName, recover, cancellationToken)
+            .ConfigureAwait(false);
         if (file.NeedsSaving || (file.IsProtected && file.Exists && (_keys.MustRetireOldKey || HasPlainKeptCopy(held.Settings))))
         {
             // Asked first, so that a folder that can't be written doesn't get a new key on every start.
@@ -824,18 +871,19 @@ internal sealed class SecretFileRuntime
     }
 
     /// <summary>Reads a file, or its template when it's missing or empty. Nothing is written yet.</summary>
-    private async Task<OpenedFile> OpenOrTemplateAsync(HeldFiles held, string path, string templateName, bool recover, CancellationToken cancellationToken)
+    private async Task<OpenedFile> OpenOrTemplateAsync(
+        SecretFolder folder, string name, SecretFolder settings, string path, string templateName, bool recover, CancellationToken cancellationToken)
     {
         string templatePath = Path.Combine(DirectoryPath, templateName);
         byte[] content;
         FilePermissionSnapshot rights;
         uint? nameCount;
-        using (SecretFile? file = OpenToRead(held.Folder, held.Name, "EnvFileReadFailed"))
+        using (SecretFile? file = OpenToRead(folder, name, "EnvFileReadFailed"))
         {
             if (file is null || file.Length == 0)
             {
                 // An empty file that is there keeps its rights. A link that leads nowhere is there too.
-                bool exists = file is not null || held.Settings.LinkTarget(Path.GetFileName(path)) is not null;
+                bool exists = file is not null || settings.LinkTarget(Path.GetFileName(path)) is not null;
                 FilePermissionSnapshot? empty = file is null ? null : Guard("EnvFileReadFailed", path, () => file.Rights);
                 return SecretFolder.HasFile(templatePath)
                     ? new OpenedFile(await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false), Protects(false), true, NeedsSaving: true) { Rights = empty }
@@ -857,11 +905,11 @@ internal sealed class SecretFileRuntime
             exception.Code is not ("InstallationKeyReadFailed" or "InstallationKeyReadDenied" or "KeyLocationUnavailable" or "KeyLocationInAppFolder"))
         {
             // Recovery never writes through a link: what it leads to may be anybody's file.
-            if (held.Settings.LinkTarget(Path.GetFileName(path)) is not null)
+            if (settings.LinkTarget(Path.GetFileName(path)) is not null)
             {
                 throw new SupprocomSecretsException(
                     "RecoveryRefusedForLink",
-                    $"{exception.Message} '{path}' is a link to '{Path.Combine(held.Folder.Path, held.Name)}', so it wasn't replaced by the template. Repair that file, or remove the link.",
+                    $"{exception.Message} '{path}' is a link to '{Path.Combine(folder.Path, name)}', so it wasn't replaced by the template. Repair that file, or remove the link.",
                     exception);
             }
 
