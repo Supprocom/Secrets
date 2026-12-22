@@ -208,7 +208,10 @@ internal sealed class SecretFileRuntime
         return file.Document.RawText;
     }
 
-    public async Task ReplaceDocumentAsync(string document, CancellationToken cancellationToken)
+    public Task ReplaceDocumentAsync(string document, CancellationToken cancellationToken) =>
+        SavingAsync(inPlace => ReplaceAsync(document, inPlace, cancellationToken));
+
+    private async Task ReplaceAsync(string document, Action inPlace, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(document);
         cancellationToken.ThrowIfCancellationRequested();
@@ -245,7 +248,7 @@ internal sealed class SecretFileRuntime
 
         string? keyId = KeyIdOf(current);
         bool protect = Protects(keyId is not null || SecretFileProtectionCodec.IsEnvelope(current));
-        await SaveAsync(held, ActivePath, document, OpenedFile.Missing(ActivePath, protect) with { KeyId = keyId, Rights = rights }, cancellationToken).ConfigureAwait(false);
+        await SaveAsync(held, ActivePath, document, OpenedFile.Missing(ActivePath, protect) with { KeyId = keyId, Rights = rights }, cancellationToken, inPlace).ConfigureAwait(false);
         WarnIfSavedWithoutLock(held, ActivePath);
     }
 
@@ -324,21 +327,42 @@ internal sealed class SecretFileRuntime
         }
     }
 
-    public Task MutateAsync(string key, string? value, CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs one save. Its errors say first that nothing was saved, unless the new file is already in place when they are
+    /// thrown.
+    /// </summary>
+    private static async Task SavingAsync(Func<Action, Task> save)
+    {
+        bool saved = false;
+        try
+        {
+            await save(() => saved = true).ConfigureAwait(false);
+        }
+        catch (SupprocomSecretsException exception) when (!saved)
+        {
+            string message = $"Nothing was saved. {exception.Message}";
+            throw exception.InnerException is { } inner
+                ? new SupprocomSecretsException(exception.Code, message, inner)
+                : new SupprocomSecretsException(exception.Code, message);
+        }
+    }
+
+    public Task MutateAsync(string key, string? value, CancellationToken cancellationToken) => SavingAsync(inPlace =>
     {
         string name = NormalizeMutationKey(key);
         return ChangeAsync(
             document => SecretDocumentEditor.Set(document.RawText, ActivePath, name, value),
             name,
+            inPlace,
             cancellationToken);
-    }
+    });
 
     public Task UpdateDocumentAsync(
         Func<IReadOnlyList<SupprocomSecretSetting>, IReadOnlyList<SupprocomSecretSetting>> update,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(update);
-        return ChangeAsync(
+        return SavingAsync(inPlace => ChangeAsync(
             document =>
             {
                 SupprocomSecretSetting[] before =
@@ -358,11 +382,13 @@ internal sealed class SecretFileRuntime
                 return SecretDocumentEditor.Apply(document.RawText, ActivePath, changes);
             },
             named: null,
-            cancellationToken);
+            inPlace,
+            cancellationToken));
     }
 
     /// <summary>Opens the active file, changes its text and saves it once, so a failure leaves the file untouched.</summary>
-    private async Task ChangeAsync(Func<ParsedSecretDocument, string> change, string? named, CancellationToken cancellationToken)
+    private async Task ChangeAsync(
+        Func<ParsedSecretDocument, string> change, string? named, Action inPlace, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidatePaths();
@@ -376,7 +402,7 @@ internal sealed class SecretFileRuntime
         if (EnvironmentRefusal(after, saved) is { } refusal)
             throw refusal;
         await RefuseProviderKeysAsync(file.Document.SourceDirective, saved, cancellationToken).ConfigureAwait(false);
-        await SaveAsync(held, ActivePath, changed, file, cancellationToken).ConfigureAwait(false);
+        await SaveAsync(held, ActivePath, changed, file, cancellationToken, inPlace).ConfigureAwait(false);
         WarnIfSavedWithoutLock(held, ActivePath);
     }
 
@@ -707,7 +733,7 @@ internal sealed class SecretFileRuntime
         {
             throw new SupprocomSecretsException(
                 "KeyComesFromProvider",
-                $"'{key}' wasn't saved, because the app reads it from '{ProviderResolver.SafeLabel(source)}'. Change it there.");
+                $"The app reads '{key}' from '{ProviderResolver.SafeLabel(source)}'. Change it there.");
         }
     }
 
@@ -951,7 +977,8 @@ internal sealed class SecretFileRuntime
     }
 
     /// <summary>Encrypts what has to be encrypted and swaps the new file in. Unchanged values keep their encrypted text.</summary>
-    private async Task SaveAsync(HeldFiles held, string path, string text, OpenedFile previous, CancellationToken cancellationToken)
+    private async Task SaveAsync(
+        HeldFiles held, string path, string text, OpenedFile previous, CancellationToken cancellationToken, Action? inPlace = null)
     {
         ParsedSecretDocument document = SecretDocumentParser.Parse(text, path);
         ValidateDocumentSemantics(document);
@@ -978,7 +1005,7 @@ internal sealed class SecretFileRuntime
                 // UGG override: UGG7001
                 // Why: A file with one name has a link count of 1.
                 bool hasOtherName = previous.WasPlain && previous.NameCount > 1;
-                await InstallAsync(held.Folder, held.Name, Encoding.UTF8.GetBytes(text), previous.Rights, Beside(held, keep), null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
+                await InstallAsync(held.Folder, held.Name, Encoding.UTF8.GetBytes(text), previous.Rights, Beside(held, keep), null, "EnvFileWriteFailed", cancellationToken, inPlace).ConfigureAwait(false);
                 if (hasOtherName)
                 {
                     _options.Notify(new SupprocomSecretsNotice(
@@ -1008,7 +1035,7 @@ internal sealed class SecretFileRuntime
             }
         }
 
-        await InstallAsync(held.Folder, held.Name, Encoding.UTF8.GetBytes(text), previous.Rights, Beside(held, keep), null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
+        await InstallAsync(held.Folder, held.Name, Encoding.UTF8.GetBytes(text), previous.Rights, Beside(held, keep), null, "EnvFileWriteFailed", cancellationToken, inPlace).ConfigureAwait(false);
         if (!previous.IsProtected && previous.KeyId is not null)
         {
             _options.Notify(new SupprocomSecretsNotice(
@@ -1111,7 +1138,8 @@ internal sealed class SecretFileRuntime
         (KeptOriginal Original, SecretFolder Folder)? keep,
         Func<CancellationToken, Task>? beforeInstall,
         string failureCode,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? inPlace = null)
     {
         string path = Path.Combine(folder.Path, name);
         (KeptOriginal Original, SecretFolder Folder, string Name)? kept =
@@ -1133,7 +1161,7 @@ internal sealed class SecretFileRuntime
 
             if (beforeInstall is not null)
                 await beforeInstall(cancellationToken).ConfigureAwait(false);
-        }, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken, inPlace).ConfigureAwait(false);
         if (permissions?.LostGroup == true)
         {
             _options.Notify(new SupprocomSecretsNotice(
@@ -1157,7 +1185,8 @@ internal sealed class SecretFileRuntime
         FilePermissionSnapshot? permissions,
         string failureCode,
         Func<Task> beforeInstall,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? inPlace = null)
     {
         string path = Path.Combine(folder.Path, name);
         SecretFile? temporary = null;
@@ -1171,6 +1200,7 @@ internal sealed class SecretFileRuntime
             cancellationToken.ThrowIfCancellationRequested();
             string done = folder.Has(name) ? "replaced" : "written";
             folder.Replace(temporary, name);
+            inPlace?.Invoke();
             try
             {
                 folder.FlushExisting();

@@ -2907,6 +2907,73 @@ public sealed class PromiseTests
         }
     }
 
+    private const string NothingSaved = "Nothing was saved. ";
+
+    [Test]
+    public void AnErrorWhileSavingSaysFirstThatNothingWasSaved()
+    {
+        Write("SUPPROCOM_SECRET_SOURCE=test-store://vault\nDb__Password=old\n");
+        var store = new SupprocomSecretFileStore(Options());
+        var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("Db:Password", "x"))!;
+        Assert.That(refused.Message, Is.EqualTo(NothingSaved + "The app reads 'Db:Password' from 'vault'. Change it there."));
+
+        Write("this is not a setting\n");
+        foreach ((string name, Func<SupprocomSecretFileStore, Task> run) in Methods)
+        {
+            if (name is "GetStateAsync" or "UnprotectAsync" or "ReplaceDocumentAsync")
+                continue;
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => run(store), name)!;
+            Assert.That(exception.Code, Is.EqualTo("InvalidDotenvAssignment"), name);
+            Assert.That(
+                exception.Message.StartsWith(NothingSaved, StringComparison.Ordinal),
+                Is.EqualTo(name is "SetAsync" or "DeleteAsync" or "UpdateDocumentAsync"), name);
+        }
+
+        var replaced = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.ReplaceDocumentAsync("this is not a setting\n"))!;
+        Assert.That(replaced.Message, Does.StartWith(NothingSaved));
+        var unprotected = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.UnprotectAsync())!;
+        Assert.That(unprotected.Message, Does.Not.Contain(NothingSaved));
+    }
+
+    [Test]
+    public void AnErrorBeforeTheNewFileIsInPlaceSaysThatNothingWasSaved()
+    {
+        Write("{\"A\": \"b\"}");
+        var options = Options();
+        options.File.Import = SecretFileImport.JsonWithCommentsOnce;
+        var cause = new IOException("made-up");
+        SecretFileRuntime.ImportPreservationBeforeInstallHook = _ => Task.FromException(cause);
+        try
+        {
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => new SupprocomSecretFileStore(options).SetAsync("New", "1"))!;
+            Assert.That(exception.Code, Is.EqualTo("ImportPreservationFailed"));
+            Assert.That(exception.Message, Does.StartWith(NothingSaved + "Unable to write"));
+            Assert.That(exception.InnerException, Is.SameAs(cause));
+        }
+        finally
+        {
+            SecretFileRuntime.ImportPreservationBeforeInstallHook = null;
+        }
+
+        Assert.That(File.ReadAllText(Env), Is.EqualTo("{\"A\": \"b\"}"));
+    }
+
+    [Test]
+    public void AnErrorAfterTheNewFileIsInPlaceDoesNotSayThatNothingWasSaved()
+    {
+        OnlyWhereFoldersAreFlushed();
+        Write("A=1\n");
+        Start();
+        byte[] before = File.ReadAllBytes(Env);
+        var store = new SupprocomSecretFileStore(Options());
+        Disk.ErrorHook = path => path == _app && !File.ReadAllBytes(Env).SequenceEqual(before) ? 5 : 0;
+        var exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("New", "2"))!;
+        Disk.ErrorHook = null;
+        Assert.That(exception.Code, Is.EqualTo("EnvFileWriteFailed"));
+        Assert.That(exception.Message, Does.Not.Contain(NothingSaved));
+        Assert.That(Start()["New"], Is.EqualTo("2"));
+    }
+
     private string Env => Path.Combine(_app, ".env");
 
     private string OldKey => Path.Combine(_app, ".installation.key");
