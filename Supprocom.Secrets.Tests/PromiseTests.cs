@@ -1021,7 +1021,8 @@ public sealed class PromiseTests
             Assert.Ignore("/proc is Linux's, and its fsync fails.");
         int synced = 0;
         Disk.SyncedHook = () => synced++;
-        Disk.FlushNew("/proc");
+        using (SecretFolder folder = SecretFolder.Open("/proc"))
+            folder.FlushNew();
         Assert.That(synced, Is.EqualTo(1));
     }
 
@@ -1075,20 +1076,25 @@ public sealed class PromiseTests
     }
 
     [Test]
-    public void ANewFileGoesOnlyWhereTheNameIsFree()
+    public async Task ANewFileGoesOnlyWhereTheNameIsFree()
     {
-        string source = Path.Combine(_root, "new"), target = Path.Combine(_root, "name");
-        File.WriteAllText(source, "second");
+        string target = Path.Combine(_root, "name");
+        using SecretFolder folder = SecretFolder.Open(_root);
+        using SecretFile added = folder.CreateTemporary("new-");
+        await added.WriteAllAsync("second"u8.ToArray(), CancellationToken.None);
         File.WriteAllText(target, "first");
-        Assert.That(Disk.MoveIfFree(source, target), Is.False);
+        Assert.That(folder.AddIfFree(added, "name"), Is.False);
         Assert.That(File.ReadAllText(target), Is.EqualTo("first"));
-        Assert.That(File.ReadAllText(source), Is.EqualTo("second"));
+        Assert.That(File.ReadAllText(added.Path), Is.EqualTo("second"));
         File.Delete(target);
-        Assert.That(Disk.MoveIfFree(source, target), Is.True);
+        Assert.That(folder.AddIfFree(added, "name"), Is.True);
         Assert.That(File.ReadAllText(target), Is.EqualTo("second"));
-        Assert.That(File.Exists(source), Is.False);
+        Assert.That(File.Exists(added.Path), Is.False);
         if (OperatingSystem.IsLinux())
-            Assert.That(InstallationKeys.NameCountOf(target), Is.EqualTo(1));
+        {
+            using SecretFile put = folder.OpenFile("name")!;
+            Assert.That(put.LinkCount, Is.EqualTo(1));
+        }
     }
 
     [TestCase("644", true)]
@@ -2101,7 +2107,9 @@ public sealed class PromiseTests
         }
 
         Assert.That(File.ReadAllText(Env), Does.Contain("encrypted:v1:"));
-        Assert.That(InstallationKeys.GroupOf(Env) == uint.Parse(other!), Is.EqualTo(canChange));
+        using SecretFolder folder = SecretFolder.Open(_app);
+        using SecretFile saved = folder.OpenFile(".env")!;
+        Assert.That(saved.Group == uint.Parse(other!), Is.EqualTo(canChange));
         Assert.That(File.GetUnixFileMode(Env), Is.EqualTo(canChange ? shared : owner));
         Assert.That(options.Notices.Any(item => item.Code == "GroupNotKept"), Is.EqualTo(!canChange));
     }

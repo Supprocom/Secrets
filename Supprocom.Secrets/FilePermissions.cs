@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
@@ -17,7 +16,7 @@ internal sealed class FilePermissionSnapshot
     /// <summary>Whether <see cref="Apply"/> couldn't give the new file to the group of the old one.</summary>
     public bool LostGroup { get; private set; }
 
-    internal static Func<SafeFileHandle, uint, uint, bool> ChangeOwner { get; set; } = (file, owner, group) => Chown(file, owner, group) == 0;
+    internal static Func<SafeFileHandle, uint, uint, bool> ChangeOwner { get; set; } = SecretFolder.ChangeOwner;
 
     private FilePermissionSnapshot(FileSystemAccessRule[] rules, bool rulesProtected)
     {
@@ -32,29 +31,6 @@ internal sealed class FilePermissionSnapshot
         _group = group;
     }
 
-    /// <summary>
-    /// A file's bytes and its rights, taken from one open handle. The new file gets the rights of what was read, not
-    /// those of whatever has the name by the time it is written.
-    /// </summary>
-    public static async Task<(byte[] Content, FilePermissionSnapshot Rights)> ReadAsync(string path, CancellationToken cancellationToken)
-    {
-        var options = new FileStreamOptions
-        {
-            Mode = FileMode.Open,
-            Access = FileAccess.Read,
-            Share = FileShare.Read,
-            Options = FileOptions.Asynchronous | FileOptions.SequentialScan
-        };
-        await using var file = new FileStream(path, options);
-        FilePermissionSnapshot rights = OperatingSystem.IsWindows()
-            ? FromRules(file.GetAccessControl())
-            : new FilePermissionSnapshot(
-                File.GetUnixFileMode(file.SafeFileHandle), InstallationKeys.OwnerOf(file.SafeFileHandle), InstallationKeys.GroupOf(file.SafeFileHandle));
-        using var content = new MemoryStream();
-        await file.CopyToAsync(content, cancellationToken).ConfigureAwait(false);
-        return (content.ToArray(), rights);
-    }
-
     internal static FilePermissionSnapshot FromRules(FileSecurity security)
     {
         var rules = security
@@ -62,17 +38,6 @@ internal sealed class FilePermissionSnapshot
             .Cast<FileSystemAccessRule>()
             .ToArray();
         return new FilePermissionSnapshot(rules, security.AreAccessRulesProtected);
-    }
-
-    public static FilePermissionSnapshot? Capture(string path)
-    {
-        if (!File.Exists(path))
-            return null;
-
-        if (OperatingSystem.IsWindows())
-            return FromRules(new FileInfo(path).GetAccessControl(AccessControlSections.Access));
-
-        return new FilePermissionSnapshot(File.GetUnixFileMode(path), InstallationKeys.OwnerOf(path), InstallationKeys.GroupOf(path));
     }
 
     /// <summary>The new file is the owner's alone, whatever the rights of the old one were.</summary>
@@ -90,7 +55,7 @@ internal sealed class FilePermissionSnapshot
             security.SetAccessRuleProtection(_windowsRulesProtected, preserveInheritance: !_windowsRulesProtected);
             foreach (FileSystemAccessRule rule in _windowsRules)
                 security.AddAccessRule(rule);
-            new FileInfo(file.Name).SetAccessControl(security);
+            SecretFolder.SetRules(file.Name, security);
             return;
         }
 
@@ -98,7 +63,7 @@ internal sealed class FilePermissionSnapshot
         const uint unchanged = uint.MaxValue;
         const UnixFileMode groupRights = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute;
         uint owner = Environment.IsPrivilegedProcess && _owner is { } old ? old : unchanged; // Only root can give a file away.
-        if (_group is { } group && (owner != unchanged || InstallationKeys.GroupOf(file.SafeFileHandle) != group) &&
+        if (_group is { } group && (owner != unchanged || SecretFolder.GroupOf(file.SafeFileHandle) != group) &&
             !ChangeOwner(file.SafeFileHandle, owner, group))
         {
             // The rights were meant for the old group, not for the one that this account happens to have.
@@ -106,10 +71,7 @@ internal sealed class FilePermissionSnapshot
             mode &= ~groupRights;
         }
 
-        File.SetUnixFileMode(file.SafeFileHandle, mode);
+        SecretFolder.SetMode(file.SafeFileHandle, mode);
     }
-
-    [DllImport("libc", EntryPoint = "fchown")]
-    private static extern int Chown(SafeFileHandle file, uint owner, uint group);
 }
 #pragma warning restore CA1416

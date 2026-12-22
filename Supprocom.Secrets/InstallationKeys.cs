@@ -1,7 +1,5 @@
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -333,8 +331,9 @@ internal sealed class InstallationKeys(
     /// one finishes.
     /// </summary>
     public async Task RetireOldKeyAsync(
+        SecretFolder settings,
         byte[] key,
-        Func<string, byte[], FilePermissionSnapshot, Task> replace,
+        Func<SecretFolder, string, byte[], FilePermissionSnapshot, Task> replace,
         CancellationToken cancellationToken)
     {
         if (!MustRetireOldKey)
@@ -348,26 +347,45 @@ internal sealed class InstallationKeys(
                 await FileInstallationKeyStore.KeepInDirectoryAsync(own, old, cancellationToken).ConfigureAwait(false);
             // With no other copy of the key, the files that can't be converted keep it where it is.
             List<(string Path, string Code)>? stillNeeding = own is null ? [] : null;
-            foreach (string path in Directory.GetFiles(environmentDirectory))
+            foreach (string name in settings.Names("*"))
             {
-                if (path == OldPath || Path.GetFileName(path) == FileLock.Name)
+                string path = Path.Combine(environmentDirectory, name);
+                if (path == OldPath || name == FileLock.Name)
                     continue;
-                byte[] content;
-                FilePermissionSnapshot rights;
+                // A link is followed to read the file. One of a stranger is refused only when the file has to be written.
+                SupprocomSecretsException? refused = null;
+                SecretFolder? folder = null;
                 try
                 {
-                    (content, rights) = await FilePermissionSnapshot.ReadAsync(path, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception exception) when (own is not null && exception is IOException or UnauthorizedAccessException)
-                {
-                    warn(new SupprocomSecretsNotice(
-                        "FileNotChecked",
-                        $"'{path}' couldn't be read while the old key was replaced ({exception.GetType().Name}). If it holds encrypted settings, the kept key still opens it."));
-                    continue;
-                }
+                    string file;
+                    byte[] content;
+                    FilePermissionSnapshot rights;
+                    try
+                    {
+                        (folder, file) = SecretFolder.Locate(path, (link, owner, holding) => refused ??= SecretFileRuntime.LinkRefusal(link, owner, holding));
+                        using SecretFile source = folder.OpenFile(file) ?? throw new FileNotFoundException($"There is no '{path}'.", path);
+                        rights = source.Rights;
+                        content = await source.ReadAllAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception exception) when (own is not null && exception is IOException or UnauthorizedAccessException)
+                    {
+                        warn(new SupprocomSecretsNotice(
+                            "FileNotChecked",
+                            $"'{path}' couldn't be read while the old key was replaced ({exception.GetType().Name}). If it holds encrypted settings, the kept key still opens it."));
+                        continue;
+                    }
 
-                if (EncryptAgain(path, content, old, key, stillNeeding) is { } changed)
-                    await replace(path, changed, rights).ConfigureAwait(false);
+                    if (EncryptAgain(path, content, old, key, stillNeeding) is { } changed)
+                    {
+                        if (refused is not null)
+                            throw refused;
+                        await replace(folder, file, changed, rights).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    folder?.Dispose();
+                }
             }
 
             _oldKeyStillNeeded = stillNeeding is { Count: > 0 };
@@ -382,7 +400,7 @@ internal sealed class InstallationKeys(
                 return;
             }
 
-            File.Delete(OldPath);
+            settings.Delete(Path.GetFileName(OldPath));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -595,96 +613,6 @@ internal sealed class InstallationKeys(
 
     private static bool BelongsToRoot(string path) => SecretFolder.OwnerOfPath(path) == 0;
 
-    /// <summary>The user ID that owns a file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? OwnerOf(string path) => StatusOf(path, StatusFields.Owner)?.Owner;
-
-    /// <summary>
-    /// In a folder that every account can write to, anybody can put a file or a link. The account that <paramref name="owner"/>
-    /// names is a stranger there unless it's the app's, root or the folder's owner; only a stranger is returned.
-    /// </summary>
-    internal static uint? StrangerIn(string folder, Func<uint?> owner) =>
-        !OperatingSystem.IsWindows() && File.GetUnixFileMode(folder).HasFlag(UnixFileMode.OtherWrite) &&
-        owner() is { } id && id != 0 && id != InstalledProviders.EffectiveUser() &&
-        OwnerOf(folder) is { } holder && id != holder ? id : null;
-
     /// <summary>The user ID that owns an open key file. The tests replace it.</summary>
     internal static Func<SecretFile, uint?> KeyOwnerOf { get; set; } = file => file.Owner;
-
-    /// <summary>The user ID that owns a link itself, not what it leads to.</summary>
-    internal static uint? LinkOwnerOf(string path) =>
-        SecretFolder.LinkOwnerOf(path, StatusOf(path, StatusFields.Owner, StatusLookup.LinkItself)?.Owner);
-
-    /// <summary>How many names a file has, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? NameCountOf(string path) => StatusOf(path, StatusFields.Links)?.LinkCount;
-
-    /// <summary>The group ID of a file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? GroupOf(string path) => StatusOf(path, StatusFields.Group)?.Group;
-
-    /// <summary>The user ID that owns an open file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? OwnerOf(SafeFileHandle file) => StatusOf(file, StatusFields.Owner)?.Owner;
-
-    /// <summary>The group ID of an open file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? GroupOf(SafeFileHandle file) => StatusOf(file, StatusFields.Group)?.Group;
-
-    private static FileStatus? StatusOf(string path, StatusFields wanted, StatusLookup lookup = StatusLookup.FollowLinks)
-    {
-        const int currentDirectory = -100;
-        // UGG override: UGG7001
-        // Why: Linux defines this number for the current folder.
-        return StatusFrom((out FileStatus status) => Statx(currentDirectory, path, lookup, wanted, out status));
-    }
-
-    private static FileStatus? StatusOf(SafeFileHandle file, StatusFields wanted) =>
-        StatusFrom((out FileStatus status) => StatxOpen(file, "", StatusLookup.OpenFile, wanted, out status));
-
-    private delegate int StatusCall(out FileStatus status);
-
-    private static FileStatus? StatusFrom(StatusCall statx)
-    {
-        if (!OperatingSystem.IsLinux())
-            return null;
-        try
-        {
-            return statx(out FileStatus status) == 0 ? status : null;
-        }
-        catch (EntryPointNotFoundException)
-        {
-            return null;
-        }
-    }
-
-    // The names and numbers below are those of Linux, in linux/stat.h and linux/fcntl.h.
-    [Flags]
-    private enum StatusFields : uint
-    {
-        Links = 0x4,
-        Owner = 0x8,
-        Group = 0x10
-    }
-
-    [Flags]
-    private enum StatusLookup
-    {
-        FollowLinks = 0,
-        LinkItself = 0x100,
-        OpenFile = 0x1000 // The handle itself, not a name under it.
-    }
-
-    // The start of struct statx. The size is that of the whole struct, which the system fills.
-    [StructLayout(LayoutKind.Sequential, Size = 256)]
-    private struct FileStatus
-    {
-        public uint Mask;
-        public uint BlockSize;
-        public ulong Attributes;
-        public uint LinkCount;
-        public uint Owner;
-        public uint Group;
-    }
-
-    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
-    private static extern int Statx(int directory, string path, StatusLookup lookup, StatusFields mask, out FileStatus status);
-
-    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
-    private static extern int StatxOpen(SafeFileHandle file, string path, StatusLookup lookup, StatusFields mask, out FileStatus status);
 }

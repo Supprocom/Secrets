@@ -35,7 +35,7 @@ public sealed class WindowsKeyTests
         Disk.FlushedHook = flushed.Add;
         try
         {
-            Disk.FlushAbove(Path.GetTempPath());
+            SecretFolder.FlushAbove(Path.GetTempPath());
         }
         finally
         {

@@ -77,7 +77,7 @@ internal sealed class FileLock : IDisposable
 
             // A folder that doesn't exist or can't be written has no writers to wait for, so it needs no lock. A lock file
             // that this account can't open doesn't stop it either; the failure is kept, so that a save can say so.
-            if (failure is not null && folder.Has(Name) && SecretFileRuntime.CanWriteFolder(folder.Path))
+            if (failure is not null && folder.Has(Name) && folder.CanCreateFile())
                 result.NotLocked = failure;
             return result;
         }

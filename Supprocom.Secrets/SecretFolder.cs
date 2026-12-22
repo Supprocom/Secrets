@@ -137,9 +137,14 @@ internal sealed class SecretFolder : IDisposable
         ? Status(name) is { } status && (status.Mode & TypeBits) != FolderType
         : File.Exists(Full(name)) || new FileInfo(Full(name)).LinkTarget is not null;
 
-    public bool IsFolder(string name) => OperatingSystem.IsLinux()
-        ? Status(name) is { } status && (status.Mode & TypeBits) == FolderType
-        : Directory.Exists(Full(name));
+    /// <summary>The length of what has this name, a link not followed; zero when there is nothing.</summary>
+    public long LengthOf(string name)
+    {
+        if (OperatingSystem.IsLinux())
+            return Status(name) is { } status ? (long)status.Size : 0;
+        var file = new FileInfo(Full(name));
+        return file.Exists ? file.Length : 0;
+    }
 
     /// <summary>The rights of a file with this name; null when there is none, and on Windows.</summary>
     public UnixFileMode? ModeOf(string name)
@@ -540,6 +545,9 @@ internal sealed class SecretFolder : IDisposable
 
     public static bool HasFile(string path) => File.Exists(path);
 
+    /// <summary>Whether a path leads to a folder.</summary>
+    public static bool IsFolderPath(string path) => Directory.Exists(path);
+
     public static FileAttributes AttributesOf(string path) => File.GetAttributes(path);
 
     /// <summary>The files in a folder.</summary>
@@ -638,7 +646,7 @@ internal sealed class SecretFolder : IDisposable
         {
             NotPermitted or AccessDenied => new UnauthorizedAccessException(message, cause),
             NotAFolder => new DirectoryNotFoundException(message, cause),
-            NoSuchFile => inFolder ? new DirectoryNotFoundException(message, cause) : new FileNotFoundException(message, path, cause),
+            NoSuchFile => inFolder ? (IOException)new DirectoryNotFoundException(message, cause) : new FileNotFoundException(message, path, cause),
             _ => new IOException(message, cause)
         };
     }
@@ -783,7 +791,6 @@ internal sealed class SecretFile : IDisposable
 
     public async Task<byte[]> ReadAllAsync(CancellationToken cancellationToken)
     {
-        _stream.Position = 0;
         using var content = new MemoryStream();
         await _stream.CopyToAsync(content, cancellationToken).ConfigureAwait(false);
         byte[] result = content.ToArray();
@@ -793,7 +800,6 @@ internal sealed class SecretFile : IDisposable
 
     public byte[] ReadAll()
     {
-        _stream.Position = 0;
         using var content = new MemoryStream();
         _stream.CopyTo(content);
         return content.ToArray();
