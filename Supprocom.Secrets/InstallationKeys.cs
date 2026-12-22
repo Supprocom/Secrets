@@ -53,7 +53,9 @@ internal sealed class InstallationKeys(
 
         throw failure ?? new SupprocomSecretsException(
             "InstallationKeyUnavailable",
-            $"The values in '{environmentDirectory}' were encrypted with key {keyId}, which this account doesn't have.");
+            $"The values in '{environmentDirectory}' were encrypted with key {keyId}, which this program didn't find. {WhereItLooked(keyId)} " +
+            $"Another account or service that started the app first, or another machine, has it in '{keyId}.key'. Copy that file here and let only this account read it, " +
+            "or set InstallationKeyPath to it. Nothing was changed.");
     }
 
     /// <summary>Opens a file that 0.1.x encrypted as a whole. It doesn't name its key, so each known key is tried.</summary>
@@ -84,6 +86,19 @@ internal sealed class InstallationKeys(
         throw failure ?? new SupprocomSecretsException(
             "InstallationKeyUnavailable",
             $"'{path}' is encrypted, and its key isn't available to this account.");
+    }
+
+    private string WhereItLooked(string keyId)
+    {
+        string? configured = options.InstallationKeyStore is not null ? "the app's own key store"
+            : KeyFromVariable() is not null ? $"the {Variable} variable"
+            : options.InstallationKeyPath is { } path ? $"'{path}'"
+            : null;
+        string[] places = [.. KeyFolders().Select(folder => $"'{Path.Combine(folder, $"{keyId}.key")}'")];
+        string missing = places.Length == 0 ? "" : $"There is no {string.Join(" and no ", places)}.";
+        return configured is null
+            ? places.Length == 0 ? "This is a container, or an account without a data folder, so it has no key of its own." : missing
+            : $"This app takes its key from {configured}, which has another one or none. {missing}".TrimEnd();
     }
 
     /// <summary>Where a key is, in words for a message.</summary>
@@ -252,7 +267,7 @@ internal sealed class InstallationKeys(
 
         if (KeyFromVariable() is { } key)
             return key;
-        if (options.InstallationKeyPath is not { } path)
+        if (options.InstallationKeyPath is not { } path || (!create && !File.Exists(path)))
             return null;
         return create
             ? await FileStore(path).GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false)

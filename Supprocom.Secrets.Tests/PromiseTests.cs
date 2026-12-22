@@ -370,6 +370,103 @@ public sealed class PromiseTests
         AssertCopyIsUseless();
     }
 
+    [TestCase("own folder")]
+    [TestCase("chosen file")]
+    [TestCase("chosen file that a stopped process left")]
+    [TestCase("the app's key store")]
+    public void TheDiskHasTheKeyBeforeTheFirstValueIsEncryptedWithIt(string place)
+    {
+        const string plain = "Password=" + Secret + "\n";
+        Write(plain);
+        string chosen = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName, "chosen.key");
+        SupprocomSecretsOptions Chosen()
+        {
+            var options = Options();
+            if (place.StartsWith("chosen", StringComparison.Ordinal))
+                options.File.InstallationKeyPath = chosen;
+            else if (place != "own folder")
+                options.File.InstallationKeyStore = new FileInstallationKeyStore(chosen);
+            return options;
+        }
+
+        if (place.EndsWith("left", StringComparison.Ordinal))
+            File.WriteAllBytes(chosen, [.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
+        var seen = new List<string>();
+        try
+        {
+            // The disk fails before it has the key's name: nothing may be encrypted with that key.
+            Disk.FlushedHook = _ => throw new IOException("made-up");
+            Assert.That(Code(() => Start(Chosen())), Is.EqualTo("InstallationKeyCreationFailed"));
+            Assert.That(File.ReadAllText(Env), Is.EqualTo(plain));
+            Assert.That(Directory.GetFiles(_root, "*.tmp", SearchOption.AllDirectories), Is.Empty);
+
+            Disk.FlushedHook = folder => seen.Add(
+                Directory.GetFiles(folder, "*.key").Length != 0 ? $"key, .env is {(File.ReadAllText(Env) == plain ? "plain" : "encrypted")}"
+                : folder == _app ? $".env is {(File.ReadAllText(Env) == plain ? "plain" : "encrypted")}"
+                : folder);
+            Assert.That(Start(Chosen())["Password"], Is.EqualTo(Secret));
+        }
+        finally
+        {
+            Disk.FlushedHook = null;
+        }
+
+        Assert.That(seen.Distinct(), Is.EqualTo(new[] { "key, .env is plain", ".env is encrypted" }));
+        Assert.That(Start(Chosen())["Password"], Is.EqualTo(Secret));
+    }
+
+    [Test]
+    public void ALongPathWorksForTheKeyAndTheFile()
+    {
+        string folder = Path.Combine(_app, new string('a', 120), new string('b', 120));
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, ".env"), "Password=" + Secret + "\n");
+        var options = Options();
+        options.File.Directory = folder;
+        options.File.InstallationKeyPath = Path.Combine(_root, new string('c', 120), new string('d', 120), "app.key");
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(File.ReadAllText(Path.Combine(folder, ".env")), Does.Not.Contain(Secret));
+        Assert.That(File.Exists(options.File.InstallationKeyPath));
+    }
+
+    [Test]
+    public void AnAccountWithoutTheKeyIsToldWhichFileIsMissingAndWhatToDo()
+    {
+        Write("Password=" + Secret + "\n");
+        Start();
+        string key = Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single();
+        string encrypted = File.ReadAllText(Env);
+
+        // Another account, or a service with its own data folder, starts the same app.
+        string mine = Path.Combine(_root, "another-account");
+        Variable("XDG_DATA_HOME", mine);
+        string wanted = Path.Combine(mine, "Supprocom.Secrets", "keys", Path.GetFileName(key));
+        var exception = Assert.Throws<SupprocomSecretsException>(() => Start())!;
+        Assert.That(exception.Code, Is.EqualTo("InstallationKeyUnavailable"));
+        Assert.That(exception.Message, Does.Contain($"'{wanted}'").And.Contain("Another account or service").And.Contain("InstallationKeyPath").And.Not.Contain(Secret));
+
+        // With its own place for the key, the app names that one, whether the file is missing or holds another key.
+        string chosen = Path.Combine(_root, "chosen.key");
+        var options = Options();
+        options.File.InstallationKeyPath = chosen;
+        Assert.That(Assert.Throws<SupprocomSecretsException>(() => Start(options))!.Message, Does.Contain($"'{chosen}'").And.Contain(Path.GetFileName(key)));
+        File.WriteAllBytes(chosen, new byte[32]);
+        Assert.That(Assert.Throws<SupprocomSecretsException>(() => Start(options))!.Message, Does.Contain($"'{chosen}'").And.Contain(Path.GetFileName(key)));
+        Variable(InstallationKeys.Variable, Convert.ToBase64String(new byte[32]));
+        Assert.That(Assert.Throws<SupprocomSecretsException>(() => Start())!.Message, Does.Contain("SUPPROCOM_SECRETS_KEY").And.Contain($"'{wanted}'"));
+        Variable(InstallationKeys.Variable, null);
+        Assert.That(File.ReadAllText(Env), Is.EqualTo(encrypted));
+
+        // What the message says to do works.
+        Directory.CreateDirectory(Path.GetDirectoryName(wanted)!);
+        File.Copy(key, wanted);
+        Assert.That(Start()["Password"], Is.EqualTo(Secret));
+        File.Delete(wanted);
+        options = Options();
+        options.File.InstallationKeyPath = key;
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+    }
+
     [Test]
     public void AChosenKeyAnywhereInsideTheAppsFolderIsNamedOnEveryStart()
     {
