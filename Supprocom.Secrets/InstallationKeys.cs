@@ -112,7 +112,7 @@ internal sealed class InstallationKeys(
         else if (options.InstallationKeyPath is { } path)
         {
             sentences.Add(LookedAt(Path.GetFullPath(path)));
-            remedy = $"Put the file with key {keyId} there, or set InstallationKeyPath to it.";
+            remedy = $"Put the file with key {keyId} at '{Path.GetFullPath(path)}', or set InstallationKeyPath to where it is.";
         }
         else if (folders.Length == 0)
         {
@@ -120,13 +120,18 @@ internal sealed class InstallationKeys(
         }
         else
         {
-            remedy = $"If another account or service started the app first, copy {keyId}.key from its data folder to the place above, readable only for this account. " +
+            remedy = $"If another account or service started the app first, copy {keyId}.key from its data folder to '{FolderForNewKeys() ?? folders[0]}', readable only for this account. " +
                      $"If the key came from {Variable} or InstallationKeyPath, set that again.";
         }
 
         if (HasOldKey)
             sentences.Add(LookedAt(OldPath));
-        sentences.AddRange(folders.Select(folder => LookedAt(Path.Combine(folder, $"{keyId}.key"))));
+        foreach (string folder in folders)
+        {
+            string path = Path.Combine(folder, $"{keyId}.key");
+            sentences.Add(Directory.Exists(folder) && KeyFiles(folder, "*.key") is null ? CannotOpen(path) : LookedAt(path));
+        }
+
         sentences.Add(remedy);
         return string.Join(" ", sentences);
     }
@@ -144,7 +149,22 @@ internal sealed class InstallationKeys(
         }
         catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
         {
-            return $"'{path}' can't be opened by this account.";
+            return CannotOpen(path);
+        }
+    }
+
+    private static string CannotOpen(string path) => $"'{path}' can't be opened by this account; check the rights on the file and its folders.";
+
+    /// <summary>The files in a key folder, or <see langword="null"/> when this account can't list it.</summary>
+    private static string[]? KeyFiles(string folder, string pattern)
+    {
+        try
+        {
+            return Directory.GetFiles(folder, pattern);
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
+        {
+            return null;
         }
     }
 
@@ -180,7 +200,7 @@ internal sealed class InstallationKeys(
         {
             warn(new SupprocomSecretsNotice("KeyInProtectedFolder", $"InstallationKeyPath '{path}' is in the folder it protects, so a copy of the folder can be read."));
         }
-        else if (!HasConfiguredKey && KeyFolders().Where(IsInAppFolder).Where(Directory.Exists).SelectMany(folder => Directory.GetFiles(folder, "*.key")).ToArray() is { Length: > 0 } inside)
+        else if (!HasConfiguredKey && KeyFolders().Where(IsInAppFolder).Where(Directory.Exists).SelectMany(folder => KeyFiles(folder, "*.key") ?? []).ToArray() is { Length: > 0 } inside)
         {
             warn(new SupprocomSecretsNotice("KeyInProtectedFolder", $"{string.Join(", ", inside.Select(path => $"'{path}'"))} is in the app's folder, so a copy of the folder can be read. Move the key to a folder outside it, and set InstallationKeyPath to the file."));
         }
@@ -289,7 +309,7 @@ internal sealed class InstallationKeys(
             yield return async () => await FileStore(OldPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
         foreach (string folder in KeyFolders().Where(Directory.Exists))
         {
-            foreach (string path in Directory.GetFiles(folder, ownPattern))
+            foreach (string path in KeyFiles(folder, ownPattern) ?? [])
                 yield return async () => await ReadOwnAsync(path, cancellationToken).ConfigureAwait(false);
         }
     }

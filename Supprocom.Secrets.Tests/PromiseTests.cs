@@ -489,10 +489,12 @@ public sealed class PromiseTests
     [TestCase("container without any key")]
     [TestCase("variable unset after it was used")]
     [TestCase("key folder without access")]
+    [TestCase("keys folder itself without access")]
+    [TestCase("keys folder that can't be listed")]
     [TestCase("right key in a folder without access")]
     public void TheMissingKeyMessageSaysOnlyWhatIsTrueAndItsRemedyWorks(string situation)
     {
-        bool withoutAccess = situation.EndsWith("without access", StringComparison.Ordinal);
+        bool withoutAccess = situation.EndsWith("without access", StringComparison.Ordinal) || situation.EndsWith("listed", StringComparison.Ordinal);
         if (withoutAccess && (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess))
             Assert.Ignore("Needs a folder that this account can't open.");
         byte[] made = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
@@ -523,9 +525,10 @@ public sealed class PromiseTests
         string Own() => Path.Combine(data, "Supprocom.Secrets", "keys", $"{id}.key");
         string start = $"The values in '{_app}' were encrypted with key {id}, and this program doesn't have that key.";
         string There(string path) => $"'{path}' isn't there.";
-        string longRemedy = $"If another account or service started the app first, copy {id}.key from its data folder to the place above, readable only for this account. " +
-                            "If the key came from SUPPROCOM_SECRETS_KEY or InstallationKeyPath, set that again.";
-        string pathRemedy = $"Put the file with key {id} there, or set InstallationKeyPath to it.";
+        string CannotOpen(string path) => $"'{path}' can't be opened by this account; check the rights on the file and its folders.";
+        string LongRemedy() => $"If another account or service started the app first, copy {id}.key from its data folder to '{Path.GetDirectoryName(Own())}', readable only for this account. " +
+                               "If the key came from SUPPROCOM_SECRETS_KEY or InstallationKeyPath, set that again.";
+        string pathRemedy = $"Put the file with key {id} at '{chosen}', or set InstallationKeyPath to where it is.";
         string storeRemedy = $"The app's own key store has to return key {id}.";
 
         string expected;
@@ -536,7 +539,7 @@ public sealed class PromiseTests
             case "default folder":
                 data = Path.Combine(_root, "another-account");
                 Variable("XDG_DATA_HOME", data);
-                expected = $"{start} {There(Own())} {longRemedy}";
+                expected = $"{start} {There(Own())} {LongRemedy()}";
                 followRemedy = () =>
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(Own())!);
@@ -598,7 +601,7 @@ public sealed class PromiseTests
                 break;
             case "variable unset after it was used":
                 Variable(InstallationKeys.Variable, null);
-                expected = $"{start} {There(Own())} {longRemedy}";
+                expected = $"{start} {There(Own())} {LongRemedy()}";
                 followRemedy = () =>
                 {
                     Variable(InstallationKeys.Variable, Convert.ToBase64String(made));
@@ -607,12 +610,18 @@ public sealed class PromiseTests
                 break;
             case "key folder without access":
                 closed = Path.Combine(data, "Supprocom.Secrets");
-                expected = $"{start} '{Own()}' can't be opened by this account. {longRemedy}";
-                followRemedy = () => Options(); // The place above has the key, once this account can read it.
+                expected = $"{start} {CannotOpen(Own())} {LongRemedy()}";
+                followRemedy = () => Options(); // The key is there, once this account can read it.
+                break;
+            case "keys folder itself without access":
+            case "keys folder that can't be listed":
+                closed = Path.GetDirectoryName(Own())!;
+                expected = $"{start} {CannotOpen(Own())} {LongRemedy()}";
+                followRemedy = () => Options();
                 break;
             default:
                 closed = Path.GetDirectoryName(chosen)!;
-                expected = $"{start} '{chosen}' can't be opened by this account. {There(Own())} {pathRemedy}";
+                expected = $"{start} {CannotOpen(chosen)} {There(Own())} {pathRemedy}";
                 followRemedy = () =>
                 {
                     string copy = Path.Combine(_root, "copy.key");
@@ -626,7 +635,7 @@ public sealed class PromiseTests
         if (closed is not null && !OperatingSystem.IsWindows())
         {
             mode = File.GetUnixFileMode(closed);
-            File.SetUnixFileMode(closed, UnixFileMode.None);
+            File.SetUnixFileMode(closed, situation.EndsWith("listed", StringComparison.Ordinal) ? UnixFileMode.UserWrite | UnixFileMode.UserExecute : UnixFileMode.None);
         }
 
         try
@@ -1254,7 +1263,7 @@ public sealed class PromiseTests
 
     private static IEnumerable<TestCaseData> Failures()
     {
-        foreach (string situation in new[] { "folder instead of file", "no read access", "in use", "no write access", "file instead of folder", "lost key", "replaced key", "changed value" })
+        foreach (string situation in new[] { "folder instead of file", "no read access", "in use", "no write access", "file instead of folder", "lost key", "replaced key", "changed value", "key folder without access", "old file, key folder without access" })
         {
             foreach ((string name, _) in Methods)
                 yield return new TestCaseData(situation, name);
@@ -1277,11 +1286,12 @@ public sealed class PromiseTests
             "no read access" => "EnvFileReadDenied",
             "in use" => "EnvFileReadFailed",
             "no write access" => "EnvFileWriteDenied",
-            "lost key" => "InstallationKeyUnavailable",
+            "lost key" or "key folder without access" or "old file, key folder without access" => "InstallationKeyUnavailable",
             "replaced key" => "InstallationKeyReplaced",
             _ => "ValueAuthenticationFailed"
         };
         bool works = false;
+        string? closed = null;
         using FileStream? inUse = situation == "in use" ? new FileStream(Env, FileMode.Open, FileAccess.Read, FileShare.None) : null;
         switch (situation)
         {
@@ -1312,6 +1322,19 @@ public sealed class PromiseTests
                 File.WriteAllBytes(Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single(), [.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
                 works = method is "GetStateAsync";
                 break;
+            case "key folder without access":
+            case "old file, key folder without access":
+                string key = Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single();
+                if (situation.StartsWith("old file", StringComparison.Ordinal))
+                    File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("A=" + Secret + "\nB=kept\n", File.ReadAllBytes(key)));
+
+                works = method is "GetStateAsync";
+                // It saves without reading a value, so what it misses is a folder for the key.
+                code = method == "ReplaceDocumentAsync" ? "KeyLocationUnavailable" : code;
+
+                closed = Path.GetDirectoryName(key)!;
+                File.SetUnixFileMode(closed, UnixFileMode.None);
+                break;
             default:
                 File.WriteAllText(Env, File.ReadAllText(Env).Replace("A=\"", "C=\""));
                 works = method is "GetStateAsync" or "ReplaceDocumentAsync";
@@ -1329,6 +1352,11 @@ public sealed class PromiseTests
         catch (Exception exception)
         {
             thrown = exception;
+        }
+        finally
+        {
+            if (closed is not null && !OperatingSystem.IsWindows())
+                File.SetUnixFileMode(closed, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
 
         if (works)
