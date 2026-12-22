@@ -125,7 +125,8 @@ internal sealed class SecretFileRuntime
     internal static Func<CancellationToken, Task>? UnprotectBeforeInstallHook { get; set; }
 
     /// <summary>The adapters that were registered with the call that loaded a settings folder.</summary>
-    private static readonly ConcurrentDictionary<string, IReadOnlyList<ISecretStoreProvider>> Registered = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, IReadOnlyList<ISecretStoreProvider>> Registered =
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
     private readonly SupprocomSecretsOptions _options;
     private readonly SupprocomSecretFileOptions _fileOptions;
