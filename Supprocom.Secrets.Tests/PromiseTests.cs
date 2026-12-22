@@ -1428,6 +1428,31 @@ public sealed class PromiseTests
             Is.EqualTo(new[] { $"'{kept}' holds settings in plain text and couldn't be encrypted (it isn't UTF-8 text). Delete it or move it away." }));
     }
 
+    [Test]
+    public void RecoveryNeverWritesThroughALink()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Making a link needs rights that a Windows account may not have.");
+        string elsewhere = Directory.CreateDirectory(Path.Combine(_root, "elsewhere")).FullName;
+        string outside = Path.Combine(elsewhere, "somebody's file");
+        byte[] content = Encoding.UTF8.GetBytes("Password=" + Secret + "\nthis is not a setting\n");
+        var options = WithRecovery(Options());
+        File.WriteAllBytes(outside, content);
+        File.Delete(Env);
+        File.CreateSymbolicLink(Env, outside);
+        string[] Files() => [.. Directory.GetFiles(_app).Concat(Directory.GetFiles(elsewhere))
+            .Where(path => Path.GetFileName(path) != ".supprocom.lock").Order(StringComparer.Ordinal)];
+        string[] before = Files();
+        var exception = Assert.Throws<SupprocomSecretsException>(() => Start(options))!;
+        Assert.That(exception.Code, Is.EqualTo("RecoveryRefusedForLink"));
+        var cause = (SupprocomSecretsException)exception.InnerException!;
+        Assert.That(exception.Message, Is.EqualTo(
+            $"{cause.Message} '{Env}' is a link to '{outside}', so it wasn't replaced by the template. Repair that file, or remove the link."));
+        Assert.That(File.ReadAllBytes(outside), Is.EqualTo(content));
+        Assert.That(new FileInfo(Env).LinkTarget, Is.EqualTo(outside));
+        Assert.That(Files(), Is.EqualTo(before));
+    }
+
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
     private SupprocomSecretsOptions WithRecovery(SupprocomSecretsOptions options)
     {

@@ -668,6 +668,15 @@ internal sealed class SecretFileRuntime
             recover && _fileOptions.Recovery == SecretFileRecovery.QuarantineAndRestoreTemplate &&
             exception.Code is not ("InstallationKeyReadFailed" or "InstallationKeyReadDenied" or "KeyLocationUnavailable" or "KeyLocationInAppFolder"))
         {
+            // Recovery never writes through a link: what it leads to may be anybody's file.
+            if (new FileInfo(path).LinkTarget is not null)
+            {
+                throw new SupprocomSecretsException(
+                    "RecoveryRefusedForLink",
+                    $"{exception.Message} '{path}' is a link to '{FollowLink(path)}', so it wasn't replaced by the template. Repair that file, or remove the link.",
+                    exception);
+            }
+
             if (!File.Exists(templatePath))
             {
                 throw new SupprocomSecretsException(
