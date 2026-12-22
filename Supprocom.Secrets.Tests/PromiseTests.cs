@@ -43,6 +43,7 @@ public sealed class PromiseTests
         Disk.BeforeNewNameHook = null;
         Disk.CreatedHook = null;
         Disk.BeforeRightsHook = null;
+        SecretFolder.StatxIsMissing = false;
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(_app, (UnixFileMode)0b111_111_101);
         Directory.Delete(_root, recursive: true);
@@ -1863,6 +1864,12 @@ public sealed class PromiseTests
         }
 
         PackageAcceptanceTests.RunProcess("mkfifo", $"\"{pipe}\"", _root, expectedExitCode: 0);
+        Assert.That(CodeAtOnce(options, pipe), Is.EqualTo(which == "key" ? "InstallationKeyReadFailed" : "EnvFileReadFailed"));
+        PackageAcceptanceTests.RunProcess("test", $"-p \"{pipe}\"", _root, expectedExitCode: 0);
+    }
+
+    private string CodeAtOnce(SupprocomSecretsOptions options, string pipe)
+    {
         Task<string> code = Task.Run(() => Code(() => Start(options)));
         bool answered = ((IAsyncResult)code).AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(10));
         if (!answered)
@@ -1874,8 +1881,30 @@ public sealed class PromiseTests
         }
 
         Assert.That(answered, Is.True, "the start waits for the other end of the pipe");
-        Assert.That(code.GetAwaiter().GetResult(), Is.EqualTo(which == "key" ? "InstallationKeyReadFailed" : "EnvFileReadFailed"));
-        PackageAcceptanceTests.RunProcess("test", $"-p \"{pipe}\"", _root, expectedExitCode: 0);
+        return code.GetAwaiter().GetResult();
+    }
+
+    // An old C library has no statx, and some sandboxes forbid it.
+    [Test]
+    public async Task WithoutStatxTheFilesAreReadSavedAndRefusedAsWithIt()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("statx is Linux's.");
+        SecretFolder.StatxIsMissing = true;
+        // A start that took the file for a missing one would put this in its place.
+        File.WriteAllText(Path.Combine(_app, ".env.template"), "Password=\n");
+        Write("Password=" + Secret + "\n");
+
+        Assert.That(Start()["Password"], Is.EqualTo(Secret));
+        await new SupprocomSecretFileStore(Options()).SetAsync("Port", "25");
+        IConfiguration saved = Start();
+        Assert.That(saved["Password"], Is.EqualTo(Secret));
+        Assert.That(saved["Port"], Is.EqualTo("25"));
+
+        File.Delete(Env);
+        PackageAcceptanceTests.RunProcess("mkfifo", $"\"{Env}\"", _root, expectedExitCode: 0);
+        Assert.That(CodeAtOnce(Options(), Env), Is.EqualTo("EnvFileReadFailed"));
+        PackageAcceptanceTests.RunProcess("test", $"-p \"{Env}\"", _root, expectedExitCode: 0);
     }
 
     [Test]

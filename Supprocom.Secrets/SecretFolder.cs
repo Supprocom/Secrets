@@ -35,6 +35,9 @@ internal sealed class SecretFolder : IDisposable
     /// <summary>The user ID that owns a link itself, given its path and what the system says. The tests replace it.</summary>
     internal static Func<string, uint?, uint?> LinkOwnerOf { get; set; } = (_, owner) => owner;
 
+    /// <summary>Lets a test run as with a C library that has no statx.</summary>
+    internal static bool StatxIsMissing { get; set; }
+
     public static SecretFolder Open(string path)
     {
         if (!OperatingSystem.IsLinux())
@@ -128,22 +131,61 @@ internal sealed class SecretFolder : IDisposable
 
     private string Full(string name) => System.IO.Path.Combine(Path, name);
 
-    /// <summary>What has this name, with a link not followed; null when nothing can be seen there. Linux only.</summary>
-    private FileStatus? Status(string name) =>
-        _handle is not null && Statx(_handle, name, NoFollow, Wanted, out FileStatus status) == 0 ? status : null;
+    /// <summary>
+    /// What has this name, with a link not followed; null when nothing can be seen there, as File.Exists says. Any other
+    /// failure is an error, so that a file which is there is never taken for a missing one. Linux only.
+    /// </summary>
+    private FileFacts? Status(string name)
+    {
+        int file = OpenAt(name, PathOnly | NoLink | CloseOnExec);
+        if (file < 0)
+        {
+            int error = _handle is null ? _openError : Marshal.GetLastPInvokeError();
+            return NothingThere(error) ? null : throw Failure(Full(name), error);
+        }
+
+        using var handle = new SafeFileHandle(file, ownsHandle: true);
+        return StatusOf(handle);
+    }
+
+    private static bool NothingThere(int error) => error is NoSuchFile or NotAFolder or AccessDenied;
 
     /// <summary>Whether something other than a folder has this name, a link included.</summary>
     public bool Has(string name) => OperatingSystem.IsLinux()
-        ? Status(name) is { } status && (status.Mode & TypeBits) != FolderType
+        ? Status(name) is { } status && status.Type != FolderType
         : File.Exists(Full(name)) || new FileInfo(Full(name)).LinkTarget is not null;
 
-    /// <summary>The length of what has this name, a link not followed; zero when there is nothing.</summary>
+    /// <summary>
+    /// The length of what has this name; zero when there is nothing. Without statx it takes opening the file, and one that
+    /// can't be opened counts as zero, so that a search by length checks it and doesn't skip it.
+    /// </summary>
     public long LengthOf(string name)
     {
-        if (OperatingSystem.IsLinux())
-            return Status(name) is { } status ? (long)status.Size : 0;
-        var file = new FileInfo(Full(name));
-        return file.Exists ? file.Length : 0;
+        if (!OperatingSystem.IsLinux())
+        {
+            var info = new FileInfo(Full(name));
+            return info.Exists ? info.Length : 0;
+        }
+
+        if (Status(name) is not { } status)
+            return 0;
+        if (status.Size is { } size)
+            return size;
+        try
+        {
+            using SecretFile? file = OpenFile(name);
+            return file?.Length ?? 0;
+        }
+        // UGG override: UGG3106
+        // Guard: answers zero for a file whose length can't be told.
+        // From: a file that this account can't open, or a link.
+        // Not fixed there: they are what somebody put in the folder.
+        // Proof: PromiseTests.WithoutStatxTheFilesAreReadSavedAndRefusedAsWithIt
+        // Trace: the caller checks such a file instead of skipping it.
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
     }
 
     /// <summary>The rights of a file with this name; null when there is none, and on Windows.</summary>
@@ -151,9 +193,7 @@ internal sealed class SecretFolder : IDisposable
     {
         if (OperatingSystem.IsLinux())
         {
-            return Status(name) is { } status && (status.Mode & TypeBits) is not (FolderType or LinkType)
-                ? (UnixFileMode)(status.Mode & ModeBits)
-                : null;
+            return Status(name) is { } status && status.Type is not (FolderType or LinkType) ? status.Mode : null;
         }
 
         return !OperatingSystem.IsWindows() && File.Exists(Full(name)) ? File.GetUnixFileMode(Full(name)) : null;
@@ -176,7 +216,7 @@ internal sealed class SecretFolder : IDisposable
     public uint? Owner => _handle is not null && StatusOf(_handle) is { } status ? status.Owner : null;
 
     public bool EveryoneCanWrite => OperatingSystem.IsLinux()
-        ? _handle is not null && StatusOf(_handle) is { } status && ((UnixFileMode)status.Mode).HasFlag(UnixFileMode.OtherWrite)
+        ? _handle is not null && StatusOf(_handle) is { } status && status.Mode.HasFlag(UnixFileMode.OtherWrite)
         : !OperatingSystem.IsWindows() && File.GetUnixFileMode(Path).HasFlag(UnixFileMode.OtherWrite);
 
     /// <summary>
@@ -217,7 +257,7 @@ internal sealed class SecretFolder : IDisposable
         }
 
         if (_handle is null)
-            return null; // There is no such folder, or this account can't get to it.
+            return NothingThere(_openError) ? null : throw Failure(path, _openError);
         int file = OpenAt(name, NoLink | NonBlocking | CloseOnExec); // Reading is 0.
         if (file < 0)
         {
@@ -230,13 +270,18 @@ internal sealed class SecretFolder : IDisposable
         var handle = new SafeFileHandle(file, ownsHandle: true);
         try
         {
-            FileStatus? status = StatusOf(handle);
-            if (status is { } known && (known.Mode & TypeBits) is FolderType or PipeType or SocketType)
-                throw new IOException($"'{path}' is a folder, a pipe or a socket, not a file.");
+            FileFacts? status = StatusOf(handle);
+            string notAFile = $"'{path}' is a folder, a pipe or a socket, not a file.";
+            if (status?.Type is FolderType or PipeType or SocketType)
+                throw new IOException(notAFile);
             // .NET takes this lock when it reads, so that a writer which has the file for itself is waited for.
             if (Flock(handle, SharedWithoutWaiting) != 0 && Marshal.GetLastPInvokeError() == WouldBlock)
                 throw new IOException($"Another process is writing '{path}'.");
-            return new SecretFile(this, name, path, new FileStream(handle, FileAccess.Read), status);
+            var stream = new FileStream(handle, FileAccess.Read);
+            // Without statx a pipe shows only in this: it can't seek.
+            if (!stream.CanSeek && status?.Type != CharacterDeviceType)
+                throw new IOException(notAFile);
+            return new SecretFile(this, name, path, stream, status);
         }
         catch
         {
@@ -583,9 +628,18 @@ internal sealed class SecretFolder : IDisposable
     public static uint? OwnerOfPath(string path)
     {
         const int currentDirectory = -100;
-        // UGG override: UGG7001
-        // Why: Linux defines this number for the current folder.
-        return OperatingSystem.IsLinux() && Statx(currentDirectory, path, 0, Wanted, out FileStatus status) == 0 ? status.Owner : null;
+        if (!OperatingSystem.IsLinux() || StatxIsMissing)
+            return null;
+        try
+        {
+            // UGG override: UGG7001
+            // Why: Linux defines this number for the current folder.
+            return Statx(currentDirectory, path, 0, Wanted, out FileStatus status) == 0 ? status.Owner : null;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return null;
+        }
     }
 
     /// <summary>The group ID of an open file, or null when that can't be found out.</summary>
@@ -600,11 +654,44 @@ internal sealed class SecretFolder : IDisposable
     /// <summary>Windows only. Sets the access rules of a file.</summary>
     internal static void SetRules(string path, FileSecurity security) => new FileInfo(path).SetAccessControl(security);
 
-    internal static FileStatus? StatusOf(SafeFileHandle file)
+    /// <summary>
+    /// What an open file is; null off Linux. Where statx isn't there or fails, as in an old C library or sandbox, type and
+    /// rights come from .NET, and owner, group, names and length stay unknown.
+    /// </summary>
+    internal static FileFacts? StatusOf(SafeFileHandle file)
+    {
+        if (!OperatingSystem.IsLinux())
+            return null;
+        if (TryStatx(file, out FileStatus status))
+        {
+            return new FileFacts(
+                status.Mode & TypeBits, (UnixFileMode)(status.Mode & ModeBits), status.Owner, status.Group, status.LinkCount, (long)status.Size);
+        }
+
+        FileAttributes attributes = File.GetAttributes(file);
+        int type = attributes.HasFlag(FileAttributes.ReparsePoint) ? LinkType
+            : attributes.HasFlag(FileAttributes.Directory) ? FolderType
+            : RegularType;
+        return new FileFacts(type, File.GetUnixFileMode(file), null, null, null, null);
+    }
+
+    private static bool TryStatx(SafeFileHandle file, out FileStatus status)
     {
         const int theHandleItself = 0x1000; // Not a name under it.
-        return OperatingSystem.IsLinux() && Statx(file, "", theHandleItself, Wanted, out FileStatus status) == 0 ? status : null;
+        status = default;
+        if (StatxIsMissing)
+            return false;
+        try
+        {
+            return Statx(file, "", theHandleItself, Wanted, out status) == 0;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return false;
+        }
     }
+
+    internal readonly record struct FileFacts(int Type, UnixFileMode Mode, uint? Owner, uint? Group, uint? LinkCount, long? Size);
 
     private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
 
@@ -612,10 +699,10 @@ internal sealed class SecretFolder : IDisposable
     private const int WriteOnly = 0x1, Create = 0x40, OnlyNew = 0x80, NonBlocking = 0x800, CloseOnExec = 0x80000, PathOnly = 0x200000;
     private const int NotPermitted = 1, NoSuchFile = 2, WouldBlock = 11, AccessDenied = 13, NotAFolder = 20, ManyLinks = 40;
     private const int SharedWithoutWaiting = 1 | 4, ExclusiveWithoutWaiting = 2 | 4;
-    private const int NoFollow = 0x100;
     private const uint Wanted = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x200; // Type, rights, links, owner, group, size.
-    internal const int TypeBits = 0xF000, ModeBits = 0xFFF;
+    private const int TypeBits = 0xF000, ModeBits = 0xFFF;
     private const int PipeType = 0x1000, FolderType = 0x4000, LinkType = 0xA000, SocketType = 0xC000;
+    private const int CharacterDeviceType = 0x2000, RegularType = 0x8000;
 
     // The two flags here whose numbers differ between processors.
     private static bool OtherNumbers =>
@@ -696,7 +783,7 @@ internal sealed class SecretFolder : IDisposable
 
     // The start of struct statx. The size is that of the whole struct, which the system fills.
     [StructLayout(LayoutKind.Sequential, Size = 256)]
-    internal struct FileStatus
+    private struct FileStatus
     {
         public uint Mask;
         public uint BlockSize;
@@ -759,9 +846,9 @@ internal sealed class SecretFile : IDisposable
 {
     private readonly SecretFolder _folder;
     private readonly FileStream _stream;
-    private readonly SecretFolder.FileStatus? _status; // Linux, for a file that was opened to be read.
+    private readonly SecretFolder.FileFacts? _status; // Linux, for a file that was opened to be read.
 
-    internal SecretFile(SecretFolder folder, string name, string path, FileStream stream, SecretFolder.FileStatus? status)
+    internal SecretFile(SecretFolder folder, string name, string path, FileStream stream, SecretFolder.FileFacts? status)
     {
         _folder = folder;
         Name = name;
@@ -777,9 +864,9 @@ internal sealed class SecretFile : IDisposable
     /// <summary>Whether this is a new file that was never put in place, so that it goes when it is disposed.</summary>
     internal bool IsTemporary { get; set; }
 
-    public long Length => _status is { } status ? (long)status.Size : _stream.Length;
+    public long Length => _status?.Size ?? _stream.Length;
 
-    public UnixFileMode Mode => _status is { } status ? (UnixFileMode)(status.Mode & SecretFolder.ModeBits)
+    public UnixFileMode Mode => _status is { } status ? status.Mode
         : OperatingSystem.IsWindows() ? UnixFileMode.None
         : File.GetUnixFileMode(_stream.SafeFileHandle);
 
