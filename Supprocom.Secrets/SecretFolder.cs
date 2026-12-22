@@ -270,8 +270,7 @@ internal sealed class SecretFolder : IDisposable
                 throw new IOException(notAFile);
             // UGG override: UGG7001
             // Why: Linux defines these flags of flock.
-            // .NET takes this lock when it reads, so that a writer which has the file for itself is waited for.
-            if (Flock(handle, SharedWithoutWaiting) != 0 && Marshal.GetLastPInvokeError() == WouldBlock)
+            if (Flock(handle, SharedWithoutWaiting) != 0 && Marshal.GetLastPInvokeError() == WouldBlock) // .NET locks a file that it reads in this way too.
                 throw new IOException($"Another process is writing '{path}'.");
             var stream = new FileStream(handle, FileAccess.Read);
             // Without statx a pipe shows only in this: it can't seek.
