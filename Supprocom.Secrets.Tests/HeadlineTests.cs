@@ -204,6 +204,22 @@ public sealed class HeadlineTests
         Assert.That(Start().StandardOutput, Does.Contain("password=from-store port=25 typed=by hand"));
     }
 
+    [Test]
+    public void SeveralFirstStartsThatSaveAtOnceLoseNothingAndShareOneKey()
+    {
+        const int processes = 6;
+        Task.WaitAll([.. Enumerable.Range(0, processes).Select(index => Task.Factory.StartNew(
+            () => Start($"save Setting{index} value{index}"), TaskCreationOptions.LongRunning))]);
+
+        string text = File.ReadAllText(Env);
+        for (int index = 0; index < processes; index++)
+            Assert.That(text, Does.Contain($"Setting{index}=\"encrypted:v1:"));
+        Assert.That(
+            text.Split('\n').Where(line => line.Contains("encrypted:v1:")).Select(line => line.Split(':')[2]).Distinct().Count(),
+            Is.EqualTo(1), "one key for all values");
+        Assert.That(Start().StandardOutput, Does.Contain("port=25"), "a start opens every value, or it fails");
+    }
+
     // An adapter that is copied into an installed app.
 
     [Test]
