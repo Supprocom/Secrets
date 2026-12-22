@@ -26,6 +26,13 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
     /// <summary>Called with a folder and the error of its flush, zero for none; returns the error to act on. For tests.</summary>
     internal static Func<string, int, int>? FlushHook { get; set; }
 
+    /// <summary>The user ID that owns a link itself, not what it leads to. For tests.</summary>
+    internal static Func<string, uint?> LinkOwnerOf { get; set; } = path => OwnerOf(path, 0x100);
+
+    /// <summary>The user ID that owns an open key file. For tests.</summary>
+    internal static Func<SafeFileHandle, uint?> KeyOwnerOf { get; set; } =
+        file => Owner(result => StatxOpen(file, "", 0x1000, 0x8, result));
+
     public FileInstallationKeyStore(string path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -67,7 +74,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                     $"The existing installation key '{_path}' is unavailable.");
             }
 
-            return await ReadKeyAsync(cancellationToken).ConfigureAwait(false);
+            return await ReadKeyAsync(toEncryptWith: false, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -96,7 +103,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (File.Exists(_path))
-                return await ReadKeyAsync(cancellationToken).ConfigureAwait(false);
+                return await ReadKeyAsync(toEncryptWith: true, cancellationToken).ConfigureAwait(false);
 
             byte[] key = RandomNumberGenerator.GetBytes(KeySize);
             string temporary = Path.Combine(
@@ -247,8 +254,73 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
     [DllImport("libc", EntryPoint = "close", SetLastError = true)]
     private static extern int Close(int file);
 
-    private async Task<byte[]> ReadKeyAsync(CancellationToken cancellationToken)
+    // In a folder that every account can write to, anybody can put a key or a link to one. Returns why an account that
+    // owns one there may not be trusted with new values, or null when it's the app's account, root or the folder's owner.
+    private static SupprocomSecretsException? Stranger(string path, Func<uint?> ownerOf)
     {
+        if (!OperatingSystem.IsLinux())
+            return null;
+        string folder = Path.GetDirectoryName(path)!;
+        if (!File.GetUnixFileMode(folder).HasFlag(UnixFileMode.OtherWrite) || ownerOf() is not { } owner || owner == 0 ||
+            owner == EffectiveUser() || OwnerOf(folder) is not { } holder || owner == holder)
+        {
+            return null;
+        }
+
+        return new SupprocomSecretsException(
+            "KeyOfAnotherAccount",
+            $"'{path}' belongs to account {owner}, which owns neither the app nor the folder '{folder}', where every account can write, " +
+            "so nothing was encrypted with this key. Put a key of the app's account there, or keep the key in a folder that only the app can write to.");
+    }
+
+    // Looks at the key's name, and at each link that leads on from it.
+    private SupprocomSecretsException? LinkOfAStranger()
+    {
+        if (!OperatingSystem.IsLinux())
+            return null;
+        string path = _path;
+        for (int links = 0; links < 40 && new FileInfo(path).LinkTarget is { } target; links++)
+        {
+            if (Stranger(path, () => LinkOwnerOf(path)) is { } stranger)
+                return stranger;
+            path = Path.GetFullPath(target, SecretFile.RealPath(Path.GetDirectoryName(path)!));
+        }
+
+        return null;
+    }
+
+    private static uint? OwnerOf(string path, int flags = 0) => Owner(result => Statx(-100, path, flags, 0x8, result));
+
+    private static uint? Owner(Func<byte[], int> statx)
+    {
+        if (!OperatingSystem.IsLinux())
+            return null;
+        byte[] result = new byte[256];
+        try
+        {
+            return statx(result) == 0 ? BitConverter.ToUInt32(result, 20) : null;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
+    private static extern int Statx(int directory, string path, int flags, uint mask, byte[] result);
+
+    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
+    private static extern int StatxOpen(SafeFileHandle file, string path, int flags, uint mask, byte[] result);
+
+    [DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint EffectiveUser();
+
+    private async Task<byte[]> ReadKeyAsync(bool toEncryptWith, CancellationToken cancellationToken)
+    {
+        SupprocomSecretsException? stranger = LinkOfAStranger();
+        if (toEncryptWith && stranger is not null)
+            throw stranger;
+
         // What a link leads to may be any file of this account, so its rights are never changed.
         if (!OperatingSystem.IsWindows() && new FileInfo(_path).LinkTarget is not null)
             SecretFile.WarnIfEveryoneCanRead(_path, isKey: true);
@@ -258,11 +330,25 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         byte[] key;
         try
         {
-            key = await File.ReadAllBytesAsync(_path, cancellationToken).ConfigureAwait(false);
+            // The owner is that of the open file which is read.
+            await using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous);
+            if (OperatingSystem.IsLinux())
+                stranger ??= Stranger(SecretFile.RealPath(_path), () => KeyOwnerOf(stream.SafeFileHandle));
+            if (toEncryptWith && stranger is not null)
+                throw stranger;
+
+            using var buffer = new MemoryStream();
+            await stream.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+            key = buffer.ToArray();
+            CryptographicOperations.ZeroMemory(buffer.GetBuffer());
         }
         catch (OperationCanceledException)
         {
             throw;
+        }
+        catch (SupprocomSecretsException)
+        {
+            throw; // It is an InvalidOperationException too, which the next catch takes.
         }
             catch (Exception exception) when (
                 exception is IOException or UnauthorizedAccessException or InvalidOperationException or
@@ -289,7 +375,9 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
 
         try
         {
-            await MigrateLegacyKeyAsync(decodedKey, cancellationToken).ConfigureAwait(false);
+            // A rewritten file would be the app's own, and a stranger's key in it would pass for one.
+            if (stranger is null)
+                await MigrateLegacyKeyAsync(decodedKey, cancellationToken).ConfigureAwait(false);
             return decodedKey;
         }
         catch

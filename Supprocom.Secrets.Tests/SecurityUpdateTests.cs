@@ -759,6 +759,45 @@ public sealed partial class SecurityUpdateTests
         return plain;
     }
 
+    [TestCase("file")]
+    [TestCase("link")]
+    public async Task NothingIsEncryptedWithAStrangersKeyWhereEverybodyCanWrite(string what)
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("The owner of a file is read on Linux.");
+        using var folder = new Folder();
+        using var elsewhere = new Folder();
+        string path = folder.PathOf("app.key");
+        string target = what == "link" ? elsewhere.PathOf("real.key") : path;
+        // The legacy form, which a read would rewrite as a file of the app's own.
+        string content = Convert.ToBase64String(Key);
+        File.WriteAllText(target, content);
+        SetMode(target, OwnerOnly);
+        if (what == "link")
+            File.CreateSymbolicLink(path, target);
+        SetMode(folder.Path, OpenFolder | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite);
+        var linkOwner = FileInstallationKeyStore.LinkOwnerOf;
+        var keyOwner = FileInstallationKeyStore.KeyOwnerOf;
+        if (what == "link")
+            FileInstallationKeyStore.LinkOwnerOf = each => each == path ? 4242u : linkOwner(each);
+        else
+            FileInstallationKeyStore.KeyOwnerOf = _ => 4242u;
+        try
+        {
+            var store = new FileInstallationKeyStore(path);
+            Assert.That(await store.ReadExistingKeyAsync(), Is.EqualTo(Key), "reading goes on");
+            var error = Assert.ThrowsAsync<SupprocomSecretsException>(async () => await store.GetOrCreateKeyAsync())!;
+            Assert.That(error.Code, Is.EqualTo("KeyOfAnotherAccount"));
+            Assert.That(error.Message, Does.Contain(path).And.Contain("belongs to account 4242"));
+            Assert.That(File.ReadAllText(target), Is.EqualTo(content));
+        }
+        finally
+        {
+            FileInstallationKeyStore.LinkOwnerOf = linkOwner;
+            FileInstallationKeyStore.KeyOwnerOf = keyOwner;
+        }
+    }
+
     private static void AssumeUnix()
     {
         if (OperatingSystem.IsWindows())
