@@ -460,7 +460,7 @@ internal sealed class SecretFileRuntime
             return;
 
         IReadOnlySet<string> provided = _options.ProviderKeys ??
-            (await ProviderRuntime.LoadAsync(source, _options, [], cancellationToken).ConfigureAwait(false)).Keys
+            (await ProviderRuntime.LoadAsync(source, _options, [], cancellationToken).ConfigureAwait(false)).Values.Keys
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (saved.FirstOrDefault(provided.Contains) is { } key)
         {

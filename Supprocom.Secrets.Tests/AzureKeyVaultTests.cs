@@ -103,6 +103,63 @@ public sealed class AzureKeyVaultTests
         Assert.That(exception.Message, Does.Contain("my-vault").And.Contain(status.ToString()).And.Not.Contain("text from the service"));
     }
 
+    [TestCase("")]
+    [TestCase("API_KEY=made-up-old\n")]
+    public void ADisabledSecretStopsTheStart(string inFile)
+    {
+        var vault = new Vault { Secrets = { ["A"] = "made-up-a", ["API-x5F-KEY"] = "made-up-b" }, Disabled = { "API-x5F-KEY" } };
+        SupprocomSecretsException exception = StartFails(vault, inFile: inFile);
+        Assert.That(exception.Code, Is.EqualTo("ProviderSecretDisabled"));
+        Assert.That(exception.ToString(), Does.Contain("'API-x5F-KEY' (API_KEY)").And.Contain("options.AllowDisabledProviderSecrets = true").And.Not.Contain("made-up"));
+    }
+
+    [TestCase("", null)]
+    [TestCase("API_KEY=made-up-old\n", "made-up-old")]
+    public void AnAllowedDisabledSecretIsNamedOnEveryStart(string inFile, string? expected)
+    {
+        var vault = new Vault { Secrets = { ["A"] = "made-up-a", ["API-x5F-KEY"] = "made-up-b" }, Disabled = { "API-x5F-KEY" } };
+        InFolder(inFile, directory =>
+        {
+            for (int start = 0; start < 2; start++)
+            {
+                var notices = new List<SupprocomSecretsNotice>();
+                IConfiguration read = Start(vault, null, directory, options =>
+                {
+                    options.AllowDisabledProviderSecrets = true;
+                    options.OnNotice = notices.Add;
+                });
+                Assert.That(read["A"], Is.EqualTo("made-up-a"));
+                Assert.That(read["API_KEY"], Is.EqualTo(expected));
+                SupprocomSecretsNotice notice = notices.Single(item => item.Code == "ProviderSecretsDisabled");
+                Assert.That(notice.Keys, Is.EqualTo(new[] { "API_KEY" }));
+                Assert.That(notice.Message, Does.Contain("'API-x5F-KEY' (API_KEY)").And.Not.Contain("made-up-"));
+                Assert.That(notice.Message.Contains("ENVIRONMENT FILE FOR: API_KEY"), Is.EqualTo(expected is not null));
+            }
+        });
+    }
+
+    [Test]
+    public void AnExpiredSecretAndOneThatIsNotValidYetLoadTheirRealValues()
+    {
+        // Key Vault still gives them out; only its list shows the dates.
+        var vault = new Vault { Secrets = { ["Expired"] = "made-up-a", ["Early"] = "made-up-b" }, Expires = { ["Expired"] = 1 }, NotBefore = { ["Early"] = 4102444800 } };
+        InFolder("", directory =>
+        {
+            IConfiguration read = Start(vault, null, directory);
+            Assert.That(read["Expired"], Is.EqualTo("made-up-a"));
+            Assert.That(read["Early"], Is.EqualTo("made-up-b"));
+        });
+    }
+
+    [Test]
+    public void ASecretDeletedBetweenListingAndReadingStopsTheStart()
+    {
+        var vault = new Vault { Secrets = { ["A"] = "made-up-a", ["Gone"] = "made-up-b" }, DeletedAfterListing = { "Gone" } };
+        SupprocomSecretsException exception = StartFails(vault, inFile: "Gone=made-up-old\n");
+        Assert.That(exception.Code, Is.EqualTo("ProviderNotFound"));
+        Assert.That(exception.ToString(), Does.Contain("there is no secret 'Gone'").And.Not.Contain("made-up-"));
+    }
+
     [Test]
     public void OneUnreadableSecretStopsTheStartInsteadOfReturningTheOthers()
     {
@@ -129,22 +186,36 @@ public sealed class AzureKeyVaultTests
         Assert.That(exception.ToString(), Does.Contain("AADSTS7000215").And.Not.Contain("made-up"));
     }
 
-    private static SupprocomSecretsException StartFails(Vault vault, Credential? credential = null)
+    private static SupprocomSecretsException StartFails(Vault vault, Credential? credential = null, string inFile = "")
+    {
+        SupprocomSecretsException? exception = null;
+        InFolder(inFile, directory => exception = Assert.Throws<SupprocomSecretsException>(() => Start(vault, credential, directory)));
+        return exception!;
+    }
+
+    private static void InFolder(string inFile, Action<string> test)
     {
         string directory = Directory.CreateTempSubdirectory("supprocom-azure-").FullName;
         try
         {
-            File.WriteAllText(Path.Combine(directory, ".env"), "SUPPROCOM_SECRET_SOURCE=azure-keyvault://my-vault\n");
-            return Assert.Throws<SupprocomSecretsException>(() => new ConfigurationBuilder()
-                .AddSupprocomSecretsProvider(Provider(vault, credential))
-                .AddSupprocomSecrets(options => options.File.Directory = directory)
-                .Build())!;
+            File.WriteAllText(Path.Combine(directory, ".env"), "SUPPROCOM_SECRET_SOURCE=azure-keyvault://my-vault\n" + inFile);
+            test(directory);
         }
         finally
         {
             Directory.Delete(directory, recursive: true);
         }
     }
+
+    private static IConfiguration Start(Vault vault, Credential? credential, string directory, Action<SupprocomSecretsOptions>? configure = null) =>
+        new ConfigurationBuilder()
+            .AddSupprocomSecretsProvider(Provider(vault, credential))
+            .AddSupprocomSecrets(options =>
+            {
+                options.File.Directory = directory;
+                configure?.Invoke(options);
+            })
+            .Build();
 
     private static AzureKeyVaultProvider Provider(Vault vault, Credential? credential = null)
     {
@@ -182,6 +253,12 @@ public sealed class AzureKeyVaultTests
 
         public HashSet<string> Disabled { get; } = [];
 
+        public HashSet<string> DeletedAfterListing { get; } = [];
+
+        public Dictionary<string, long> Expires { get; } = [];
+
+        public Dictionary<string, long> NotBefore { get; } = [];
+
         public HashSet<string> Hosts { get; } = [];
 
         public string? Refused { get; init; }
@@ -213,11 +290,13 @@ public sealed class AzureKeyVaultTests
                     int from = int.Parse(Regex.Match(uri.Query, "from=([0-9]+)") is { Success: true } match ? match.Groups[1].Value : "0");
                     return Json(new
                     {
-                        value = Secrets.Keys.Skip(from).Take(PageSize).Select(item => new { id = Id(item), attributes = new { enabled = !Disabled.Contains(item) } }),
+                        value = Secrets.Keys.Skip(from).Take(PageSize).Select(item => new { id = Id(item), attributes = Attributes(item) }),
                         nextLink = from + PageSize < Secrets.Count ? $"https://{uri.Host}/secrets?api-version=7.6&from={from + PageSize}" : null
                     });
                 }
 
+                if (DeletedAfterListing.Contains(name))
+                    return Error(404);
                 if (name == Refused)
                     return Error(403);
                 if (request.Method == HttpMethod.Put)
@@ -227,6 +306,16 @@ public sealed class AzureKeyVaultTests
                 if (request.Method == HttpMethod.Delete)
                     Secrets.Remove(name);
                 return Json(new { id = Id(name), value, attributes = new { enabled = true } });
+            }
+
+            Dictionary<string, object> Attributes(string item)
+            {
+                var attributes = new Dictionary<string, object> { ["enabled"] = !Disabled.Contains(item) };
+                if (Expires.TryGetValue(item, out long expires))
+                    attributes["exp"] = expires;
+                if (NotBefore.TryGetValue(item, out long notBefore))
+                    attributes["nbf"] = notBefore;
+                return attributes;
             }
 
             string Id(string item) => $"https://{uri.Host}/secrets/{item}/0123456789abcdef0123456789abcdef";

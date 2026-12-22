@@ -10,18 +10,21 @@ namespace Supprocom.Secrets.AzureKeyVault;
 /// <summary>The secrets of one vault, under the names the app uses.</summary>
 internal sealed partial class AzureKeyVaultStore(SecretClient client, int parallelRequests) : ISecretStore
 {
-    /// <summary>Loads every enabled secret. A secret that can't be read fails the whole load.</summary>
+    public IReadOnlyDictionary<string, string> DisabledSecrets { get; private set; } = new Dictionary<string, string>();
+
+    /// <summary>Loads every enabled secret and names the disabled ones. A secret that can't be read fails the whole load.</summary>
     public async Task<IReadOnlyDictionary<string, string>> LoadAsync(CancellationToken cancellationToken = default)
     {
         var names = new List<string>();
+        var disabled = new List<string>();
         await RunAsync(null, async () =>
         {
             await foreach (SecretProperties secret in client.GetPropertiesOfSecretsAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (secret.Enabled != false)
-                    names.Add(secret.Name);
+                (secret.Enabled == false ? disabled : names).Add(secret.Name);
             }
         }).ConfigureAwait(false);
+        DisabledSecrets = disabled.ToDictionary(VaultNames.ToKey, StringComparer.OrdinalIgnoreCase);
 
         var settings = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var options = new ParallelOptions { MaxDegreeOfParallelism = parallelRequests, CancellationToken = cancellationToken };

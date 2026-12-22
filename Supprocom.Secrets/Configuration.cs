@@ -138,13 +138,22 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
         _options.ProviderKeys = null;
         if (source is not null)
         {
-            IReadOnlyDictionary<string, string> provided = await ProviderRuntime
+            (IReadOnlyDictionary<string, string> provided, IReadOnlyDictionary<string, string> disabled) = await ProviderRuntime
                 .LoadAsync(source, _options, _manualProviders, cancellationToken)
                 .ConfigureAwait(false);
             _options.ProviderKeys = provided.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
             _options.OverriddenKeys = [.. local.Values.Keys.Where(_options.ProviderKeys.Contains).Order(StringComparer.OrdinalIgnoreCase)];
             foreach ((string key, string value) in provided)
                 data[key] = value;
+            if (disabled.Count != 0)
+            {
+                string[] fromFile = [.. disabled.Keys.Where(local.Values.ContainsKey).Order(StringComparer.OrdinalIgnoreCase)];
+                _options.Notify(new SupprocomSecretsNotice(
+                    "ProviderSecretsDisabled",
+                    $"Disabled in '{ProviderResolver.SafeLabel(source)}', so the app doesn't get them from there: {ProviderRuntime.Describe(disabled)}." +
+                    (fromFile.Length == 0 ? "" : $" THE APP USES THE VALUE IN THE ENVIRONMENT FILE FOR: {string.Join(", ", fromFile)}.")) { Keys = [.. disabled.Keys] });
+            }
+
             if (_options.OverriddenKeys.Count != 0)
             {
                 _options.Notify(new SupprocomSecretsNotice(

@@ -2,6 +2,13 @@ namespace Supprocom.Secrets;
 
 public interface ISecretStore
 {
+    /// <summary>
+    /// The secrets that the last <see cref="LoadAsync"/> left out because they are disabled in the store: the setting's
+    /// name, and the name the store knows it by. The app doesn't start with one, unless
+    /// <see cref="SupprocomSecretsOptions.AllowDisabledProviderSecrets"/> is set.
+    /// </summary>
+    IReadOnlyDictionary<string, string> DisabledSecrets => new Dictionary<string, string>();
+
     Task<IReadOnlyDictionary<string, string>> LoadAsync(
         CancellationToken cancellationToken = default);
 

@@ -42,6 +42,12 @@ public sealed class SupprocomSecretsOptions
     /// </summary>
     public string? InstalledProvidersDirectory { get; set; }
 
+    /// <summary>
+    /// Whether the app may start although secrets are disabled in the provider's store, as in a vault that keeps old ones.
+    /// Each start then names them in <see cref="OnNotice"/>. Without this, one disabled secret stops the start.
+    /// </summary>
+    public bool AllowDisabledProviderSecrets { get; set; }
+
     public TimeSpan ProviderLoadTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     public CancellationToken StartupCancellationToken { get; set; }

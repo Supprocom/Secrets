@@ -17,7 +17,7 @@ internal static class ProviderRuntime
     }
 
     /// <summary>Loads every setting of the store, or fails. It never returns a part of them.</summary>
-    public static async Task<IReadOnlyDictionary<string, string>> LoadAsync(
+    public static async Task<ProvidedSettings> LoadAsync(
         Uri source,
         SupprocomSecretsOptions options,
         IReadOnlyList<ISecretStoreProvider> manualProviders,
@@ -49,7 +49,15 @@ internal static class ProviderRuntime
                 throw new SupprocomSecretsException("DuplicateProviderKey", $"'{label}' has '{key}' twice, in different letter case.");
         }
 
-        return settings;
+        IReadOnlyDictionary<string, string> disabled = store.DisabledSecrets;
+        if (disabled.Count != 0 && !options.AllowDisabledProviderSecrets)
+        {
+            throw new SupprocomSecretsException(
+                "ProviderSecretDisabled",
+                $"The app can't start, because secrets are disabled in '{label}': {Describe(disabled)}. Enable them, delete them, or set options.AllowDisabledProviderSecrets = true to start without them.");
+        }
+
+        return new ProvidedSettings(settings, disabled);
 
         async Task<T> RunAsync<T>(string failureCode, Func<Task<T>> action)
         {
@@ -79,6 +87,10 @@ internal static class ProviderRuntime
         }
     }
 
+    /// <summary>Names each secret as the store does, and the setting it stands for.</summary>
+    public static string Describe(IReadOnlyDictionary<string, string> secrets) =>
+        string.Join(", ", secrets.Select(item => item.Key == item.Value ? $"'{item.Value}'" : $"'{item.Value}' ({item.Key})"));
+
     private static string CodeOf(SecretStoreFailure failure) => failure switch
     {
         SecretStoreFailure.SignInFailed => "ProviderSignInFailed",
@@ -88,3 +100,8 @@ internal static class ProviderRuntime
         _ => "ProviderRequestFailed"
     };
 }
+
+/// <summary>What a store holds.</summary>
+/// <param name="Values">The settings.</param>
+/// <param name="Disabled">The secrets it holds but doesn't give out: the setting's name, and the store's own name for it.</param>
+internal sealed record ProvidedSettings(IReadOnlyDictionary<string, string> Values, IReadOnlyDictionary<string, string> Disabled);
