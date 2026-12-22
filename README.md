@@ -68,6 +68,7 @@ SUPPROCOM_SECRET_SOURCE=azure-keyvault://my-vault
 - **Sign-in** is Azure's standard one: a managed identity, `az login` or the `AZURE_…` variables.
 - **If both have a setting,** the vault's value is used, and the app names the settings in `.env` that aren't.
 - **If a secret can't be read,** the app doesn't start, and the error says why: sign-in, access, no such vault or no answer.
+- **A secret that is disabled in the vault** stops the start too. To start without such secrets, set `options.AllowDisabledProviderSecrets = true`. The app then names them at every start.
 
 Key Vault names allow only letters, digits and dashes:
 
