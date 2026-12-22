@@ -21,6 +21,9 @@ internal static class Disk
     /// <summary>Lets a test act right before a new file is put in place, when the name was free a moment ago.</summary>
     internal static Action<string>? BeforeNewNameHook { get; set; }
 
+    /// <summary>Lets a test act right before a new file is renamed, because the file system has no hard links.</summary>
+    internal static Action<string>? BeforeRenameHook { get; set; }
+
     /// <summary>Lets a test act right after a new file was created, before its rights are set.</summary>
     internal static Action<string>? CreatedHook { get; set; }
 
