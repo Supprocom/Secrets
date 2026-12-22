@@ -336,6 +336,8 @@ internal sealed class InstallationKeys(
         Func<SecretFolder, string, byte[], FilePermissionSnapshot, Task> replace,
         CancellationToken cancellationToken)
     {
+        // UGG override: UGG3105
+        // Why: there is nothing to do without an old key that can go.
         if (!MustRetireOldKey)
             return;
 
@@ -350,6 +352,8 @@ internal sealed class InstallationKeys(
             foreach (string name in settings.Names("*"))
             {
                 string path = Path.Combine(environmentDirectory, name);
+                // UGG override: UGG3002
+                // Why: the old key and the lock file hold no settings.
                 if (path == OldPath || name == FileLock.Name)
                     continue;
                 // A link is followed to read the file. One of a stranger is refused only when the file has to be written.
@@ -377,6 +381,8 @@ internal sealed class InstallationKeys(
 
                     if (EncryptAgain(path, content, old, key, stillNeeding) is { } changed)
                     {
+                        // UGG override: UGG1001
+                        // Why: the check of the links sets it while the path is resolved.
                         if (refused is not null)
                             throw refused;
                         await replace(folder, file, changed, rights).ConfigureAwait(false);
@@ -393,6 +399,8 @@ internal sealed class InstallationKeys(
             {
                 string files = string.Join(", ", stillNeeding.Select(file => $"'{file.Path}'"));
                 string codes = string.Join(", ", stillNeeding.Select(file => file.Code).Distinct());
+                // UGG override: UGG7001
+                // Why: one file is named in the singular.
                 (string need, string them) = stillNeeding.Count == 1 ? ("needs", "that file") : ("need", "those files");
                 warn(new SupprocomSecretsNotice(
                     "OldKeyStillNeeded",
@@ -517,16 +525,12 @@ internal sealed class InstallationKeys(
         if (IsContainer())
             yield break;
         string data = "";
+        // UGG override: UGG3106
+        // Why: an account without a usable home has no data folder, and a start that needs a key then says so.
         try
         {
             data = DataFolder();
         }
-        // UGG override: UGG3106
-        // Guard: leaves out the data folder of an account whose home can't be used.
-        // From: the operating system's answer when the folder is asked for.
-        // Not fixed there: the account has no home that it can write to.
-        // Proof: PromiseTests.AHomeThatCannotBeCreatedLeavesNoPlaceForAKey
-        // Trace: without another place for a key, the start fails with KeyLocationUnavailable.
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             // The account's home doesn't exist, or it can't write there.

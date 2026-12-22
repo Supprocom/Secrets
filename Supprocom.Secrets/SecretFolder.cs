@@ -176,12 +176,6 @@ internal sealed class SecretFolder : IDisposable
             using SecretFile? file = OpenFile(name);
             return file?.Length ?? 0;
         }
-        // UGG override: UGG3106
-        // Guard: answers zero for a file whose length can't be told.
-        // From: a file that this account can't open, or a link.
-        // Not fixed there: they are what somebody put in the folder.
-        // Proof: PromiseTests.WithoutStatxTheFilesAreReadSavedAndRefusedAsWithIt
-        // Trace: the caller checks such a file instead of skipping it.
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return 0;
@@ -274,6 +268,8 @@ internal sealed class SecretFolder : IDisposable
             string notAFile = $"'{path}' is a folder, a pipe or a socket, not a file.";
             if (status?.Type is FolderType or PipeType or SocketType)
                 throw new IOException(notAFile);
+            // UGG override: UGG7001
+            // Why: Linux defines these flags of flock.
             // .NET takes this lock when it reads, so that a writer which has the file for itself is waited for.
             if (Flock(handle, SharedWithoutWaiting) != 0 && Marshal.GetLastPInvokeError() == WouldBlock)
                 throw new IOException($"Another process is writing '{path}'.");
@@ -310,12 +306,6 @@ internal sealed class SecretFolder : IDisposable
                     options.UnixCreateMode = mode;
                 return new FileStream(path, options);
             }
-            // UGG override: UGG3106
-            // Guard: answers that another writer holds the lock.
-            // From: the operating system's refusal to open the lock file while another process holds it.
-            // Not fixed there: the other writer holds it on purpose.
-            // Proof: PromiseTests.ASaveWaitsForAnotherWriterUpToTheConfiguredTime
-            // Trace: the caller waits and tries again, and throws FileLockTimeout after the configured time.
             catch (IOException exception) when (
                 exception.HResult == windowsSharingViolation ||
                 (OperatingSystem.IsMacOS() && exception.HResult == macWouldBlock))
@@ -339,6 +329,8 @@ internal sealed class SecretFolder : IDisposable
         }
 
         var handle = new SafeFileHandle(file, ownsHandle: true);
+        // UGG override: UGG7001
+        // Why: Linux defines these flags of flock.
         if (Flock(handle, ExclusiveWithoutWaiting) != 0 && Marshal.GetLastPInvokeError() == WouldBlock)
         {
             handle.Dispose();
@@ -357,6 +349,8 @@ internal sealed class SecretFolder : IDisposable
         FileStream stream;
         if (OperatingSystem.IsLinux())
         {
+            // UGG override: UGG7001
+            // Why: a new file is for its owner alone.
             int file = OpenAt(name, WriteOnly | Create | OnlyNew | NoLink | CloseOnExec, (int)OwnerOnly);
             if (file < 0)
                 throw Failure(path, _handle is null ? _openError : Marshal.GetLastPInvokeError(), inFolder: true);
@@ -376,6 +370,8 @@ internal sealed class SecretFolder : IDisposable
             stream = new FileStream(path, options);
         }
 
+        // UGG override: UGG7001
+        // Why: a new file is temporary until it has been put in place.
         var temporary = new SecretFile(this, name, path, stream, status: null) { IsTemporary = true };
         try
         {
@@ -396,6 +392,8 @@ internal sealed class SecretFolder : IDisposable
         string name = $".supprocom-{Guid.NewGuid():N}.tmp";
         if (OperatingSystem.IsLinux())
         {
+            // UGG override: UGG7001
+            // Why: a new file is for its owner alone.
             int file = OpenAt(name, WriteOnly | Create | OnlyNew | NoLink | CloseOnExec, (int)OwnerOnly);
             if (file < 0)
                 return false;
@@ -404,17 +402,15 @@ internal sealed class SecretFolder : IDisposable
             return true;
         }
 
+        // UGG override: UGG3106
+        // Why: the failure is the answer that this account cannot create a file here.
         try
         {
+            // UGG override: UGG7001
+            // Why: nothing is written to the probe file, so it needs no buffer.
             using (new FileStream(Full(name), FileMode.CreateNew, FileAccess.Write, FileShare.None, 0, FileOptions.DeleteOnClose))
                 return true;
         }
-        // UGG override: UGG3106
-        // Guard: answers that this account can't write to the folder.
-        // From: the rights and the file system of the folder.
-        // Not fixed there: they are the choice of whoever installed the app.
-        // Proof: PromiseTests.AKeyThatCannotBeMovedIsReportedOnEveryStart
-        // Trace: the callers act on the answer and say so, such as with OldKeyNotMoved.
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return false;
@@ -429,7 +425,10 @@ internal sealed class SecretFolder : IDisposable
     {
         temporary.Close();
         if (OperatingSystem.IsLinux())
-            Check(Full(name), RenameAt(Held(Full(name)), temporary.Name, _handle!, name));
+        {
+            SafeFileHandle held = Held(Full(name));
+            Check(Full(name), RenameAt(held, temporary.Name, held, name));
+        }
         else
             Move(temporary.Path, Full(name), overwrite: true);
         temporary.IsTemporary = false;
@@ -447,7 +446,10 @@ internal sealed class SecretFolder : IDisposable
         Disk.BeforeNewNameHook?.Invoke(target);
         if (OperatingSystem.IsLinux())
         {
-            if (LinkAt(Held(target), temporary.Name, _handle!, name, 0) == 0)
+            SafeFileHandle held = Held(target);
+            // UGG override: UGG7001
+            // Why: zero is linkat without flags.
+            if (LinkAt(held, temporary.Name, held, name, 0) == 0)
             {
                 Delete(temporary.Name); // Before the folder is flushed, so that the disk gets one name for the file.
                 temporary.IsTemporary = false;
@@ -458,29 +460,27 @@ internal sealed class SecretFolder : IDisposable
             const int exists = 17, notImplemented = 38, notSupported = 95;
             if (error == exists)
                 return false;
+            // UGG override: UGG7001
+            // Why: Linux defines these error numbers.
             if (error is not (NotPermitted or notImplemented or notSupported))
                 throw Failure(target, error, inFolder: true);
             // This file system has no hard links, as FAT and some network mounts don't. The rename below only looks first,
             // so here two processes can still both be first.
             if (Status(name) is not null)
                 return false;
-            Check(target, RenameAt(_handle!, temporary.Name, _handle!, name));
+            Check(target, RenameAt(held, temporary.Name, held, name));
             temporary.IsTemporary = false;
             return true;
         }
 
+        // UGG override: UGG3106
+        // Why: the failure is the answer that the name is taken, and the caller then uses the file that is there.
         try
         {
             Move(temporary.Path, target, overwrite: false);
             temporary.IsTemporary = false;
             return true;
         }
-        // UGG override: UGG3106
-        // Guard: answers that the name is taken.
-        // From: a move that fails because another process put a file there first.
-        // Not fixed there: the other process is free to create it.
-        // Proof: PromiseTests.ANewFileGoesOnlyWhereTheNameIsFree
-        // Trace: the caller uses the file that is there.
         catch (IOException) when (File.Exists(temporary.Path) && File.Exists(target))
         {
             return false;
@@ -496,6 +496,8 @@ internal sealed class SecretFolder : IDisposable
             return;
         }
 
+        // UGG override: UGG7001
+        // Why: zero is unlinkat for a file.
         if (UnlinkAt(Held(Full(name)), name, 0) != 0 && Marshal.GetLastPInvokeError() is var error && error != NoSuchFile)
             throw Failure(Full(name), error, inFolder: true);
     }
@@ -532,11 +534,7 @@ internal sealed class SecretFolder : IDisposable
     public static void FlushAbove(string path)
     {
         // UGG override: UGG3105
-        // Guard: leaves Windows out, where folders are not flushed.
-        // From: the operating system that the program runs on.
-        // Not fixed there: it is a property of the platform.
-        // Proof: WindowsKeyTests.TheFoldersAboveAPathAreNotFlushedOnWindows
-        // Trace: none; on Windows the move of a new file writes its name through.
+        // Why: Windows does not flush folders.
         if (OperatingSystem.IsWindows())
             return;
         while (System.IO.Path.GetDirectoryName(path) is { } parent)
@@ -552,6 +550,8 @@ internal sealed class SecretFolder : IDisposable
     private void ThrowIfTheDiskFailed(int error)
     {
         const int ioError = 5; // The one number that means the disk reported an error.
+        // UGG override: UGG7001
+        // Why: Linux and macOS define this number for a disk error.
         if (error == ioError)
             throw new IOException($"The disk reported an error for '{Path}'.");
     }
@@ -567,6 +567,8 @@ internal sealed class SecretFolder : IDisposable
         else
         {
             const int macCloseOnExec = 0x1000000;
+            // UGG override: UGG7001
+            // Why: macOS defines this flag.
             file = Repeat(() => SysOpen(Path, macCloseOnExec));
         }
 
@@ -681,8 +683,12 @@ internal sealed class SecretFolder : IDisposable
         status = default;
         if (StatxIsMissing)
             return false;
+        // UGG override: UGG3106
+        // Why: without statx the file is looked at with what .NET offers.
         try
         {
+            // UGG override: UGG7001
+            // Why: Linux defines these flags of statx.
             return Statx(file, "", theHandleItself, Wanted, out status) == 0;
         }
         catch (EntryPointNotFoundException)
@@ -701,7 +707,11 @@ internal sealed class SecretFolder : IDisposable
     private const int SharedWithoutWaiting = 1 | 4, ExclusiveWithoutWaiting = 2 | 4;
     private const uint Wanted = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x200; // Type, rights, links, owner, group, size.
     private const int TypeBits = 0xF000, ModeBits = 0xFFF;
+    // UGG override: UGG7001
+    // Why: Linux defines these numbers for the types of files.
     private const int PipeType = 0x1000, FolderType = 0x4000, LinkType = 0xA000, SocketType = 0xC000;
+    // UGG override: UGG7001
+    // Why: Linux defines these numbers for the types of files.
     private const int CharacterDeviceType = 0x2000, RegularType = 0x8000;
 
     // The two flags here whose numbers differ between processors.
@@ -715,6 +725,8 @@ internal sealed class SecretFolder : IDisposable
     private SafeFileHandle Held(string path) => _handle ?? throw Failure(path, _openError, inFolder: true);
 
     /// <summary>A handle, or -1 with the error number; a folder that isn't held has none to give.</summary>
+    // UGG override: UGG7002
+    // Why: openat reads the mode only when it creates a file.
     private int OpenAt(string name, int flags, int mode = 0) =>
         _handle is null ? -1 : Repeat(() => SysOpenAt(_handle, name, flags, mode));
 
@@ -946,16 +958,12 @@ internal sealed class SecretFile : IDisposable
         if (!IsTemporary)
             return;
         IsTemporary = false;
+        // UGG override: UGG3106
+        // Why: a removed folder holds no temporary file, and the write reports its own error.
         try
         {
             _folder.Delete(Name);
         }
-        // UGG override: UGG3106
-        // Guard: takes a missing folder to mean that there's no temporary file.
-        // From: a folder that was removed while the file was written.
-        // Not fixed there: another program removed it.
-        // Proof: PromiseTests.AFolderRemovedDuringAWriteIsReportedAsAFailedWrite
-        // Trace: none; the write itself fails with its own error.
         catch (DirectoryNotFoundException)
         {
         }

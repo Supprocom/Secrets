@@ -445,18 +445,14 @@ internal sealed class SecretFileRuntime
 
         bool HoldsTheSameSettings(string path)
         {
+            // UGG override: UGG3106
+            // Why: another file in the folder that this package cannot read is not one that holds these settings.
             try
             {
                 using var reader = new StreamReader(new MemoryStream(ReadThrough(path))); // Skips a byte order mark.
                 return SecretDocumentParser.Parse(reader.ReadToEnd(), path).Values.Any(item =>
                     item.Value.Length != 0 && !EnvValueCipher.IsEncrypted(item.Value) && settings.Values.ContainsKey(item.Key));
             }
-            // UGG override: UGG3106
-            // Guard: answers that a file beside the settings doesn't hold them.
-            // From: the other files in the folder.
-            // Not fixed there: they aren't this package's files and may hold anything.
-            // Proof: PromiseTests.AFileThatIsNoEnvFileIsNotNamedBesideTheEncryptedOne
-            // Trace: none; such a file is not named in the ReadableCopies notice.
             catch (Exception exception) when (exception is SupprocomSecretsException or IOException or UnauthorizedAccessException)
             {
                 return false; // Not a .env file, and nothing in its name says that it is one.
@@ -489,6 +485,8 @@ internal sealed class SecretFileRuntime
     {
         if (OperatingSystem.IsWindows())
             return;
+        // UGG override: UGG3106
+        // Why: a warning that cannot be given must not stop the start.
         try
         {
             string real = InstallationKeys.RealPath(path);
@@ -499,12 +497,6 @@ internal sealed class SecretFileRuntime
                 "EnvFileReadableByAll",
                 $"Every account on this machine can read '{path}', and it holds settings in plain text. To close it: chmod o-rwx {quoted}"));
         }
-        // UGG override: UGG3106
-        // Guard: keeps a warning that fails from stopping the start.
-        // From: the file system, or the app's notice handler writing to a closed stream.
-        // Not fixed there: both are outside this package.
-        // Proof: PromiseTests.AWarningThatCannotBeGivenDoesNotStopTheStart
-        // Trace: none; the notice is in Notices when only its handler failed.
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ObjectDisposedException or SupprocomSecretsException)
         {
             // A right or a file that can't be read, or a closed standard error, must not stop the start.
@@ -711,6 +703,8 @@ internal sealed class SecretFileRuntime
     private static UnixFileMode LockMode(SecretFolder folder, string name)
     {
         const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        // UGG override: UGG7001
+        // Why: a lock file is always its owner's to read and write.
         UnixFileMode mode = folder.ModeOf(name) ?? owner;
         return owner |
             (mode.HasFlag(UnixFileMode.GroupWrite) ? UnixFileMode.GroupRead | UnixFileMode.GroupWrite : 0) |
@@ -740,16 +734,12 @@ internal sealed class SecretFileRuntime
             nameCount = file.LinkCount;
         }
 
+        // UGG override: UGG3103
+        // Why: the app asked for the template in place of a file that cannot be read, and the FileReset notice says why.
         try
         {
             return await OpenAsync(content, path, cancellationToken).ConfigureAwait(false) with { Rights = rights, NameCount = nameCount };
         }
-        // UGG override: UGG3103
-        // Guard: puts the template in the place of a file that can't be read, when the app asked for recovery.
-        // From: the .env file on the disk.
-        // Not fixed there: the file was damaged or lost its key outside the program.
-        // Proof: PromiseTests.NoSavingMethodResetsADamagedFile
-        // Trace: the FileReset notice gives the reason and the name under which the old file is kept.
         catch (SupprocomSecretsException exception) when (
             recover && _fileOptions.Recovery == SecretFileRecovery.QuarantineAndRestoreTemplate &&
             exception.Code is not ("InstallationKeyReadFailed" or "InstallationKeyReadDenied" or "KeyLocationUnavailable" or "KeyLocationInAppFolder"))
@@ -875,16 +865,12 @@ internal sealed class SecretFileRuntime
     {
         foreach ((string name, EnvValue value) in document.Comments.Where(item => EnvValueCipher.IsEncrypted(item.Value.Text)))
         {
+            // UGG override: UGG3106
+            // Why: a switched-off value whose key is not here has no effect and stays as it is.
             try
             {
                 return await _keys.ReadAsync(EnvValueCipher.KeyIdOf(name, value.Text), cancellationToken).ConfigureAwait(false);
             }
-            // UGG override: UGG3106
-            // Guard: tries the next switched-off value when the key of one isn't available.
-            // From: encrypted values in comments, which may come from another account or machine.
-            // Not fixed there: their key is not here.
-            // Proof: PromiseTests.ASwitchedOffValueOfAnotherAccountStaysAsItIs
-            // Trace: none; a comment has no effect, and the line stays in the file as it is.
             catch (SupprocomSecretsException)
             {
                 // Another account's value stays as it is.

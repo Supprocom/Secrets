@@ -67,11 +67,7 @@ internal static partial class SecretDocumentParser
             string line = lines[index];
             int start = line.Length - line.TrimStart().Length;
             // UGG override: UGG3105
-            // Guard: passes over blank lines.
-            // From: the .env file, where people separate settings with them.
-            // Not fixed there: a blank line is valid.
-            // Proof: PromiseTests.AnEmptyValueStaysVisiblyEmptyUntilItIsFilledIn
-            // Trace: none; a blank line holds no setting and stays in the file.
+            // Why: a blank line holds no setting.
             if (start == line.Length)
                 continue;
             if (line[start] == '#')
@@ -293,12 +289,6 @@ internal static partial class SecretDocumentParser
             element = document.RootElement.Clone();
             return true;
         }
-        // UGG override: UGG3106
-        // Guard: answers that the text isn't a JSON object.
-        // From: the content of the .env file.
-        // Not fixed there: a .env file is the normal content.
-        // Proof: SupprocomSecretsTests.JsonWithCommentsImportIsOneTimeAndPreservesOriginalBytes
-        // Trace: the text is then read as .env, which throws what it can't read.
         catch (SupprocomSecretsException)
         {
             element = default;

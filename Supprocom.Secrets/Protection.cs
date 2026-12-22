@@ -270,7 +270,10 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                 // A rewritten file would be the app's own, and a stranger's key in it would pass for one.
                 // Where the path is a link, the new file takes the link's place.
                 if (stranger is null)
-                    await MigrateLegacyKeyAsync(linked ? null : folder, key, cancellationToken).ConfigureAwait(false);
+                {
+                    using SecretFolder? own = linked ? SecretFolder.Open(Disk.FolderOf(_path)) : null;
+                    await MigrateLegacyKeyAsync(own ?? folder, key, cancellationToken).ConfigureAwait(false);
+                }
                 return key;
             }
             catch
@@ -322,6 +325,8 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
             }
             catch (SupprocomSecretsException)
             {
+                WarnKeyNotRestricted();
+                return;
             }
         }
 
@@ -371,23 +376,17 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         return decoded;
     }
 
-    private async Task MigrateLegacyKeyAsync(SecretFolder? located, byte[] key, CancellationToken cancellationToken)
+    private async Task MigrateLegacyKeyAsync(SecretFolder folder, byte[] key, CancellationToken cancellationToken)
     {
-        using SecretFolder? opened = located is null ? SecretFolder.Open(Disk.FolderOf(_path)) : null;
-        SecretFolder folder = located ?? opened!;
         try
         {
             SecretFile written;
+            // UGG override: UGG3106
+            // Why: a key of the old form in a folder that cannot be written reads the same as it is.
             try
             {
                 written = await WriteKeyAsync(folder, key, cancellationToken).ConfigureAwait(false);
             }
-            // UGG override: UGG3106
-            // Guard: leaves a key of the old form as it is when its folder can't be written.
-            // From: a key on a read-only folder or mount.
-            // Not fixed there: mounting it read-only is a valid choice.
-            // Proof: PromiseTests.AnOldFormOfKeyInAReadOnlyFolderStaysAsItIs
-            // Trace: none; both forms read as the same key.
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 return; // A read-only folder keeps the Base64 form, which reads the same.

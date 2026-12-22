@@ -17,10 +17,10 @@ internal static class EnvValueCipher
     // Why: Saved values are padded to this size, so that a ciphertext doesn't show how long a password is.
     private const int BlockSize = 64;
     private const byte EndOfValue = 0x80;
-    // UGG override: UGG7001
-    // Why: The format of saved values fixes this size; with another one, existing files couldn't be opened.
     private const int KeyIdLength = 8;
 
+    // UGG override: UGG7001
+    // Why: The format of saved values fixes this size; with another one, existing files couldn't be opened.
     public static string KeyId(ReadOnlySpan<byte> key) =>
         Convert.ToHexStringLower(HMACSHA256.HashData(key, "supprocom-secrets key id"u8))[..KeyIdLength];
 
