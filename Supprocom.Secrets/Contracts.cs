@@ -83,6 +83,6 @@ public interface IInstallationKeyStore
 
     Task<byte[]> ReadExistingKeyAsync(CancellationToken cancellationToken = default) =>
         throw new SupprocomSecretsException(
-            "InstallationKeyUnavailable",
+            "InstallationKeyStoreIncomplete",
             "The configured installation key store cannot read an existing key without creating one.");
 }

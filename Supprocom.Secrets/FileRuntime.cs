@@ -149,7 +149,7 @@ internal sealed class SecretFileRuntime
     public async Task<FileLoadResult> LoadAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ValidateFileNames();
+        ValidatePaths();
         DevelopmentSelection? development = SelectDevelopment();
 
         var names = new List<(string Name, string Template)>();
@@ -187,7 +187,7 @@ internal sealed class SecretFileRuntime
     public async Task<string> ReadDocumentAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ValidateFileNames();
+        ValidatePaths();
         OpenedFile file = await LoadFileAsync(_fileOptions.ActiveName, _fileOptions.TemplateName, recover: false, cancellationToken)
             .ConfigureAwait(false);
         return file.Document.RawText;
@@ -197,7 +197,7 @@ internal sealed class SecretFileRuntime
     {
         ArgumentNullException.ThrowIfNull(document);
         cancellationToken.ThrowIfCancellationRequested();
-        ValidateFileNames();
+        ValidatePaths();
         document = SecretDocumentEditor.Modernize(document, ActivePath, legacy: false);
         ValidateDocumentSemantics(SecretDocumentParser.Parse(document, ActivePath));
         CreateDirectory();
@@ -213,7 +213,7 @@ internal sealed class SecretFileRuntime
     public async Task<SecretFileProtectionState> GetStateAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ValidateFileNames();
+        ValidatePaths();
         using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
         return File.Exists(ActivePath)
             ? Classify(await ReadFileAsync(ActivePath, "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false), ActivePath)
@@ -223,7 +223,7 @@ internal sealed class SecretFileRuntime
     public async Task UnprotectAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ValidateFileNames();
+        ValidatePaths();
         if (_fileOptions.Protection == SecretFileProtection.None)
         {
             throw new SupprocomSecretsException(
@@ -313,7 +313,7 @@ internal sealed class SecretFileRuntime
     private async Task ChangeAsync(Func<ParsedSecretDocument, string> change, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ValidateFileNames();
+        ValidatePaths();
         CreateDirectory();
         using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
         OpenedFile file = await OpenOrTemplateAsync(ActivePath, _fileOptions.TemplateName, recover: false, cancellationToken).ConfigureAwait(false);
@@ -430,7 +430,7 @@ internal sealed class SecretFileRuntime
         }
     }
 
-    private static bool CanWriteFolder(string folder)
+    internal static bool CanWriteFolder(string folder)
     {
         string probe = Path.Combine(folder, $".supprocom-{Guid.NewGuid():N}.tmp");
         try
@@ -479,7 +479,16 @@ internal sealed class SecretFileRuntime
     /// <summary>The file itself when the path is a link, so that the plain text isn't left behind where the link leads.</summary>
     private static string FollowLink(string path) =>
         Guard("EnvFileReadFailed", path, () =>
-            new FileInfo(path) is { LinkTarget: not null } link ? link.ResolveLinkTarget(returnFinalTarget: true)!.FullName : path);
+        {
+            RefuseFolder(path);
+            return new FileInfo(path) is { LinkTarget: not null } link ? link.ResolveLinkTarget(returnFinalTarget: true)!.FullName : path;
+        });
+
+    private static void RefuseFolder(string path)
+    {
+        if (Directory.Exists(path))
+            throw new SupprocomSecretsException("EnvFileIsFolder", $"'{path}' is a folder, not a file.");
+    }
 
     private Task<FileLock> EnterAsync(CancellationToken cancellationToken, string? path = null)
     {
@@ -508,8 +517,7 @@ internal sealed class SecretFileRuntime
         var info = new FileInfo(path);
         if (!info.Exists || info.Length == 0)
         {
-            if (Directory.Exists(path))
-                throw new SupprocomSecretsException("EnvFileReadFailed", $"'{path}' is a folder, not a file.");
+            RefuseFolder(path);
             return File.Exists(templatePath)
                 ? new OpenedFile(await ReadTemplateAsync(templatePath, path, cancellationToken).ConfigureAwait(false), Protects(false), true, NeedsSaving: true)
                 : OpenedFile.Missing(path, Protects(false)) with { Exists = info.Exists };
@@ -522,7 +530,7 @@ internal sealed class SecretFileRuntime
         }
         catch (SupprocomSecretsException exception) when (
             recover && _fileOptions.Recovery == SecretFileRecovery.QuarantineAndRestoreTemplate &&
-            exception.Code is not ("InstallationKeyReadFailed" or "KeyLocationUnavailable"))
+            exception.Code is not ("InstallationKeyReadFailed" or "InstallationKeyReadDenied" or "KeyLocationUnavailable" or "KeyLocationInAppFolder"))
         {
             if (!File.Exists(templatePath))
             {
@@ -769,6 +777,8 @@ internal sealed class SecretFileRuntime
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
         ValidateFileName(fileName, nameof(fileName));
         string path = Path.Combine(DirectoryPath, fileName);
+        if (!File.Exists(path))
+            throw new SupprocomSecretsException("KeptCopyMissing", $"There is no '{path}'.");
         byte[] content = await ReadFileAsync(path, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
         return SecretFileProtectionCodec.IsEnvelope(content)
             ? await _keys.OpenOldFileAsync(content, path, cancellationToken).ConfigureAwait(false)
@@ -800,6 +810,12 @@ internal sealed class SecretFileRuntime
             if (beforeInstall is not null)
                 await beforeInstall(cancellationToken).ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
+        if (permissions?.LostGroup == true)
+        {
+            _options.Notify(new SupprocomSecretsNotice(
+                "GroupNotKept", $"'{path}' belonged to a group that this account isn't in, so that group can't use the file any more. Give it back with chgrp and chmod, or add this account to the group."));
+        }
+
         if (keep is not null)
             _options.Notify(keep.Notice with { Message = $"{keep.Notice.Message} The old file is '{keptAt}'." });
     }
@@ -842,7 +858,7 @@ internal sealed class SecretFileRuntime
             if (exception is IOException or UnauthorizedAccessException)
             {
                 throw new SupprocomSecretsException(
-                    failureCode, $"Unable to write '{path}' ({exception.GetType().Name}).", exception);
+                    CodeOf(failureCode, exception), $"Unable to write '{path}' ({exception.GetType().Name}).", exception);
             }
 
             throw;
@@ -868,6 +884,12 @@ internal sealed class SecretFileRuntime
         }
     }
 
+    /// <summary>
+    /// A missing permission has another remedy than, say, a full disk, so it has a code of its own: …Denied instead of …Failed.
+    /// </summary>
+    internal static string CodeOf(string failedCode, Exception exception) =>
+        exception is UnauthorizedAccessException ? failedCode.Replace("Failed", "Denied", StringComparison.Ordinal) : failedCode;
+
     private static T Guard<T>(string code, string path, Func<T> action)
     {
         try
@@ -876,7 +898,7 @@ internal sealed class SecretFileRuntime
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            throw new SupprocomSecretsException(code, $"Unable to use '{path}' ({exception.GetType().Name}).", exception);
+            throw new SupprocomSecretsException(CodeOf(code, exception), $"Unable to use '{path}' ({exception.GetType().Name}).", exception);
         }
     }
 
@@ -889,7 +911,7 @@ internal sealed class SecretFileRuntime
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new SupprocomSecretsException(
-                failureCode, $"Unable to read '{path}' ({exception.GetType().Name}).", exception);
+                CodeOf(failureCode, exception), $"Unable to read '{path}' ({exception.GetType().Name}).", exception);
         }
     }
 
@@ -953,7 +975,7 @@ internal sealed class SecretFileRuntime
                 $"Template '{templatePath}' must be plaintext canonical dotenv.");
         }
 
-        string text = SecretDocumentEditor.Modernize(DecodeText(content, templatePath, "InvalidTemplate"), templatePath, legacy: false);
+        string text = SecretDocumentEditor.Modernize(DecodeText(content, templatePath, "InvalidDocumentEncoding"), templatePath, legacy: false);
         ValidateDocumentSemantics(SecretDocumentParser.Parse(text, templatePath));
         return SecretDocumentParser.Parse(text, path);
     }
@@ -1005,7 +1027,7 @@ internal sealed class SecretFileRuntime
         ?? Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT")
         ?? Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT");
 
-    private void ValidateFileNames()
+    private void ValidatePaths()
     {
         ValidateFileName(_fileOptions.ActiveName, nameof(_fileOptions.ActiveName));
         ValidateFileName(_fileOptions.TemplateName, nameof(_fileOptions.TemplateName));
@@ -1015,6 +1037,8 @@ internal sealed class SecretFileRuntime
             nameof(_fileOptions.DevelopmentReplacementTemplateName));
         if (_fileOptions.DevelopmentName is not null)
             ValidateFileName(_fileOptions.DevelopmentName, nameof(_fileOptions.DevelopmentName));
+        if (File.Exists(DirectoryPath))
+            throw new SupprocomSecretsException("EnvDirectoryIsFile", $"'{DirectoryPath}' is a file, not a folder.");
     }
 
     private static void ValidateFileName(string name, string option)

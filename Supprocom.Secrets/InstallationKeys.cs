@@ -23,8 +23,16 @@ internal sealed class InstallationKeys(
         File.Exists(OldPath) &&
         (options.InstallationKeyPath is null || Path.GetFullPath(options.InstallationKeyPath) != Path.GetFullPath(OldPath));
 
-    /// <summary>Whether the key of 0.1.x can go. Root must not take a key from the account that uses it.</summary>
-    private bool CanRetireOldKey => OperatingSystem.IsWindows() || !Environment.IsPrivilegedProcess || BelongsToRoot(OldPath);
+    // Root must not take a key from the account that uses it.
+    private bool OldKeyIsOurs => OperatingSystem.IsWindows() || !Environment.IsPrivilegedProcess || BelongsToRoot(OldPath);
+
+    // An app that already runs keeps running with its old key when there's no better place for one. A container asks for one.
+    private bool OldKeyHasNowhereToGo => !IsContainer() && !HasConfiguredKey && FolderForNewKeys() is null;
+
+    private bool CanRetireOldKey => OldKeyIsOurs && !OldKeyHasNowhereToGo;
+
+    private bool HasConfiguredKey =>
+        options.InstallationKeyStore is not null || options.InstallationKeyPath is not null || KeyFromVariable() is not null;
 
     /// <summary>The key with this ID.</summary>
     public async Task<byte[]> ReadAsync(string keyId, CancellationToken cancellationToken)
@@ -84,7 +92,7 @@ internal sealed class InstallationKeys(
         : KeyFromVariable() is not null ? $"in the {Variable} variable"
         : options.InstallationKeyPath is { } path ? $"'{path}'"
         : HasOldKey && !CanRetireOldKey ? $"'{OldPath}'"
-        : $"'{Path.Combine(OwnDirectory(), $"{EnvValueCipher.KeyId(key)}.key")}'";
+        : $"'{OwnKey(EnvValueCipher.KeyId(key))}'";
 
     /// <summary>Whether the key that 0.1.x kept beside the file is still there and can go.</summary>
     public bool MustRetireOldKey => HasOldKey && CanRetireOldKey;
@@ -92,18 +100,27 @@ internal sealed class InstallationKeys(
     /// <summary>Says, on every start, that a copy of the folder can be read because its key is in it.</summary>
     public void WarnAboutKeyInFolder()
     {
-        if (HasOldKey && !CanRetireOldKey)
+        if (HasOldKey && OldKeyIsOurs && OldKeyHasNowhereToGo)
         {
-            warn(new SupprocomSecretsNotice("OldKeyNotMoved", $"'{OldPath}' belongs to another account, so it wasn't moved. Until that account starts the app, a copy of this folder can be read."));
+            (string code, string reason) = WhyNoKeyCanBeCreated();
+            warn(new SupprocomSecretsNotice(code, $"The key '{OldPath}' stays in the app's folder, so a copy of the folder can be read. {reason}"));
+        }
+        else if (HasOldKey && !CanRetireOldKey)
+        {
+            warn(new SupprocomSecretsNotice("OldKeyOfAnotherAccount", $"'{OldPath}' belongs to another account, so it wasn't moved. Until that account starts the app, a copy of this folder can be read."));
         }
         else if (HasOldKey)
         {
             warn(new SupprocomSecretsNotice("OldKeyNotMoved", $"The key '{OldPath}' can't be moved, because this account can't write to its folder. A copy of the folder can be read while it's there."));
         }
         else if (options.InstallationKeyStore is null && KeyFromVariable() is null &&
-                 options.InstallationKeyPath is { } path && Path.GetDirectoryName(Path.GetFullPath(path)) == environmentDirectory)
+                 options.InstallationKeyPath is { } path && IsInAppFolder(path))
         {
             warn(new SupprocomSecretsNotice("KeyInProtectedFolder", $"InstallationKeyPath '{path}' is in the folder it protects, so a copy of the folder can be read."));
+        }
+        else if (!HasConfiguredKey && KeyFolders().Where(IsInAppFolder).Where(Directory.Exists).SelectMany(folder => Directory.GetFiles(folder, "*.key")).ToArray() is { Length: > 0 } inside)
+        {
+            warn(new SupprocomSecretsNotice("KeyInProtectedFolder", $"{string.Join(", ", inside.Select(path => $"'{path}'"))} is in the app's folder, so a copy of the folder can be read. Move the key to a folder outside it, and set InstallationKeyPath to the file."));
         }
     }
 
@@ -112,14 +129,8 @@ internal sealed class InstallationKeys(
     {
         if (await ReadConfiguredAsync(create: true, cancellationToken).ConfigureAwait(false) is { } configured)
             return configured;
-        if (currentId is not null && OwnDirectoryOrNull() is { } known && File.Exists(Path.Combine(known, $"{currentId}.key")))
-        {
-            string path = Path.Combine(known, $"{currentId}.key");
-            byte[] current = await FileStore(path).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
-            return EnvValueCipher.KeyId(current) == currentId ? current : throw new SupprocomSecretsException(
-                "InstallationKeyUnavailable",
-                $"'{path}' holds another key than its name says, so somebody replaced it. Nothing was written with it.");
-        }
+        if (currentId is not null && OwnKey(currentId) is { } known)
+            return await ReadOwnAsync(known, cancellationToken).ConfigureAwait(false);
 
         if (HasOldKey && !CanRetireOldKey)
             return await FileStore(OldPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
@@ -149,7 +160,7 @@ internal sealed class InstallationKeys(
         byte[] old = await FileStore(OldPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            string? own = OwnDirectoryOrNull();
+            string? own = FolderForNewKeys();
             if (own is not null)
                 await FileInstallationKeyStore.KeepInDirectoryAsync(own, old, cancellationToken).ConfigureAwait(false);
             foreach (string path in Directory.GetFiles(environmentDirectory))
@@ -214,11 +225,20 @@ internal sealed class InstallationKeys(
         yield return () => ReadConfiguredAsync(create: false, cancellationToken);
         if (HasOldKey)
             yield return async () => await FileStore(OldPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
-        if (OwnDirectoryOrNull() is { } own && Directory.Exists(own))
+        foreach (string folder in KeyFolders().Where(Directory.Exists))
         {
-            foreach (string path in Directory.GetFiles(own, ownPattern))
-                yield return async () => await FileStore(path).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
+            foreach (string path in Directory.GetFiles(folder, ownPattern))
+                yield return async () => await ReadOwnAsync(path, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>Reads a key from the user's own data folder, where each file is named after the ID of its key.</summary>
+    private async Task<byte[]> ReadOwnAsync(string path, CancellationToken cancellationToken)
+    {
+        byte[] key = await FileStore(path).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
+        return EnvValueCipher.KeyId(key) == Path.GetFileNameWithoutExtension(path) ? key : throw new SupprocomSecretsException(
+            "InstallationKeyReplaced",
+            $"'{path}' holds another key than its name says, so somebody replaced it. Put the right one back. Nothing was written with this one.");
     }
 
     private async Task<byte[]?> ReadConfiguredAsync(bool create, CancellationToken cancellationToken)
@@ -246,13 +266,61 @@ internal sealed class InstallationKeys(
         Environment.SpecialFolder.LocalApplicationData,
         Environment.SpecialFolderOption.Create);
 
-    // A container's own user folder is gone when the container is replaced, and every saved value with it.
-    private static string? OwnDirectoryOrNull()
+    /// <summary>
+    /// Where this account's keys are: in its data folder, or in the folder that systemd keeps for a service. A container's
+    /// own folders are gone when it's replaced, and every saved value with them.
+    /// </summary>
+    private static IEnumerable<string> KeyFolders()
     {
         if (IsContainer())
-            return null;
-        string data = DataFolder();
-        return data.Length == 0 ? null : Path.Combine(data, "Supprocom.Secrets", "keys");
+            yield break;
+        string data = "";
+        try
+        {
+            data = DataFolder();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // The account's home doesn't exist, or it can't write there.
+        }
+
+        if (data.Length != 0)
+            yield return Path.Combine(data, "Supprocom.Secrets", "keys");
+        if (Environment.GetEnvironmentVariable("STATE_DIRECTORY")?.Split(':')[0] is { Length: > 0 } state && Path.IsPathFullyQualified(state))
+            yield return Path.Combine(state, "Supprocom.Secrets", "keys");
+    }
+
+    // A key inside the app's folder would leave with every copy of it, so none is created there.
+    private string? FolderForNewKeys() => KeyFolders().FirstOrDefault(folder => !IsInAppFolder(folder) && CanCreate(folder));
+
+    private static bool CanCreate(string folder)
+    {
+        while (!Directory.Exists(folder) && Path.GetDirectoryName(folder) is { } parent)
+            folder = parent;
+        return SecretFileRuntime.CanWriteFolder(folder);
+    }
+
+    private static string? OwnKey(string keyId) => KeyFolders().Select(folder => Path.Combine(folder, $"{keyId}.key")).FirstOrDefault(File.Exists);
+
+    private bool IsInAppFolder(string path) => IsInside(path, environmentDirectory) || IsInside(path, AppContext.BaseDirectory);
+
+    private static bool IsInside(string path, string folder)
+    {
+        string root = Path.TrimEndingDirectorySeparator(RealPath(folder));
+        return (RealPath(path) + Path.DirectorySeparatorChar).StartsWith(
+            Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar,
+            OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The path without links in it, so that a folder is recognized under any of its names.</summary>
+    private static string RealPath(string path)
+    {
+        path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if (Path.GetDirectoryName(path) is not { } parent)
+            return path;
+        string real = Path.Combine(RealPath(parent), Path.GetFileName(path));
+        FileSystemInfo item = Directory.Exists(real) ? new DirectoryInfo(real) : new FileInfo(real);
+        return item.Exists && item.LinkTarget is not null ? RealPath(item.ResolveLinkTarget(returnFinalTarget: true)!.FullName) : real;
     }
 
     private static bool IsContainer() =>
@@ -263,9 +331,21 @@ internal sealed class InstallationKeys(
     /// <summary>Files that Docker and Podman put into every container.</summary>
     internal static string[] ContainerMarkers { get; set; } = ["/.dockerenv", "/run/.containerenv"];
 
-    private static string OwnDirectory() => OwnDirectoryOrNull() ?? throw new SupprocomSecretsException(
-        "KeyLocationUnavailable",
-        $"There is no lasting place for a key: this is a container, or an account without a data folder. Set the {Variable} variable, or InstallationKeyPath to a mounted file, or keep a plain file with {PlainFileLine}.");
+    private string OwnDirectory()
+    {
+        if (FolderForNewKeys() is { } own)
+            return own;
+        (string code, string reason) = WhyNoKeyCanBeCreated();
+        throw new SupprocomSecretsException(code, reason);
+    }
+
+    private (string Code, string Reason) WhyNoKeyCanBeCreated()
+    {
+        string remedy = $"Set the {Variable} variable, or InstallationKeyPath to a file outside the app's folder that lasts, or keep a plain file with {PlainFileLine}";
+        return KeyFolders().FirstOrDefault() is { } folder && KeyFolders().All(IsInAppFolder)
+            ? ("KeyLocationInAppFolder", $"This account's data folder is inside the app's folder, so a copy of the app would take a key in '{folder}' with it. {remedy}")
+            : ("KeyLocationUnavailable", $"There is no lasting place for a key: this is a container, or an account without a data folder that it can write to. {remedy}");
+    }
 
     private static byte[]? KeyFromVariable()
     {
@@ -277,7 +357,7 @@ internal sealed class InstallationKeys(
         if (Convert.TryFromBase64String(text.Trim(), key, out int length) && length == key.Length)
             return key;
         throw new SupprocomSecretsException(
-            "InvalidInstallationKey",
+            "InvalidInstallationKeyVariable",
             $"The {Variable} variable must hold {FileInstallationKeyStore.KeySize} bytes as Base64.");
     }
 
@@ -288,6 +368,9 @@ internal sealed class InstallationKeys(
 
     /// <summary>How many names a file has, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? NameCountOf(string path) => FileFact(path, wanted: 0x4, offset: 16);
+
+    /// <summary>The group ID of a file, or <see langword="null"/> when that can't be found out.</summary>
+    internal static uint? GroupOf(string path) => FileFact(path, wanted: 0x10, offset: 24);
 
     private static uint? FileFact(string path, uint wanted, int offset)
     {

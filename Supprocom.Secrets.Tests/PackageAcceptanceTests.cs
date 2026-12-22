@@ -32,8 +32,8 @@ public sealed class PackageAcceptanceTests
         using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
         string[] entryNames = archive.Entries.Select(entry => entry.FullName).ToArray();
         Assert.That(entryNames, Does.Contain("lib/net10.0/Supprocom.Secrets.dll"));
-        Assert.That(entryNames, Does.Contain("buildTransitive/Supprocom.Secrets.props"));
-        Assert.That(entryNames, Does.Contain("buildTransitive/Supprocom.Secrets.targets"));
+        Assert.That(entryNames, Does.Contain("buildTransitive/net10.0/Supprocom.Secrets.props"));
+        Assert.That(entryNames, Does.Contain("buildTransitive/net10.0/Supprocom.Secrets.targets"));
         Assert.That(
             entryNames.Any(name => Path.GetFileName(name).Equals(".env", StringComparison.OrdinalIgnoreCase)),
             Is.False);
@@ -57,6 +57,27 @@ public sealed class PackageAcceptanceTests
             .Attribute("commit")?
             .Value;
         Assert.That(packageCommit, Is.EqualTo(expectedCommit));
+    }
+
+    [TestCase("Supprocom.Secrets")]
+    [TestCase("Supprocom.Secrets.AzureKeyVault")]
+    public void AnAppForAnOlderDotNetIsToldSoAtRestore(string package)
+    {
+        string packagePath = GetPackagePath();
+        using var root = new TemporaryDirectory();
+        string consumer = Path.Combine(root.Path, "older-consumer");
+        CreateConsumer(consumer, packagePath);
+        string project = Path.Combine(consumer, "Consumer.csproj");
+        Write(project, File.ReadAllText(project)
+            .Replace("<TargetFramework>net10.0<", "<TargetFramework>net8.0<")
+            .Replace("Include=\"Supprocom.Secrets\"", $"Include=\"{package}\""));
+        ProcessResult restore = RunProcess(
+            "dotnet",
+            "restore Consumer.csproj --configfile NuGet.config --nologo",
+            consumer,
+            environment: NuGetEnvironment(consumer));
+        Assert.That(restore.ExitCode, Is.Not.EqualTo(0));
+        Assert.That(restore.CombinedOutput, Does.Contain($"NU1202: Package {package} {PackageVersion} is not compatible with net8.0").And.Contain("supports: net10.0"));
     }
 
     [Test]

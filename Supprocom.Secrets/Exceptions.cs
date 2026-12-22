@@ -24,7 +24,8 @@ public enum SecretStoreFailure
     AccessDenied,
     NotFound,
     Unreachable,
-    RequestFailed
+    RequestFailed,
+    SecretNotFound
 }
 
 /// <summary>

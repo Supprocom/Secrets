@@ -65,7 +65,7 @@ public sealed class AzureKeyVaultTests
 
         await store.DeleteAsync("API_KEY");
         var missing = Assert.ThrowsAsync<SecretStoreException>(() => store.DeleteAsync("API_KEY"))!;
-        Assert.That(missing.Failure, Is.EqualTo(SecretStoreFailure.NotFound));
+        Assert.That(missing.Failure, Is.EqualTo(SecretStoreFailure.SecretNotFound));
         Assert.That(missing.Message, Does.Contain("'API-x5F-KEY'"));
     }
 
@@ -156,7 +156,7 @@ public sealed class AzureKeyVaultTests
     {
         var vault = new Vault { Secrets = { ["A"] = "made-up-a", ["Gone"] = "made-up-b" }, DeletedAfterListing = { "Gone" } };
         SupprocomSecretsException exception = StartFails(vault, inFile: "Gone=made-up-old\n");
-        Assert.That(exception.Code, Is.EqualTo("ProviderNotFound"));
+        Assert.That(exception.Code, Is.EqualTo("ProviderSecretNotFound"));
         Assert.That(exception.ToString(), Does.Contain("there is no secret 'Gone'").And.Not.Contain("made-up-"));
     }
 

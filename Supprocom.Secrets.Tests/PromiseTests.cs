@@ -22,7 +22,7 @@ public sealed class PromiseTests
         _app = Directory.CreateDirectory(Path.Combine(_root, "app")).FullName;
         InstallationKeys.ContainerMarkers = [];
         Variable("XDG_DATA_HOME", Path.Combine(_root, "this-machine"));
-        foreach (string name in new[] { "ASPNETCORE_ENVIRONMENT", "DOTNET_ENVIRONMENT", "DOTNET_RUNNING_IN_CONTAINER", "KUBERNETES_SERVICE_HOST", SecretDocumentParser.SourceKey, InstallationKeys.Variable })
+        foreach (string name in new[] { "ASPNETCORE_ENVIRONMENT", "DOTNET_ENVIRONMENT", "DOTNET_RUNNING_IN_CONTAINER", "KUBERNETES_SERVICE_HOST", "STATE_DIRECTORY", SecretDocumentParser.SourceKey, InstallationKeys.Variable })
             Variable(name, null);
     }
 
@@ -239,6 +239,218 @@ public sealed class PromiseTests
         AssertCopyIsUseless();
     }
 
+    [TestCase("the settings folder")]
+    [TestCase("a link to the settings folder")]
+    [TestCase("the program's folder")]
+    public void AKeyIsNeverCreatedInsideTheAppsFolder(string home)
+    {
+        string folder = home == "the program's folder" ? AppContext.BaseDirectory : _app;
+        if (home == "a link to the settings folder")
+        {
+            if (OperatingSystem.IsWindows())
+                Assert.Ignore("Links need a special right on Windows.");
+            folder = Directory.CreateSymbolicLink(Path.Combine(_root, "home"), _app).FullName;
+        }
+
+        string data = Path.Combine(folder, ".local", "share");
+        Variable("XDG_DATA_HOME", data);
+        try
+        {
+            Write("Password=" + Secret + "\n");
+            var exception = Assert.Throws<SupprocomSecretsException>(() => Start())!;
+            Assert.That(exception.Code, Is.EqualTo("KeyLocationInAppFolder"));
+            Assert.That(exception.Message, Does.Contain(data).And.Contain("SUPPROCOM_SECRETS_KEY").And.Contain("InstallationKeyPath"));
+            Assert.That(File.ReadAllText(Env), Is.EqualTo("Password=" + Secret + "\n"));
+            Assert.That(Directory.Exists(Path.Combine(data, "Supprocom.Secrets")), Is.False);
+
+            var options = Options();
+            options.File.InstallationKeyPath = Path.Combine(_root, "elsewhere", "app.key");
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+            Assert.That(options.Notices.Select(item => item.Code), Does.Not.Contain("KeyInProtectedFolder"));
+            Variable("XDG_DATA_HOME", Path.Combine(_root, "this-machine"));
+            AssertCopyIsUseless();
+        }
+        finally
+        {
+            if (home == "the program's folder" && Directory.Exists(Path.Combine(folder, ".local")))
+                Directory.Delete(Path.Combine(folder, ".local"), recursive: true);
+        }
+    }
+
+    [TestCase("/.local/share", "KeyLocationInAppFolder")]
+    [TestCase(null, "KeyLocationUnavailable")]
+    [TestCase("read-only", "KeyLocationUnavailable")]
+    public void AnAppFrom01KeepsRunningWhenItsKeyHasNowhereToGo(string? home, string code)
+    {
+        if (home is null && !OperatingSystem.IsLinux())
+            Assert.Ignore("Uses a folder in which nobody can create anything on Linux.");
+        if (home == "read-only")
+        {
+            if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+                Assert.Ignore("Needs a folder that this account can't write to.");
+            Directory.CreateDirectory(Path.Combine(_root, home), UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+
+        Variable("XDG_DATA_HOME", home is null ? "/proc/no-home" : home == "read-only" ? Path.Combine(_root, home) : _app + home);
+        byte[] old = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", old));
+        File.WriteAllBytes(OldKey, old);
+        for (int start = 0; start < 2; start++)
+        {
+            var options = Options();
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+            Assert.That(options.Notices.Single(item => item.Code == code).Message, Does.Contain(OldKey).And.Contain("InstallationKeyPath"), $"start {start + 1}");
+            Assert.That(File.Exists(OldKey), Is.True);
+        }
+
+        var moved = Options();
+        moved.File.InstallationKeyPath = Path.Combine(_root, "elsewhere", "app.key");
+        Assert.That(Start(moved)["Password"], Is.EqualTo(Secret));
+        Assert.That(File.Exists(OldKey), Is.False);
+        Assert.That(moved.Notices.Select(item => item.Code), Does.Not.Contain(code));
+        Variable("XDG_DATA_HOME", Path.Combine(_root, "this-machine"));
+        AssertCopyIsUseless();
+    }
+
+    [Test]
+    public async Task AKeyThatAlreadyLiesInsideTheAppsFolderWorksAndIsNamedOnEveryStart()
+    {
+        Write("Password=" + Secret + "\n");
+        Start();
+        string inside = Path.Combine(_app, ".local", "share");
+        Directory.CreateDirectory(Path.GetDirectoryName(inside)!);
+        Directory.Move(Path.Combine(_root, "this-machine"), inside);
+        Variable("XDG_DATA_HOME", inside);
+        string key = Directory.GetFiles(inside, "*.key", SearchOption.AllDirectories).Single();
+        for (int start = 0; start < 2; start++)
+        {
+            var options = Options();
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+            Assert.That(options.Notices.Single(item => item.Code == "KeyInProtectedFolder").Message, Does.Contain(key).And.Contain("InstallationKeyPath"), $"start {start + 1}");
+        }
+
+        await new SupprocomSecretFileStore(Options()).SetAsync("New", "1");
+        string outside = Path.Combine(_root, "app.key");
+        File.Move(key, outside);
+        var moved = Options();
+        moved.File.InstallationKeyPath = outside;
+        Assert.That(Start(moved)["Password"], Is.EqualTo(Secret));
+        Assert.That(moved.Notices.Select(item => item.Code), Does.Not.Contain("KeyInProtectedFolder"));
+    }
+
+    [Test]
+    public void AnAppInsideTheAccountsHomeStartsWithoutAWarning()
+    {
+        Variable("XDG_DATA_HOME", Path.Combine(_root, ".local", "share"));
+        Write("Password=" + Secret + "\n");
+        for (int start = 0; start < 2; start++)
+        {
+            var options = Options();
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+            Assert.That(options.Notices.Select(item => item.Code), Does.Not.Contain("KeyInProtectedFolder").And.Not.Contain("KeyLocationInAppFolder"));
+        }
+
+        Variable("XDG_DATA_HOME", Path.Combine(_root, "another-machine"));
+        AssertCopyIsUseless();
+    }
+
+    [Test]
+    public void AServiceWhoseHomeIsTheAppUsesTheFolderThatSystemdKeepsForIt()
+    {
+        string state = Path.Combine(_root, "state");
+        Variable("XDG_DATA_HOME", Path.Combine(_app, ".local", "share"));
+        Variable("STATE_DIRECTORY", OperatingSystem.IsWindows() ? null : state + ":" + state + "-2");
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Windows has no systemd.");
+        Write("Password=" + Secret + "\n");
+        Assert.That(Start()["Password"], Is.EqualTo(Secret));
+        Assert.That(Start()["Password"], Is.EqualTo(Secret));
+        Assert.That(Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single(), Does.StartWith(state + Path.DirectorySeparatorChar));
+        Variable("STATE_DIRECTORY", null);
+        AssertCopyIsUseless();
+    }
+
+    [Test]
+    public void AChosenKeyAnywhereInsideTheAppsFolderIsNamedOnEveryStart()
+    {
+        Write("Password=" + Secret + "\n");
+        for (int start = 0; start < 2; start++)
+        {
+            var options = Options();
+            options.File.InstallationKeyPath = Path.Combine(_app, "data", "keys", "app.key");
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+            Assert.That(options.Notices.Select(item => item.Code), Does.Contain("KeyInProtectedFolder"), $"start {start + 1}");
+        }
+    }
+
+    [Test]
+    public void AnAccountWithoutAHomeIsToldWhereAKeyCanGo()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("Uses a folder in which nobody can create anything on Linux.");
+        Variable("XDG_DATA_HOME", "/proc/no-home");
+        Write("Password=" + Secret + "\n");
+        var exception = Assert.Throws<SupprocomSecretsException>(() => Start())!;
+        Assert.That(exception.Code, Is.EqualTo("KeyLocationUnavailable"));
+        Assert.That(exception.Message, Does.Contain("InstallationKeyPath"));
+        Assert.That(File.ReadAllText(Env), Is.EqualTo("Password=" + Secret + "\n"));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public void TheFileKeepsItsGroupOrTheGroupLosesItsRights(bool canChange)
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("Groups are read on Linux only.");
+        string[] Groups(string option) => PackageAcceptanceTests.RunProcess("id", option, _root, expectedExitCode: 0).StandardOutput.Split((char[])[' ', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        string? other = Groups("-G").Except(Groups("-g")).FirstOrDefault();
+        if (other is null)
+            Assert.Ignore("This account is in one group only.");
+        Write("Password=" + Secret + "\n");
+        PackageAcceptanceTests.RunProcess("chgrp", $"{other} \"{Env}\"", _root, expectedExitCode: 0);
+        const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        const UnixFileMode shared = owner | UnixFileMode.GroupRead | UnixFileMode.GroupWrite;
+        File.SetUnixFileMode(Env, shared);
+        var options = Options();
+        Func<string, uint, uint, bool> change = FilePermissionSnapshot.ChangeOwner;
+        try
+        {
+            if (!canChange)
+                FilePermissionSnapshot.ChangeOwner = (_, _, _) => false;
+            Start(options);
+        }
+        finally
+        {
+            FilePermissionSnapshot.ChangeOwner = change;
+        }
+
+        Assert.That(File.ReadAllText(Env), Does.Contain("encrypted:v1:"));
+        Assert.That(InstallationKeys.GroupOf(Env) == uint.Parse(other!), Is.EqualTo(canChange));
+        Assert.That(File.GetUnixFileMode(Env), Is.EqualTo(canChange ? shared : owner));
+        Assert.That(options.Notices.Any(item => item.Code == "GroupNotKept"), Is.EqualTo(!canChange));
+    }
+
+    [Test]
+    public void EachCauseThatNeedsAnotherRemedyHasItsOwnCode()
+    {
+        Write("Password=" + Secret + "\n");
+        Variable(InstallationKeys.Variable, "not a key");
+        Assert.That(Code(() => Start()), Is.EqualTo("InvalidInstallationKeyVariable"));
+        Variable(InstallationKeys.Variable, null);
+        Start();
+        var store = new SupprocomSecretFileStore(Options());
+        Assert.That(Assert.ThrowsAsync<SupprocomSecretsException>(() => store.ReadKeptCopyAsync(".unreadable-1"))!.Code, Is.EqualTo("KeptCopyMissing"));
+        Variable("XDG_DATA_HOME", Path.Combine(_root, "another-machine"));
+        var options = Options();
+        options.File.InstallationKeyStore = new WriteOnlyKeyStore();
+        Assert.That(Code(() => Start(options)), Is.EqualTo("InstallationKeyStoreIncomplete"));
+    }
+
+    private sealed class WriteOnlyKeyStore : IInstallationKeyStore
+    {
+        public Task<byte[]> GetOrCreateKeyAsync(CancellationToken cancellationToken = default) => Task.FromResult(new byte[32]);
+    }
+
     [Test]
     public void AKeyThatCannotBeMovedIsReportedOnEveryStart()
     {
@@ -367,8 +579,8 @@ public sealed class PromiseTests
         File.WriteAllBytes(key, [.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
         byte[] before = File.ReadAllBytes(Env);
         var store = new SupprocomSecretFileStore(Options());
-        Assert.That(Assert.ThrowsAsync<SupprocomSecretsException>(() => store.ReplaceDocumentAsync("New=" + Secret))!.Code, Is.EqualTo("InstallationKeyUnavailable"));
-        Assert.That(Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("New", Secret))!.Code, Is.EqualTo("InstallationKeyUnavailable"));
+        Assert.That(Assert.ThrowsAsync<SupprocomSecretsException>(() => store.ReplaceDocumentAsync("New=" + Secret))!.Code, Is.EqualTo("InstallationKeyReplaced"));
+        Assert.That(Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("New", Secret))!.Code, Is.EqualTo("InstallationKeyReplaced"));
         Assert.That(File.ReadAllBytes(Env), Is.EqualTo(before));
     }
 
@@ -442,6 +654,8 @@ public sealed class PromiseTests
         Start();
         string key = Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single();
         Assert.That(File.GetUnixFileMode(key), Is.EqualTo(UnixFileMode.UserRead | UnixFileMode.UserWrite));
+        // Others may open the file, but its values aren't readable in it.
+        Assert.That(File.ReadAllText(Env), Does.Contain("Password=\"encrypted:v1:").And.Not.Contain(Secret));
     }
 
     // 2 and 5. Moving to another store is one line, and the code that reads IConfiguration stays as it is.
@@ -516,6 +730,7 @@ public sealed class PromiseTests
     [TestCase(SecretStoreFailure.SignInFailed, "ProviderSignInFailed")]
     [TestCase(SecretStoreFailure.AccessDenied, "ProviderAccessDenied")]
     [TestCase(SecretStoreFailure.NotFound, "ProviderNotFound")]
+    [TestCase(SecretStoreFailure.SecretNotFound, "ProviderSecretNotFound")]
     [TestCase(SecretStoreFailure.Unreachable, "ProviderUnreachable")]
     [TestCase(SecretStoreFailure.RequestFailed, "ProviderRequestFailed")]
     public void AStoreThatCannotBeUsedStopsTheStartAndNamesTheCause(SecretStoreFailure failure, string code)
@@ -575,7 +790,7 @@ public sealed class PromiseTests
 
     private static IEnumerable<TestCaseData> Failures()
     {
-        foreach (string situation in new[] { "folder instead of file", "no read access", "no write access", "file instead of folder", "lost key", "changed value" })
+        foreach (string situation in new[] { "folder instead of file", "no read access", "in use", "no write access", "file instead of folder", "lost key", "replaced key", "changed value" })
         {
             foreach ((string name, _) in Methods)
                 yield return new TestCaseData(situation, name);
@@ -593,39 +808,45 @@ public sealed class PromiseTests
         var options = Options();
         string code = situation switch
         {
-            "file instead of folder" => method is "SetAsync" or "DeleteAsync" or "ReplaceDocumentAsync" or "UpdateDocumentAsync" ? "EnvDirectoryCreateFailed" : "EnvFileMissing",
-            "folder instead of file" => "EnvFileReadFailed",
-            "no read access" => "EnvFileReadFailed",
-            "no write access" => "EnvFileWriteFailed",
+            "file instead of folder" => "EnvDirectoryIsFile",
+            "folder instead of file" => "EnvFileIsFolder",
+            "no read access" => "EnvFileReadDenied",
+            "in use" => "EnvFileReadFailed",
+            "no write access" => "EnvFileWriteDenied",
             "lost key" => "InstallationKeyUnavailable",
+            "replaced key" => "InstallationKeyReplaced",
             _ => "ValueAuthenticationFailed"
         };
         bool works = false;
+        using FileStream? inUse = situation == "in use" ? new FileStream(Env, FileMode.Open, FileAccess.Read, FileShare.None) : null;
         switch (situation)
         {
             case "folder instead of file":
                 File.Delete(Env);
                 Directory.CreateDirectory(Env);
-                works = method is "GetStateAsync";
-                code = method == "ReplaceDocumentAsync" ? "EnvFileWriteFailed" : method == "UnprotectAsync" ? "ProtectionFileMissing" : code;
                 break;
             case "no read access":
                 File.SetUnixFileMode(Env, UnixFileMode.None);
+                code = method is "GetStateAsync" or "UnprotectAsync" ? "ProtectionFileReadDenied" : code;
+                break;
+            case "in use":
                 code = method is "GetStateAsync" or "UnprotectAsync" ? "ProtectionFileReadFailed" : code;
                 break;
             case "no write access":
                 File.SetUnixFileMode(_app, UnixFileMode.UserRead | UnixFileMode.UserExecute);
                 works = method is "LoadAsync" or "ReadDocumentAsync" or "GetStateAsync" or "startup";
-                code = method == "UnprotectAsync" ? "ProtectionUnprotectWriteFailed" : code;
+                code = method == "UnprotectAsync" ? "ProtectionUnprotectWriteDenied" : code;
                 break;
             case "file instead of folder":
                 options.File.Directory = Env;
-                works = method is "LoadAsync" or "ReadDocumentAsync" or "GetStateAsync";
-                code = method == "UnprotectAsync" ? "ProtectionFileMissing" : code;
                 break;
             case "lost key":
                 Variable("XDG_DATA_HOME", Path.Combine(_root, "another-machine"));
                 works = method is "GetStateAsync" or "ReplaceDocumentAsync";
+                break;
+            case "replaced key":
+                File.WriteAllBytes(Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single(), [.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
+                works = method is "GetStateAsync";
                 break;
             default:
                 File.WriteAllText(Env, File.ReadAllText(Env).Replace("A=\"", "C=\""));

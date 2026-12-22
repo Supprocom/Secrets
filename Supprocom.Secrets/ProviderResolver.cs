@@ -47,7 +47,7 @@ internal static class ProviderResolver
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new SupprocomSecretsException(
-                "ProviderManifestReadFailed",
+                SecretFileRuntime.CodeOf("ProviderManifestReadFailed", exception),
                 $"Unable to read provider manifest '{path}'.",
                 exception);
         }

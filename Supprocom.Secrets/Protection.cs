@@ -115,7 +115,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new SupprocomSecretsException(
-                "InstallationKeyCreationFailed",
+                SecretFileRuntime.CodeOf("InstallationKeyCreationFailed", exception),
                 $"Unable to create installation key '{path}' ({exception.GetType().Name}).",
                 exception);
         }
@@ -170,7 +170,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new SupprocomSecretsException(
-                "InstallationKeyReadFailed",
+                SecretFileRuntime.CodeOf("InstallationKeyReadFailed", exception),
                 $"Unable to read installation key '{_path}' ({exception.GetType().Name}).",
                 exception);
         }
@@ -279,7 +279,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new SupprocomSecretsException(
-                "InstallationKeyMigrationFailed",
+                SecretFileRuntime.CodeOf("InstallationKeyMigrationFailed", exception),
                 $"Unable to replace the legacy installation key file '{_path}' with its canonical raw form.",
                 exception);
         }

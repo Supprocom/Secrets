@@ -83,7 +83,7 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
             0 => new(SecretStoreFailure.Unreachable, "the vault didn't answer.", exception),
             401 => new(SecretStoreFailure.SignInFailed, $"the vault didn't accept the sign-in ({answer}).", exception),
             403 => new(SecretStoreFailure.AccessDenied, $"the signed-in account has no access to {what} ({answer}).", exception),
-            404 when secret is not null => new(SecretStoreFailure.NotFound, $"there is no secret '{secret}' in the vault.", exception),
+            404 when secret is not null => new(SecretStoreFailure.SecretNotFound, $"there is no secret '{secret}' in the vault.", exception),
             404 => new(SecretStoreFailure.NotFound, $"there is no vault at this address ({answer}).", exception),
             _ => new(SecretStoreFailure.RequestFailed, $"{what} failed ({answer}).", exception)
         };
