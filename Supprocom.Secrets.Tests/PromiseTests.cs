@@ -1085,6 +1085,148 @@ public sealed class PromiseTests
             Assert.That(InstallationKeys.NameCountOf(target), Is.EqualTo(1));
     }
 
+    [TestCase("644", true)]
+    [TestCase("600", false)]
+    [TestCase("640", false)]
+    [TestCase("below a closed folder", false)]
+    [TestCase("all values encrypted", false)]
+    [TestCase("a space and a quote in the path", true)]
+    [TestCase("through a link", true)]
+    [TestCase("Development file", true)]
+    public void APlainFileThatEveryAccountCanReadIsNamedOnEveryStart(string situation, bool warned)
+    {
+        OpenToEveryone();
+        if (situation == "a space and a quote in the path")
+        {
+            _app = Directory.CreateDirectory(Path.Combine(_root, "it's an app")).FullName;
+            SetMode(_app, OpenFolder);
+        }
+
+        bool encrypted = situation == "all values encrypted";
+        string name = situation == "Development file" ? ".env.development" : ".env";
+        string file = Path.Combine(_app, name), read = file;
+        if (situation == "through a link")
+        {
+            string elsewhere = Directory.CreateDirectory(Path.Combine(_root, "elsewhere")).FullName;
+            SetMode(elsewhere, OpenFolder);
+            read = Path.Combine(elsewhere, "settings");
+            File.CreateSymbolicLink(file, read);
+        }
+
+        File.WriteAllText(read, "Password=" + Secret + "\n");
+        SetMode(read, situation switch { "600" => (UnixFileMode)0b110_000_000, "640" => (UnixFileMode)0b110_100_000, _ => (UnixFileMode)0b110_100_100 });
+        if (situation == "below a closed folder")
+            SetMode(_root, (UnixFileMode)0b111_101_000);
+        UnixFileMode before = ModeOf(read);
+        SupprocomSecretsOptions Plain()
+        {
+            var options = Options();
+            if (!encrypted)
+                options.File.Protection = SecretFileProtection.None;
+            if (situation == "Development file")
+                options.EnvironmentName = "Development";
+            return options;
+        }
+
+        string expected = $"Every account on this machine can read '{file}', and it holds settings in plain text. To close it: chmod o-rwx '{file.Replace("'", "'\\''")}'";
+        for (int start = 0; start < 2; start++)
+        {
+            var options = Plain();
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+            Assert.That(ReadableByAll(options.Notices), warned ? Is.EqualTo(new[] { expected }) : Is.Empty, $"start {start + 1}");
+        }
+
+        Assert.That(ModeOf(read), Is.EqualTo(before), "the file's rights are the owner's choice");
+        if (!warned)
+            return;
+        // The command in the notice does what it says.
+        string command = expected[(expected.IndexOf("To close it: ", StringComparison.Ordinal) + "To close it: ".Length)..];
+        using (var shell = System.Diagnostics.Process.Start("/bin/sh", ["-c", command]))
+        {
+            shell.WaitForExit();
+            Assert.That(shell.ExitCode, Is.Zero);
+        }
+
+        var after = Plain();
+        Start(after);
+        Assert.That(ReadableByAll(after.Notices), Is.Empty);
+    }
+
+    [Test]
+    public async Task SavingDoesNotRepeatTheNoticeOfAReadableFile()
+    {
+        OpenToEveryone();
+        Write("Password=" + Secret + "\n");
+        SetMode(Env, (UnixFileMode)0b110_100_100);
+        var options = Options();
+        options.File.Protection = SecretFileProtection.None;
+        var store = new SupprocomSecretFileStore(options);
+        await store.SetAsync("Other", "made-up");
+        Assert.That(ReadableByAll(store.Notices), Is.Empty);
+    }
+
+    [TestCase("plain")]
+    [TestCase("encrypted by this start")]
+    public void AKeptCopyDoesNotStayOpenToOthers(string copy)
+    {
+        OpenToEveryone();
+        Write("Password=" + Secret + "\n");
+        SetMode(Env, (UnixFileMode)0b110_000_000);
+        string kept = Path.Combine(_app, ".unreadable-made-up");
+        File.WriteAllText(kept, "Password=" + Secret + "\n");
+        SetMode(kept, (UnixFileMode)0b110_100_100);
+
+        var options = Options();
+        if (copy != "encrypted by this start")
+            options.File.Protection = SecretFileProtection.None;
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(ReadableByAll(options.Notices), Is.Empty);
+        Assert.That(ModeOf(kept), Is.EqualTo((UnixFileMode)0b110_000_000));
+        Assert.That(SecretFileProtectionCodec.IsEnvelope(File.ReadAllBytes(kept)), Is.EqualTo(copy == "encrypted by this start"));
+    }
+
+    [Test]
+    public void AFileThatTheAppCreatesIsForItsAccountOnlyEvenAfterAnOpenOneWasDeleted()
+    {
+        OpenToEveryone();
+        File.WriteAllText(Path.Combine(_app, ".env.template"), "Password=\n");
+        Write("Password=" + Secret + "\n");
+        SetMode(Env, (UnixFileMode)0b110_100_100);
+        var options = Options();
+        options.File.Protection = SecretFileProtection.None;
+        Start(options);
+        File.Delete(Env);
+        Start(options);
+        Assert.That(ModeOf(Env), Is.EqualTo((UnixFileMode)0b110_000_000));
+    }
+
+    private const UnixFileMode OpenFolder = (UnixFileMode)0b111_101_101;
+
+    private static string[] ReadableByAll(IReadOnlyList<SupprocomSecretsNotice> notices) =>
+        [.. notices.Where(item => item.Code == "EnvFileReadableByAll").Select(item => item.Message)];
+
+    private static UnixFileMode ModeOf(string path) => OperatingSystem.IsWindows() ? default : File.GetUnixFileMode(path);
+
+    /// <summary>Moves the test to folders that every account can reach; an account's own temporary folder may be closed.</summary>
+    private void OpenToEveryone()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Unix file modes.");
+        for (string? folder = Path.GetDirectoryName(_root); folder is not null; folder = Path.GetDirectoryName(folder))
+        {
+            if (ModeOf(folder).HasFlag(UnixFileMode.OtherExecute))
+                continue;
+            Directory.Delete(_root, recursive: true);
+            _root = Directory.CreateDirectory(Path.Combine("/tmp", "supprocom-promise-" + Guid.NewGuid().ToString("N"))).FullName;
+            _app = Directory.CreateDirectory(Path.Combine(_root, "app")).FullName;
+            Variable("XDG_DATA_HOME", Path.Combine(_root, "this-machine"));
+            break;
+        }
+
+        SetMode(_root, OpenFolder);
+        SetMode(_app, OpenFolder);
+    }
+
     [TestCase("InstallationKeyPath in a folder without access")]
     [TestCase("own key without access, and no key at InstallationKeyPath")]
     public void AnOldFileIsNotResetWhenItsKeyCannotBeRead(string where)
@@ -1148,6 +1290,52 @@ public sealed class PromiseTests
     }
 
     private static UnixFileMode ModeOfFile(string path) => OperatingSystem.IsWindows() ? default : File.GetUnixFileMode(path);
+
+    [Test]
+    public void WhatALinkAmongTheKeptCopiesLeadsToIsNotChanged()
+    {
+        OpenToEveryone();
+        Write("Password=" + Secret + "\n");
+        SetMode(Env, (UnixFileMode)0b110_000_000);
+        string elsewhere = Directory.CreateDirectory(Path.Combine(_root, "elsewhere")).FullName;
+        SetMode(elsewhere, OpenFolder);
+        string outside = Path.Combine(elsewhere, "somebody's file");
+        File.WriteAllText(outside, "Password=" + Secret + "\n");
+        SetMode(outside, (UnixFileMode)0b110_100_100);
+        string link = Path.Combine(_app, ".unreadable-made-up");
+        File.CreateSymbolicLink(link, outside);
+        var options = Options();
+        options.File.Protection = SecretFileProtection.None;
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(File.ReadAllText(outside), Is.EqualTo("Password=" + Secret + "\n"));
+        Assert.That(ModeOf(outside), Is.EqualTo((UnixFileMode)0b110_100_100));
+        Assert.That(ReadableByAll(options.Notices), Is.EqualTo(new[]
+        {
+            $"Every account on this machine can read '{link.Replace("'", "'\\''")}', and it holds settings in plain text. To close it: chmod o-rwx '{link.Replace("'", "'\\''")}'"
+        }));
+    }
+
+    [Test]
+    public void AFolderThatCannotBeSearchedForKeptCopiesIsSaid()
+    {
+        OnlyWhereModesStopThisAccount();
+        Write("Password=" + Secret + "\n");
+        var options = Options();
+        options.File.Protection = SecretFileProtection.None;
+        SetMode(_app, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        try
+        {
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        }
+        finally
+        {
+            SetMode(_app, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        Assert.That(
+            options.Notices.Where(item => item.Code == "KeptCopiesNotChecked").Select(item => item.Message),
+            Is.EqualTo(new[] { $"'{_app}' can't be searched for old copies with settings in plain text (UnauthorizedAccessException)." }));
+    }
 
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
     private SupprocomSecretsOptions WithRecovery(SupprocomSecretsOptions options)

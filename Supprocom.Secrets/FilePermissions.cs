@@ -9,7 +9,7 @@ internal sealed class FilePermissionSnapshot
 {
     private readonly FileSystemAccessRule[]? _windowsRules;
     private readonly bool _windowsRulesProtected;
-    private readonly UnixFileMode? _unixMode;
+    private UnixFileMode? _unixMode;
     private readonly uint? _owner;
     private readonly uint? _group;
 
@@ -47,6 +47,13 @@ internal sealed class FilePermissionSnapshot
         }
 
         return new FilePermissionSnapshot(File.GetUnixFileMode(path), InstallationKeys.OwnerOf(path), InstallationKeys.GroupOf(path));
+    }
+
+    /// <summary>The new file is the owner's alone, whatever the rights of the old one were.</summary>
+    public void CloseToOthers()
+    {
+        if (_unixMode is not null)
+            _unixMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     }
 
     public void Apply(string path)

@@ -356,6 +356,9 @@ internal sealed class SecretFileRuntime
             WarnAboutReadableFiles(file.Document);
         }
 
+        if (file.Exists)
+            WarnIfEveryoneCanRead(path, HoldsPlainValue);
+        CloseKeptCopies();
         return file;
     }
 
@@ -426,6 +429,109 @@ internal sealed class SecretFileRuntime
             catch (Exception exception) when (exception is SupprocomSecretsException or IOException or UnauthorizedAccessException)
             {
                 return true; // What can't be checked is named too.
+            }
+        }
+    }
+
+    /// <summary>
+    /// Says, on every load, that every account on the machine can read a file with settings in plain text. The file's
+    /// rights are the owner's choice, so they stay. It never stops a start.
+    /// </summary>
+    private void WarnIfEveryoneCanRead(string path, Func<string, bool> isPlain)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        try
+        {
+            string real = InstallationKeys.RealPath(path);
+            if (!File.GetUnixFileMode(real).HasFlag(UnixFileMode.OtherRead))
+                return;
+            // Others reach the file only when every folder on the way lets them through.
+            for (string? folder = Path.GetDirectoryName(real); folder is not null; folder = Path.GetDirectoryName(folder))
+            {
+                if (!File.GetUnixFileMode(folder).HasFlag(UnixFileMode.OtherExecute))
+                    return;
+            }
+
+            if (!isPlain(real))
+                return;
+            string quoted = "'" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+            _options.Notify(new SupprocomSecretsNotice(
+                "EnvFileReadableByAll",
+                $"Every account on this machine can read '{path}', and it holds settings in plain text. To close it: chmod o-rwx {quoted}"));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ObjectDisposedException or SupprocomSecretsException)
+        {
+            // A right or a file that can't be read, or a closed standard error, must not stop the start.
+        }
+    }
+
+    /// <summary>Whether a .env on the disk has a value, active or commented out, that isn't encrypted.</summary>
+    private static bool HoldsPlainValue(string path)
+    {
+        byte[] content = File.ReadAllBytes(path);
+        if (SecretFileProtectionCodec.IsEnvelope(content))
+            return false;
+        ParsedSecretDocument document = SecretDocumentParser.Parse(Encoding.UTF8.GetString(content), path);
+        return document.OldBlock is not null || document.Values.Values.Concat(document.Comments.Select(item => item.Value.Text))
+            .Any(value => value.Length != 0 && !EnvValueCipher.IsEncrypted(value));
+    }
+
+    // A kept copy is plain when it isn't the whole-file format. One that this account can't read can't be told apart.
+    private static bool IsPlainCopy(string path)
+    {
+        try
+        {
+            byte[] content = File.ReadAllBytes(path);
+            return content.Length != 0 && !SecretFileProtectionCodec.IsEnvelope(content);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Kept copies that stay plain, because nothing is encrypted, are no file that anybody edits, so group and others
+    /// lose their rights to them. Where that fails and everyone can read one, it is said. What a link leads to is never
+    /// changed: whoever can write to the folder could link any file of the app's account there.
+    /// </summary>
+    private void CloseKeptCopies()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        const UnixFileMode groupAndOthers = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                                            UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+        string[] copies;
+        try
+        {
+            copies = [.. KeptCopies()];
+        }
+        catch (SupprocomSecretsException exception)
+        {
+            _options.Notify(new SupprocomSecretsNotice(
+                "KeptCopiesNotChecked",
+                $"'{DirectoryPath}' can't be searched for old copies with settings in plain text ({exception.InnerException?.GetType().Name})."));
+            return;
+        }
+
+        foreach (string path in copies)
+        {
+            try
+            {
+                if (new FileInfo(path).LinkTarget is not null)
+                {
+                    WarnIfEveryoneCanRead(path, IsPlainCopy);
+                    continue;
+                }
+
+                UnixFileMode mode = File.GetUnixFileMode(path);
+                if ((mode & groupAndOthers) != 0 && IsPlainCopy(path))
+                    File.SetUnixFileMode(path, mode & ~groupAndOthers);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                WarnIfEveryoneCanRead(path, IsPlainCopy);
             }
         }
     }
@@ -753,7 +859,7 @@ internal sealed class SecretFileRuntime
             byte[] content = await ReadFileAsync(path, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
             if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content))
                 continue;
-            await InstallAsync(path, SecretFileProtectionCodec.Encrypt(content, key), null, null, "EnvFileWriteFailed", cancellationToken)
+            await InstallAsync(path, SecretFileProtectionCodec.Encrypt(content, key), null, null, "EnvFileWriteFailed", cancellationToken, ownerOnly: true)
                 .ConfigureAwait(false);
             _options.Notify(new SupprocomSecretsNotice(
                 "KeptCopyEncrypted", $"'{path}' held settings in plain text and is encrypted now. ReadKeptCopyAsync reads it."));
@@ -791,11 +897,14 @@ internal sealed class SecretFileRuntime
         KeptOriginal? keep,
         Func<CancellationToken, Task>? beforeInstall,
         string failureCode,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool ownerOnly = false)
     {
         string? keptAt = keep is null ? null : CreateUniqueSibling(path, keep.Prefix);
         path = FollowLink(path);
         FilePermissionSnapshot? permissions = Guard(failureCode, path, () => FilePermissionSnapshot.Capture(path));
+        if (ownerOnly)
+            permissions?.CloseToOthers();
         SupprocomSecretsException? unflushed = await WriteBesideAsync(path, content, permissions, failureCode, async () =>
         {
             if (keep is not null)

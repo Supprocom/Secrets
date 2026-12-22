@@ -478,7 +478,7 @@ internal sealed class InstallationKeys(
     }
 
     /// <summary>The path without links in it, so that a folder is recognized under any of its names.</summary>
-    private static string RealPath(string path)
+    internal static string RealPath(string path)
     {
         path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         if (Path.GetDirectoryName(path) is not { } parent)
