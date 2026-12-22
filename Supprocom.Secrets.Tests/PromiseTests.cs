@@ -662,7 +662,9 @@ public sealed class PromiseTests
             var exception = Assert.Throws<SupprocomSecretsException>(() => Start(Configured(chosen)))!;
             TestContext.Progress.WriteLine($"MESSAGE [{situation}] {exception.Message}");
             Assert.That(exception.Code, Is.EqualTo(closed is null ? "InstallationKeyUnavailable" : "InstallationKeyReadDenied"));
-            Assert.That(exception.InnerException, closed is null ? Is.Null : Is.TypeOf<UnauthorizedAccessException>());
+            // What the app's own key store said stays reachable.
+            Assert.That(exception.InnerException, situation == "own store with a missing file" ? Is.TypeOf<SupprocomSecretsException>()
+                : closed is null ? Is.Null : Is.TypeOf<UnauthorizedAccessException>());
             Assert.That(exception.Message, Is.EqualTo(expected));
             Assert.That(exception.Message, Does.Not.Contain(Secret).And.Not.Contain(Convert.ToBase64String(key)).And.Not.Contain(Convert.ToHexString(key)));
             Assert.That(File.ReadAllText(Env), Is.EqualTo(encrypted));
@@ -930,6 +932,7 @@ public sealed class PromiseTests
             : Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName, "chosen.key");
         var first = Options();
         first.File.InstallationKeyPath = chosen;
+        Write("Password=" + Secret + "\n");
         Start(first);
         byte[] encrypted = File.ReadAllBytes(Env);
         // Every path through a link that leads to itself fails with "too many levels of symbolic links".
@@ -951,6 +954,7 @@ public sealed class PromiseTests
     public void AnOldFileIsNotResetWhenTheKeyFolderCannotBeListed(string mode)
     {
         OnlyWhereModesStopThisAccount();
+        Write("Password=" + Secret + "\n");
         Start();
         string key = Directory.GetFiles(OwnKeys, "*.key").Single();
         File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", File.ReadAllBytes(key)));
@@ -991,6 +995,7 @@ public sealed class PromiseTests
         var options = Options();
         string chosen = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName, "chosen.key");
         options.File.InstallationKeyStore = new FileInstallationKeyStore(chosen);
+        Write("Password=" + Secret + "\n");
         Start(options);
         File.Delete(chosen);
         options = Options();
@@ -1604,6 +1609,13 @@ public sealed class PromiseTests
             options.File.Protection = SecretFileProtection.None;
             File.WriteAllText(Env, "Password=" + Secret + "\nthis is not a setting\n");
             using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+            // Everybody may read what is new in this folder.
+            var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+            var app = new DirectoryInfo(_app);
+            DirectorySecurity open = app.GetAccessControl(AccessControlSections.Access);
+            open.AddAccessRule(new FileSystemAccessRule(
+                everyone, FileSystemRights.Read, InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            app.SetAccessControl(open);
             var file = new FileInfo(Env);
             var rules = new FileSecurity();
             rules.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
@@ -1612,12 +1624,18 @@ public sealed class PromiseTests
 
             Start(options);
 
-            var kept = new FileInfo(Directory.GetFiles(_app, ".unreadable-*").Single());
-            IEnumerable<IdentityReference> readers = kept.GetAccessControl(AccessControlSections.Access)
-                .GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
-                .Cast<FileSystemAccessRule>()
-                .Select(rule => rule.IdentityReference);
-            Assert.That(readers, Is.EqualTo(new IdentityReference[] { identity.User! }));
+            string beside = Path.Combine(_app, "new file");
+            File.WriteAllText(beside, "");
+            Assert.That(Readers(beside), Does.Contain(everyone), "a new file gets the folder's rules");
+            Assert.That(Readers(Directory.GetFiles(_app, ".unreadable-*").Single()), Is.EqualTo(new IdentityReference[] { identity.User! }));
+
+            static IdentityReference[] Readers(string path) =>
+            [
+                .. new FileInfo(path).GetAccessControl(AccessControlSections.Access)
+                    .GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
+                    .Cast<FileSystemAccessRule>()
+                    .Select(rule => rule.IdentityReference)
+            ];
         }
     }
 

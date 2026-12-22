@@ -572,9 +572,21 @@ internal sealed class InstallationKeys(
             return path;
         string real = Path.Combine(RealPath(parent), Path.GetFileName(path));
         FileSystemInfo item = Directory.Exists(real) ? new DirectoryInfo(real) : new FileInfo(real);
-        return item.Exists && item.LinkTarget is not null && item.ResolveLinkTarget(returnFinalTarget: true) is { } target
-            ? RealPath(target.FullName)
-            : real;
+        if (!item.Exists || item.LinkTarget is null)
+            return real;
+        FileSystemInfo? target;
+        // UGG override: UGG3106
+        // Why: a link that leads to itself leads nowhere, and whoever opens it gets the error.
+        try
+        {
+            target = item.ResolveLinkTarget(returnFinalTarget: true);
+        }
+        catch (IOException)
+        {
+            return real;
+        }
+
+        return target is null ? real : RealPath(target.FullName);
     }
 
     private static bool IsContainer() =>
