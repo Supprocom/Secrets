@@ -137,7 +137,8 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
     /// <summary>
     /// Writes a complete key file and puts it in place; false when another process was first, and then its key stays. It
     /// returns when the disk has the key under its name, so no value is ever encrypted with a key that a power failure
-    /// could take away. Without hard links, two processes can still both be first: see <see cref="SecretFolder.AddIfFree"/>.
+    /// could take away. Only a file system that can neither link nor rename without replacing lets two processes both be
+    /// first: see <see cref="SecretFolder.AddIfFree"/>.
     /// </summary>
     private static async Task<bool> InstallAsync(string path, byte[] key, CancellationToken cancellationToken)
     {

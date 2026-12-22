@@ -38,6 +38,12 @@ internal sealed class SecretFolder : IDisposable
     /// <summary>Lets a test run as with a C library that has no statx.</summary>
     internal static bool StatxIsMissing { get; set; }
 
+    /// <summary>Lets a test act as on a file system without hard links.</summary>
+    internal static bool HardLinksAreMissing { get; set; }
+
+    /// <summary>Lets a test act as on a system where every rename replaces what has the name.</summary>
+    internal static bool RenameAlwaysReplaces { get; set; }
+
     public static SecretFolder Open(string path)
     {
         if (!OperatingSystem.IsLinux())
@@ -434,9 +440,9 @@ internal sealed class SecretFolder : IDisposable
     }
 
     /// <summary>
-    /// Puts a new file of this folder under a name only if nothing has that name, and says whether it did. On Linux, a
-    /// rename only looks first, so of two processes both could be first, and one would replace the other's file. A hard
-    /// link can't replace anything.
+    /// Puts a new file of this folder under a name only if nothing has that name, and says whether it did. On Linux, an
+    /// ordinary rename replaces what has the name, so of two processes both could be first, and one would lose its file. A
+    /// hard link can't replace anything, nor can renameat2 where there are no hard links.
     /// </summary>
     public bool AddIfFree(SecretFile temporary, string name)
     {
@@ -446,28 +452,28 @@ internal sealed class SecretFolder : IDisposable
         if (OperatingSystem.IsLinux())
         {
             SafeFileHandle held = Held(target);
-            // UGG override: UGG7001
-            // Why: zero is linkat without flags.
-            if (LinkAt(held, temporary.Name, held, name, 0) == 0)
-            {
+            int error = TryLink(held, temporary.Name, name);
+            if (error == 0)
                 Delete(temporary.Name); // Before the folder is flushed, so that the disk gets one name for the file.
-                temporary.IsTemporary = false;
-                return true;
+            else if (error is NotPermitted or NotImplemented or NotSupported)
+            {
+                // This file system has no hard links, as FAT and some network mounts don't.
+                error = TryRenameWithoutReplacing(held, temporary.Name, name, target);
+                if (error is Invalid or NotImplemented or NotSupported)
+                {
+                    // It can't do this either. The next rename replaces, so two processes can still both be first here.
+                    if (Status(name) is not null)
+                        return false;
+                    Disk.BeforeRenameHook?.Invoke(target);
+                    Check(target, RenameAt(held, temporary.Name, held, name));
+                    error = 0;
+                }
             }
 
-            int error = Marshal.GetLastPInvokeError();
-            const int exists = 17, notImplemented = 38, notSupported = 95;
-            if (error == exists)
+            if (error == AlreadyExists)
                 return false;
-            // UGG override: UGG7001
-            // Why: Linux defines these error numbers.
-            if (error is not (NotPermitted or notImplemented or notSupported))
+            if (error != 0)
                 throw Failure(target, error, inFolder: true);
-            // This file system has no hard links, as FAT and some network mounts don't. The rename below only looks first,
-            // so here two processes can still both be first.
-            if (Status(name) is not null)
-                return false;
-            Check(target, RenameAt(held, temporary.Name, held, name));
             temporary.IsTemporary = false;
             return true;
         }
@@ -483,6 +489,34 @@ internal sealed class SecretFolder : IDisposable
         catch (IOException) when (File.Exists(temporary.Path) && File.Exists(target))
         {
             return false;
+        }
+    }
+
+    // Both give the error number, or zero when it worked.
+    private static int TryLink(SafeFileHandle folder, string name, string newName)
+    {
+        if (HardLinksAreMissing)
+            return NotSupported;
+        // UGG override: UGG7001
+        // Why: zero is linkat without flags.
+        return LinkAt(folder, name, folder, newName, 0) == 0 ? 0 : Marshal.GetLastPInvokeError();
+    }
+
+    private static int TryRenameWithoutReplacing(SafeFileHandle folder, string name, string newName, string target)
+    {
+        const uint withoutReplacing = 1;
+        if (RenameAlwaysReplaces)
+            return NotSupported;
+        Disk.BeforeRenameHook?.Invoke(target);
+        try
+        {
+            // UGG override: UGG7001
+            // Why: Linux defines this flag of renameat2.
+            return RenameAt2(folder, name, folder, newName, withoutReplacing) == 0 ? 0 : Marshal.GetLastPInvokeError();
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return NotImplemented; // The C library of this system doesn't have the call.
         }
     }
 
@@ -730,6 +764,9 @@ internal sealed class SecretFolder : IDisposable
     // The names and numbers below are those of Linux, in linux/stat.h and linux/fcntl.h.
     private const int WriteOnly = 0x1, Create = 0x40, OnlyNew = 0x80, NonBlocking = 0x800, CloseOnExec = 0x80000, PathOnly = 0x200000;
     private const int NotPermitted = 1, NoSuchFile = 2, WouldBlock = 11, AccessDenied = 13, NotAFolder = 20, ManyLinks = 40;
+    // UGG override: UGG7001
+    // Why: Linux defines these error numbers.
+    private const int AlreadyExists = 17, Invalid = 22, NotImplemented = 38, NotSupported = 95;
     private const int SharedWithoutWaiting = 1 | 4, ExclusiveWithoutWaiting = 2 | 4;
     private const uint Wanted = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x200; // Type, rights, links, owner, group, size.
     private const int TypeBits = 0xF000, ModeBits = 0xFFF;
@@ -846,6 +883,9 @@ internal sealed class SecretFolder : IDisposable
 
     [DllImport("libc", EntryPoint = "renameat", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern int RenameAt(SafeFileHandle folder, string name, SafeFileHandle newFolder, string newName);
+
+    [DllImport("libc", EntryPoint = "renameat2", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int RenameAt2(SafeFileHandle folder, string name, SafeFileHandle newFolder, string newName, uint flags);
 
     [DllImport("libc", EntryPoint = "linkat", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern int LinkAt(SafeFileHandle folder, string name, SafeFileHandle newFolder, string newName, int flags);

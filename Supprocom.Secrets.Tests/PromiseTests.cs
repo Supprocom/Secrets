@@ -46,6 +46,9 @@ public sealed class PromiseTests
         Disk.CreatedHook = null;
         Disk.BeforeRightsHook = null;
         SecretFolder.StatxIsMissing = false;
+        SecretFolder.HardLinksAreMissing = false;
+        SecretFolder.RenameAlwaysReplaces = false;
+        Disk.BeforeRenameHook = null;
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(_app, (UnixFileMode)0b111_111_101);
         Directory.Delete(_root, recursive: true);
@@ -1084,8 +1087,28 @@ public sealed class PromiseTests
     }
 
     [Test]
-    public async Task ANewFileGoesOnlyWhereTheNameIsFree()
+    public async Task WithoutHardLinksANewFileDoesNotReplaceOneThatAppearsAtTheLastMoment()
     {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("renameat2 is a system call of Linux.");
+        SecretFolder.HardLinksAreMissing = true;
+        string target = Path.Combine(_root, "name");
+        using SecretFolder folder = SecretFolder.Open(_root);
+        using SecretFile added = folder.CreateTemporary("new-");
+        await added.WriteAllAsync("second"u8.ToArray(), CancellationToken.None);
+        Disk.BeforeRenameHook = path => File.WriteAllText(path, "first");
+        Assert.That(folder.AddIfFree(added, "name"), Is.False);
+        Assert.That(File.ReadAllText(target), Is.EqualTo("first"));
+        Assert.That(File.ReadAllText(added.Path), Is.EqualTo("second"));
+    }
+
+    [TestCase("hard links")]
+    [TestCase("no hard links")]
+    [TestCase("no hard links, and every rename replaces")]
+    public async Task ANewFileGoesOnlyWhereTheNameIsFree(string system)
+    {
+        SecretFolder.HardLinksAreMissing = system != "hard links";
+        SecretFolder.RenameAlwaysReplaces = system.EndsWith("replaces", StringComparison.Ordinal);
         string target = Path.Combine(_root, "name");
         using SecretFolder folder = SecretFolder.Open(_root);
         using SecretFile added = folder.CreateTemporary("new-");
