@@ -3109,11 +3109,41 @@ public sealed class PromiseTests
         }
     }
 
+    [TestCase("the file", false)]
+    [TestCase("its folder", true)]
+    public void OnWindowsARuleOfTheFileGoesBeforeOneOfItsFolder(string denies, bool readable)
+    {
+        if (!OperatingSystem.IsWindows() || NativeLibrary.TryGetExport(NativeLibrary.Load("ntdll.dll"), "wine_get_version", out _))
+            Assert.Ignore("Windows keeps the access rules of a file; Wine doesn't.");
+        var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+        DirectoryInfo folder = Directory.CreateDirectory(Path.Combine(_root, "rules"));
+        if (denies == "its folder")
+        {
+            DirectorySecurity inherited = folder.GetAccessControl();
+            inherited.AddAccessRule(new FileSystemAccessRule(
+                users, FileSystemRights.ReadData, InheritanceFlags.ObjectInherit, PropagationFlags.InheritOnly, AccessControlType.Deny));
+            folder.SetAccessControl(inherited);
+        }
+
+        var file = new FileInfo(Path.Combine(folder.FullName, "file"));
+        File.WriteAllText(file.FullName, "");
+        FileSecurity security = file.GetAccessControl();
+        security.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.Read, AccessControlType.Allow));
+        if (denies == "the file")
+            security.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.ReadData, AccessControlType.Deny));
+        file.SetAccessControl(security);
+
+        Assert.That(
+            file.GetAccessControl().GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>().Count(rule => rule.IdentityReference.Equals(users)),
+            Is.EqualTo(2), "one rule that allows and one that denies");
+        Assert.That(SecretFolder.GroupsThatCanRead(file.FullName).Select(group => group.Name), readable ? Is.EqualTo(new[] { "Users" }) : Is.Empty);
+    }
+
     [TestCase("Users may read", true)]
     [TestCase("only Users may read", true)]
     [TestCase("only Users may read and write", true)]
     [TestCase("only this account may read", false)]
-    [TestCase("Users may read, and are denied", false)]
     public async Task OnWindowsAPlainFileThatEveryAccountCanReadIsNamed(string rules, bool named)
     {
         if (!OperatingSystem.IsWindows() || NativeLibrary.TryGetExport(NativeLibrary.Load("ntdll.dll"), "wine_get_version", out _))
@@ -3127,8 +3157,6 @@ public sealed class PromiseTests
             security.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl, AccessControlType.Allow));
         if (rules.Contains("Users", StringComparison.Ordinal))
             security.AddAccessRule(new FileSystemAccessRule(users, write ? FileSystemRights.Modify : FileSystemRights.Read, AccessControlType.Allow));
-        if (rules.EndsWith("denied", StringComparison.Ordinal))
-            security.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.ReadData, AccessControlType.Deny));
         new FileInfo(Env).SetAccessControl(security);
 
         var options = Options();

@@ -627,7 +627,7 @@ internal sealed class SecretFolder : IDisposable
 
     /// <summary>
     /// Windows only. The groups that every account is in and whose members the access rules of a file let read it, each
-    /// with its name in English and whether it may write too. A rule that denies the same group wins.
+    /// with its name in English and whether it may write too.
     /// </summary>
     public static IReadOnlyList<(string Name, string Sid, bool CanWrite)> GroupsThatCanRead(string path)
     {
@@ -646,11 +646,10 @@ internal sealed class SecretFolder : IDisposable
                 .Select(group => (group.Name, group.Sid, May(group.Sid, FileSystemRights.WriteData)))
         ];
 
-        bool May(string sid, FileSystemRights right) => Says(sid, right, AccessControlType.Allow) && !Says(sid, right, AccessControlType.Deny);
-
-        bool Says(string sid, FileSystemRights right, AccessControlType type) => rules.Any(rule =>
-            rule.IdentityReference.Value == sid && rule.AccessControlType == type &&
-            rule.FileSystemRights.HasFlag(right) && !rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly));
+        // Windows goes through the rules in their order, and the first one about this right decides.
+        bool May(string sid, FileSystemRights right) => rules.FirstOrDefault(rule =>
+            rule.IdentityReference.Value == sid && rule.FileSystemRights.HasFlag(right) &&
+            !rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly)) is { AccessControlType: AccessControlType.Allow };
     }
 
     /// <summary>The user ID that owns what a path leads to, or null when that can't be found out.</summary>
