@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -12,10 +13,17 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
     private const int MaxConcurrentAttempts = 6;
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> KeyLocks =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, bool> FlushedNames = new(StringComparer.Ordinal);
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private readonly string _path;
 
     internal static Func<CancellationToken, Task>? LegacyKeyMigrationBeforeInstallHook { get; set; }
+
+    /// <summary>Called with the key's path before a new key is put there. For tests.</summary>
+    internal static Action<string>? NewKeyBeforeInstallHook { get; set; }
+
+    /// <summary>Called with a folder and the error of its flush, zero for none; returns the error to act on. For tests.</summary>
+    internal static Func<string, int, int>? FlushHook { get; set; }
 
     public FileInstallationKeyStore(string path)
     {
@@ -32,7 +40,11 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         await keyLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await GetOrCreateKeyCoreAsync(cancellationToken).ConfigureAwait(false);
+            bool existed = File.Exists(_path);
+            byte[] key = await GetOrCreateKeyCoreAsync(cancellationToken).ConfigureAwait(false);
+            // Also for a key that was found: another process may have created it a moment ago.
+            FlushNames(created: !existed);
+            return key;
         }
         finally
         {
@@ -108,9 +120,20 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
 
                 try
                 {
-                    File.Move(temporary, _path);
-                    installed = true;
-                    return key;
+                    NewKeyBeforeInstallHook?.Invoke(_path);
+                    if (PutNewKey(temporary, _path))
+                    {
+                        installed = true;
+                        return key;
+                    }
+
+                    // Another process put its key there first. The next attempt reads that one.
+                    if (attempt + 1 >= MaxConcurrentAttempts)
+                    {
+                        throw new SupprocomSecretsException(
+                            "InstallationKeyCreationFailed",
+                            $"Another process won installation key creation for '{_path}', but its key could not be read in time.");
+                    }
                 }
                 catch (IOException) when (File.Exists(_path))
                 {
@@ -160,9 +183,76 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
             $"Unable to establish installation key '{_path}' after bounded concurrent-creation retries.");
     }
 
+    // False when a file is already there. link() never replaces one, as rename() would.
+    private static bool PutNewKey(string temporary, string path)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            if (Link(temporary, path) == 0)
+                return true; // The temporary name is deleted by the caller.
+
+            const int notPermitted = 1, exists = 17, notImplemented = 38, notSupported = 95;
+            int error = Marshal.GetLastPInvokeError();
+            if (error == exists)
+                return false;
+            if (error is not (notPermitted or notImplemented or notSupported))
+                throw new IOException(Marshal.GetPInvokeErrorMessage(error));
+        }
+
+        // Windows, and file systems without hard links. On the latter two processes can still collide here,
+        // because File.Move looks for the target and then renames.
+        File.Move(temporary, path);
+        return true;
+    }
+
+    // On Linux a file's name is part of its folder, so without this a power failure can leave encrypted values
+    // without their key. Whenever this call created the key, else once for each key path in a process.
+    private void FlushNames(bool created)
+    {
+        if (!OperatingSystem.IsLinux() || !created && FlushedNames.ContainsKey(_path))
+            return;
+
+        const int ioError = 5, closeOnExec = 0x80000;
+        string? own = Path.GetDirectoryName(_path);
+        // The key's folder, and those above it, which may be new too, up to one that can't be opened.
+        for (string? folder = own; folder is not null; folder = Path.GetDirectoryName(folder))
+        {
+            int file = Open(folder, closeOnExec);
+            if (file < 0)
+                break;
+            int error = FSync(file) == 0 ? 0 : Marshal.GetLastPInvokeError();
+            _ = Close(file);
+            error = FlushHook?.Invoke(folder, error) ?? error;
+            if (error == ioError && folder == own)
+            {
+                throw new SupprocomSecretsException(
+                    "InstallationKeyCreationFailed",
+                    $"The disk reported an error for the folder of installation key '{_path}'.");
+            }
+        }
+
+        FlushedNames[_path] = true;
+    }
+
+    [DllImport("libc", EntryPoint = "link", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int Link(string existing, string added);
+
+    [DllImport("libc", EntryPoint = "open", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int Open(string path, int flags);
+
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int FSync(int file);
+
+    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static extern int Close(int file);
+
     private async Task<byte[]> ReadKeyAsync(CancellationToken cancellationToken)
     {
-        RestrictKeyPermissions(_path);
+        // What a link leads to may be any file of this account, so its rights are never changed.
+        if (!OperatingSystem.IsWindows() && new FileInfo(_path).LinkTarget is not null)
+            SecretFile.WarnIfEveryoneCanRead(_path, isKey: true);
+        else
+            RestrictKeyPermissions(_path);
 
         byte[] key;
         try

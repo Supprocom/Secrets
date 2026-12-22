@@ -8,7 +8,7 @@ namespace Supprocom.Secrets.Tests;
 
 /// <summary>Plain copies, the rights of files and what exception texts may say.</summary>
 [TestFixture]
-public sealed class SecurityUpdateTests
+public sealed partial class SecurityUpdateTests
 {
     private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     private const UnixFileMode Readable = OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.OtherRead;

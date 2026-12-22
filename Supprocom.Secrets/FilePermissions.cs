@@ -102,20 +102,19 @@ internal static class SecretFile
         "Delete it or move it away.");
 
     /// <summary>Names a plain file that every account on the machine can read. It never fails.</summary>
-    public static void WarnIfEveryoneCanRead(string path)
+    public static void WarnIfEveryoneCanRead(string path, bool isKey = false)
     {
         if (OperatingSystem.IsWindows())
             return;
 
         try
         {
-            if (!EveryoneCanRead(path) || IsEmptyOrEncrypted(path))
+            if (!EveryoneCanRead(path) || !isKey && IsEmptyOrEncrypted(path))
                 return;
 
             string quoted = "'" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
-            Report(
-                $"Supprocom.Secrets: Every account on this machine can read '{path}', and it holds settings in plain text. " +
-                $"To close it: chmod o-rwx {quoted}");
+            string what = isKey ? $"the key '{path}'" : $"'{path}', and it holds settings in plain text";
+            Report($"Supprocom.Secrets: Every account on this machine can read {what}. To close it: chmod o-rwx {quoted}");
         }
         catch (Exception)
         {
