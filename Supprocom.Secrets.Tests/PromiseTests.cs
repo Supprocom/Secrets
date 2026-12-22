@@ -1613,6 +1613,20 @@ public sealed class PromiseTests
         }
     }
 
+    [Test]
+    public void TheLockFileIsNeverCreatedThroughALink()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("The rule is for Linux.");
+        string elsewhere = Path.Combine(_root, "made through the lock");
+        File.CreateSymbolicLink(Path.Combine(_app, FileLock.Name), elsewhere);
+        Write("Password=" + Secret + "\n");
+
+        Assert.That(Start()["Password"], Is.EqualTo(Secret));
+
+        Assert.That(File.Exists(elsewhere), Is.False);
+    }
+
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
     private SupprocomSecretsOptions WithRecovery(SupprocomSecretsOptions options)
     {

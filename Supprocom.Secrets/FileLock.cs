@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -14,7 +16,7 @@ internal sealed class FileLock : IDisposable
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
     private readonly SemaphoreSlim _gate;
-    private FileStream? _file;
+    private IDisposable? _file;
 
     private FileLock(SemaphoreSlim gate) => _gate = gate;
 
@@ -60,9 +62,11 @@ internal sealed class FileLock : IDisposable
     }
 
     // A folder that doesn't exist or can't be written has no writers to wait for, so it needs no lock.
-    private static bool TryOpen(string path, UnixFileMode mode, out FileStream? file)
+    private static bool TryOpen(string path, UnixFileMode mode, out IDisposable? file)
     {
         file = null;
+        if (OperatingSystem.IsLinux())
+            return TryOpenOnLinux(path, mode, out file);
         try
         {
             var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.Read, Share = FileShare.None, BufferSize = 1 };
@@ -73,7 +77,6 @@ internal sealed class FileLock : IDisposable
         }
         catch (IOException exception) when (
             exception.HResult == WindowsSharingViolation ||
-            (OperatingSystem.IsLinux() && exception.HResult == LinuxWouldBlock) ||
             (OperatingSystem.IsMacOS() && exception.HResult == MacWouldBlock))
         {
             return false;
@@ -83,4 +86,26 @@ internal sealed class FileLock : IDisposable
             return true;
         }
     }
+
+    // .NET creates a lock file through a link, wherever it leads. Its own lock is this flock, so the two wait for each other.
+    private static bool TryOpenOnLinux(string path, UnixFileMode mode, out IDisposable? file)
+    {
+        file = null;
+        SafeFileHandle? opened = Disk.OpenNotLink(path, mode, out _);
+        if (opened is null)
+            return true; // A link, or nothing that this account can open or create.
+
+        const int exclusiveWithoutWaiting = 2 | 4;
+        if (Flock(opened, exclusiveWithoutWaiting) != 0 && Marshal.GetLastPInvokeError() == LinuxWouldBlock)
+        {
+            opened.Dispose();
+            return false;
+        }
+
+        file = opened;
+        return true;
+    }
+
+    [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
+    private static extern int Flock(SafeFileHandle file, int operation);
 }

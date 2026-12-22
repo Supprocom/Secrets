@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace Supprocom.Secrets;
 
@@ -26,6 +27,24 @@ internal static class Disk
 
     private const int IoError = 5; // The one number that means the disk reported an error.
     private const int ReadOnlyFileSystem = 30;
+
+    /// <summary>
+    /// Linux only. Opens what has this name and never goes through a link there, also not to create the file, which
+    /// <paramref name="createAs"/> asks for. It doesn't wait for the other end of a FIFO. Null, with the error number, when
+    /// it can't.
+    /// </summary>
+    public static SafeFileHandle? OpenNotLink(string path, UnixFileMode? createAs, out int error)
+    {
+        const int create = 0x40, nonBlocking = 0x800, closeOnExec = 0x80000; // Reading is 0.
+        // The one flag here whose number differs between processors.
+        int noLink = RuntimeInformation.ProcessArchitecture is Architecture.Arm or Architecture.Armv6 or Architecture.Arm64 or Architecture.Ppc64le
+            ? 0x8000
+            : 0x20000;
+        int flags = noLink | nonBlocking | closeOnExec | (createAs is null ? 0 : create);
+        int file = Repeat(() => Open(path, flags, (int)(createAs ?? UnixFileMode.None)));
+        error = file < 0 ? Marshal.GetLastPInvokeError() : 0;
+        return file < 0 ? null : new SafeFileHandle(file, ownsHandle: true);
+    }
 
     /// <summary>
     /// Moves a file within its folder. On Windows it returns when the disk has the new name; elsewhere the caller flushes
@@ -186,6 +205,9 @@ internal static class Disk
 
     [DllImport("libc", EntryPoint = "open", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern int Open(string path, int flags);
+
+    [DllImport("libc", EntryPoint = "open", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int Open(string path, int flags, int mode);
 
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
     private static extern int FSync(int file);
