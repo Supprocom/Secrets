@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Microsoft.Extensions.Configuration;
 using NUnit.Framework;
 
@@ -286,9 +288,12 @@ public sealed class PromiseTests
             Assert.Ignore("Uses a folder in which nobody can create anything on Linux.");
         if (home == "read-only")
         {
-            if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
-                Assert.Ignore("Needs a folder that this account can't write to.");
-            Directory.CreateDirectory(Path.Combine(_root, home), UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            if (!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess)
+                Assert.Ignore("Uses Unix file modes that don't stop root.");
+            if (OperatingSystem.IsWindows())
+                DenyOnWindows(Directory.CreateDirectory(Path.Combine(_root, home)), FileSystemRights.CreateFiles | FileSystemRights.CreateDirectories);
+            else
+                Directory.CreateDirectory(Path.Combine(_root, home), UnixFileMode.UserRead | UnixFileMode.UserExecute);
         }
 
         Variable("XDG_DATA_HOME", home is null ? "/proc/no-home" : home == "read-only" ? Path.Combine(_root, home) : _app + home);
@@ -898,7 +903,7 @@ public sealed class PromiseTests
     [TestCaseSource(nameof(Failures))]
     public async Task EveryFailureOfEveryPublicMethodHasACode(string situation, string method)
     {
-        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+        if (!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess)
             Assert.Ignore("Uses Unix file modes that don't stop root.");
         Write("# " + situation + "\nA=" + Secret + "\nB=kept\n");
         Start();
@@ -923,14 +928,20 @@ public sealed class PromiseTests
                 Directory.CreateDirectory(Env);
                 break;
             case "no read access":
-                File.SetUnixFileMode(Env, UnixFileMode.None);
+                if (OperatingSystem.IsWindows())
+                    DenyOnWindows(new FileInfo(Env), FileSystemRights.ReadData);
+                else
+                    File.SetUnixFileMode(Env, UnixFileMode.None);
                 code = method is "GetStateAsync" or "UnprotectAsync" ? "ProtectionFileReadDenied" : code;
                 break;
             case "in use":
                 code = method is "GetStateAsync" or "UnprotectAsync" ? "ProtectionFileReadFailed" : code;
                 break;
             case "no write access":
-                File.SetUnixFileMode(_app, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+                if (OperatingSystem.IsWindows())
+                    DenyOnWindows(new DirectoryInfo(_app), FileSystemRights.CreateFiles);
+                else
+                    File.SetUnixFileMode(_app, UnixFileMode.UserRead | UnixFileMode.UserExecute);
                 works = method is "LoadAsync" or "ReadDocumentAsync" or "GetStateAsync" or "startup";
                 code = method == "UnprotectAsync" ? "ProtectionUnprotectWriteDenied" : code;
                 break;
@@ -1002,6 +1013,24 @@ public sealed class PromiseTests
         AssertCopyIsUseless();
         string kept = Path.GetFileName(Directory.GetFiles(_app, ".unreadable-*").Single());
         Assert.That(await new SupprocomSecretFileStore(Options()).ReadKeptCopyAsync(kept), Is.EqualTo(damaged));
+    }
+
+    /// <summary>Takes a right from this account, which stops an administrator as well.</summary>
+    private static void DenyOnWindows(FileSystemInfo item, FileSystemRights right)
+    {
+        var rule = new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, right, AccessControlType.Deny);
+        if (item is DirectoryInfo folder)
+        {
+            DirectorySecurity rules = folder.GetAccessControl();
+            rules.AddAccessRule(rule);
+            folder.SetAccessControl(rules);
+        }
+        else
+        {
+            FileSecurity rules = ((FileInfo)item).GetAccessControl();
+            rules.AddAccessRule(rule);
+            ((FileInfo)item).SetAccessControl(rules);
+        }
     }
 
     private string Env => Path.Combine(_app, ".env");
