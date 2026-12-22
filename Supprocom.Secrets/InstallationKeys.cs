@@ -20,9 +20,12 @@ internal sealed class InstallationKeys(
 
     private string OldPath => Path.Combine(environmentDirectory, ".installation.key");
 
+    // InstallationKeyPath may name the old key in another way, through a link or with other capitals. Then it isn't old.
     private bool HasOldKey =>
         File.Exists(OldPath) &&
-        (options.InstallationKeyPath is null || Path.GetFullPath(options.InstallationKeyPath) != Path.GetFullPath(OldPath));
+        (options.InstallationKeyPath is null || !string.Equals(
+            RealPath(options.InstallationKeyPath), RealPath(OldPath),
+            OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase));
 
     // Root must not take a key from the account that uses it.
     private bool OldKeyIsOurs => OperatingSystem.IsWindows() || !Environment.IsPrivilegedProcess || BelongsToRoot(OldPath);

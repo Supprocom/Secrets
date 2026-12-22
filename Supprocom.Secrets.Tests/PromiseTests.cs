@@ -1667,6 +1667,27 @@ public sealed class PromiseTests
         Assert.That(ModeOf(target), Is.EqualTo((UnixFileMode)0b110_100_100));
     }
 
+    // In a container no second copy of the old key is made, so deleting the file that the app configured would lose it.
+    [Test]
+    public void AConfiguredKeyThatIsTheOldOneUnderAnotherNameIsNotDeleted()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Making a link needs rights that a Windows account may not have.");
+        byte[] key = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        File.WriteAllBytes(OldKey, key);
+        Write("Password=" + Secret + "\n");
+        string otherName = Path.Combine(_root, "another name of the folder");
+        Directory.CreateSymbolicLink(otherName, _app);
+        Variable("DOTNET_RUNNING_IN_CONTAINER", "true");
+        var options = Options();
+        options.File.InstallationKeyPath = Path.Combine(otherName, ".installation.key");
+
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+
+        Assert.That(File.ReadAllText(Env), Does.Contain("encrypted:v1:"));
+        Assert.That(File.ReadAllBytes(OldKey), Is.EqualTo(key));
+    }
+
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
     private SupprocomSecretsOptions WithRecovery(SupprocomSecretsOptions options)
     {
