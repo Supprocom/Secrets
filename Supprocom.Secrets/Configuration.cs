@@ -1,6 +1,7 @@
 using System.Collections;
 using Microsoft.Extensions.Configuration.EnvironmentVariables;
 using Supprocom.Secrets;
+using UnnecessaryGuardGuard;
 
 namespace Microsoft.Extensions.Configuration;
 
@@ -44,25 +45,26 @@ public static class SupprocomSecretsConfigurationExtensions
     {
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(provider);
-        if (!configuration.Properties.TryGetValue(ManualProvidersProperty, out object? value))
+        if (StoredProviders(configuration) is not { } providers)
         {
-            value = new List<ISecretStoreProvider>();
-            configuration.Properties[ManualProvidersProperty] = value;
+            providers = [];
+            configuration.Properties[ManualProvidersProperty] = providers;
         }
 
-        ((List<ISecretStoreProvider>)value).Add(provider);
+        providers.Add(provider);
         return configuration;
     }
 
-    internal static IReadOnlyList<ISecretStoreProvider> GetManualProviders(IConfigurationBuilder builder)
-    {
-        if (builder.Properties.TryGetValue(ManualProvidersProperty, out object? value) &&
-            value is List<ISecretStoreProvider> providers)
-        {
-            return providers;
-        }
+    internal static IReadOnlyList<ISecretStoreProvider> GetManualProviders(IConfigurationBuilder builder) =>
+        StoredProviders(builder) ?? (IReadOnlyList<ISecretStoreProvider>)[];
 
-        return Array.Empty<ISecretStoreProvider>();
+    // Null until the first provider is added.
+    private static List<ISecretStoreProvider>? StoredProviders(IConfigurationBuilder builder)
+    {
+        if (!builder.Properties.TryGetValue(ManualProvidersProperty, out object? value))
+            return null;
+        return value as List<ISecretStoreProvider>
+            ?? throw new InvalidOperationException($"The configuration property '{ManualProvidersProperty}' holds another object.");
     }
 }
 
@@ -169,13 +171,17 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
     }
 
     /// <summary>A process variable replaces a setting of the same name. Other variables aren't copied.</summary>
+    [GuardBoundary]
     private static void ApplyProcessVariables(Dictionary<string, string?> data)
     {
         foreach (DictionaryEntry item in Environment.GetEnvironmentVariables())
         {
-            string key = SecretDocumentParser.NormalizeConfigurationKey((string)item.Key);
-            if (data.ContainsKey(key))
-                data[key] = (string?)item.Value;
+            if (item is { Key: string name, Value: string value })
+            {
+                string key = SecretDocumentParser.NormalizeConfigurationKey(name);
+                if (data.ContainsKey(key))
+                    data[key] = value;
+            }
         }
     }
 }

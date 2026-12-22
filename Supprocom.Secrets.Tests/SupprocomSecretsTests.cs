@@ -1857,8 +1857,19 @@ public sealed class SupprocomSecretsTests
         Assert.That(configuration["Manifest:Value"], Is.EqualTo("from-manifest"));
     }
 
+    [Test]
+    public void AnotherObjectUnderTheProvidersPropertyIsAnError()
+    {
+        var builder = new ConfigurationBuilder();
+        builder.Properties["Supprocom.Secrets.ManualProviders"] = "another object";
+
+        Assert.Throws<InvalidOperationException>(() => builder.AddSupprocomSecretsProvider(new FailingProvider()));
+        Assert.Throws<InvalidOperationException>(() => builder.AddSupprocomSecrets().Build());
+    }
+
     [TestCase("[]", "InvalidProviderManifest")]
     [TestCase("{\"version\":999999999999,\"providers\":[]}", "InvalidProviderManifest")]
+    [TestCase("{\"version\":1.5,\"providers\":[]}", "InvalidProviderManifest")]
     public void MalformedProviderManifestHasPreciseValueFreeDiagnostics(string manifestText, string code)
     {
         using var directory = new TemporaryDirectory();

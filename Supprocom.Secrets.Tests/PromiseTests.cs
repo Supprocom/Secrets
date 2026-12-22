@@ -1773,6 +1773,173 @@ public sealed class PromiseTests
         }
     }
 
+    [Test]
+    public async Task ASaveWaitsForAnotherWriterUpToTheConfiguredTime()
+    {
+        Write("Password=" + Secret + "\n");
+        var options = Options();
+        options.File.LockTimeout = TimeSpan.FromMilliseconds(200);
+        var store = new SupprocomSecretFileStore(options);
+        using (new FileStream(Path.Combine(_app, FileLock.Name), FileMode.OpenOrCreate, FileAccess.Read, FileShare.None))
+        {
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("Port", "25"))!;
+            Assert.That(exception.Code, Is.EqualTo("FileLockTimeout"));
+        }
+
+        await store.SetAsync("Port", "25");
+        Assert.That((await store.LoadAsync())["Port"], Is.EqualTo("25"));
+    }
+
+    [Test]
+    public void AFileThatIsNoEnvFileIsNotNamedBesideTheEncryptedOne()
+    {
+        Write("Password=" + Secret + "\n");
+        File.WriteAllText(Path.Combine(_app, "readme"), "just words");
+        var options = Options();
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(options.Notices.Select(item => item.Code), Does.Not.Contain("ReadableCopies"));
+    }
+
+    [Test]
+    public void AWarningThatCannotBeGivenDoesNotStopTheStart()
+    {
+        OpenToEveryone();
+        Write("Password=" + Secret + "\n");
+        SetMode(Env, (UnixFileMode)0b110_100_100);
+        var options = Options();
+        options.File.Protection = SecretFileProtection.None;
+        options.OnNotice = notice =>
+        {
+            if (notice.Code == "EnvFileReadableByAll")
+                throw new ObjectDisposedException("the error stream");
+        };
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(options.Notices.Select(item => item.Code), Does.Contain("EnvFileReadableByAll"));
+    }
+
+    [Test]
+    public void ASwitchedOffValueOfAnotherAccountStaysAsItIs()
+    {
+        Write("Password=" + Secret + "\n");
+        Start();
+        string switchedOff = "#" + File.ReadAllText(Env);
+        Write(switchedOff);
+        Variable("XDG_DATA_HOME", Path.Combine(_root, "another-account"));
+        Assert.That(Start()["Password"], Is.Null);
+        Assert.That(File.ReadAllText(Env), Is.EqualTo(switchedOff));
+    }
+
+    [Test]
+    public void AFileThatCannotBeReadWhileTheOldKeyIsReplacedIsNamed()
+    {
+        OnlyWhereModesStopThisAccount();
+        byte[] old = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", old));
+        File.WriteAllBytes(OldKey, old);
+        string closed = Path.Combine(_app, "somebody's notes");
+        File.WriteAllText(closed, "notes");
+        SetMode(closed, UnixFileMode.None);
+        var options = Options();
+        Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        Assert.That(File.Exists(OldKey), Is.False);
+        Assert.That(
+            options.Notices.Single(item => item.Code == "FileNotChecked").Message,
+            Is.EqualTo($"'{closed}' couldn't be read while the old key was replaced (UnauthorizedAccessException). If it holds encrypted settings, the kept key still opens it."));
+    }
+
+    [Test]
+    public void AHomeThatCannotBeCreatedLeavesNoPlaceForAKey()
+    {
+        Write("Password=" + Secret + "\n");
+        Func<string> dataFolder = InstallationKeys.DataFolder;
+        InstallationKeys.DataFolder = () => throw new UnauthorizedAccessException();
+        try
+        {
+            var exception = Assert.Throws<SupprocomSecretsException>(() => Start())!;
+            Assert.That(exception.Code, Is.EqualTo("KeyLocationUnavailable"));
+        }
+        finally
+        {
+            InstallationKeys.DataFolder = dataFolder;
+        }
+    }
+
+    [Test]
+    public void ARootFolderIsRefusedAsAKeyPath()
+    {
+        var store = new FileInstallationKeyStore(Path.GetPathRoot(_app)!);
+        var exception = Assert.ThrowsAsync<SupprocomSecretsException>(async () => await store.GetOrCreateKeyAsync())!;
+        Assert.That(exception.Code, Is.EqualTo("InstallationKeyUnavailable"));
+    }
+
+    [Test]
+    public void AFolderRemovedDuringAWriteIsReportedAsAFailedWrite()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Windows doesn't remove a folder with an open file.");
+        Write("Password=" + Secret + "\n");
+        Start();
+        SecretFileRuntime.UnprotectBeforeInstallHook = _ =>
+        {
+            Directory.Delete(_app, recursive: true);
+            return Task.CompletedTask;
+        };
+        try
+        {
+            var store = new SupprocomSecretFileStore(Options());
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.UnprotectAsync())!;
+            Assert.That(exception.Code, Is.EqualTo("ProtectionUnprotectWriteFailed"));
+        }
+        finally
+        {
+            SecretFileRuntime.UnprotectBeforeInstallHook = null;
+            Directory.CreateDirectory(_app);
+        }
+    }
+
+    [Test]
+    public void AKeyFolderRemovedDuringAWriteIsReportedAsAFailedWrite()
+    {
+        string folder = Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName;
+        string path = Path.Combine(folder, "app.key");
+        File.WriteAllText(path, Convert.ToBase64String(new byte[32]));
+        FileInstallationKeyStore.LegacyKeyMigrationBeforeInstallHook = _ =>
+        {
+            Directory.Delete(folder, recursive: true);
+            return Task.CompletedTask;
+        };
+        try
+        {
+            var exception = Assert.ThrowsAsync<SupprocomSecretsException>(async () => await new FileInstallationKeyStore(path).GetOrCreateKeyAsync())!;
+            Assert.That(exception.Code, Is.EqualTo("InstallationKeyMigrationFailed"));
+        }
+        finally
+        {
+            FileInstallationKeyStore.LegacyKeyMigrationBeforeInstallHook = null;
+        }
+    }
+
+    [Test]
+    public async Task AnOldFormOfKeyInAReadOnlyFolderStaysAsItIs()
+    {
+        OnlyWhereModesStopThisAccount();
+        string folder = Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName;
+        string path = Path.Combine(folder, "app.key");
+        byte[] key = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        File.WriteAllText(path, Convert.ToBase64String(key));
+        SetMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        SetMode(folder, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            Assert.That(await new FileInstallationKeyStore(path).GetOrCreateKeyAsync(), Is.EqualTo(key));
+            Assert.That(File.ReadAllText(path), Is.EqualTo(Convert.ToBase64String(key)));
+        }
+        finally
+        {
+            SetMode(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
     private SupprocomSecretsOptions WithRecovery(SupprocomSecretsOptions options)
     {

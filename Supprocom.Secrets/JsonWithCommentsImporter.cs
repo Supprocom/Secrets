@@ -1,10 +1,12 @@
 using System.Text.Json;
+using UnnecessaryGuardGuard;
 
 namespace Supprocom.Secrets;
 
 /// <summary>Turns a JSON settings file into an ordinary .env document.</summary>
 internal static class JsonWithCommentsImporter
 {
+    [GuardBoundary]
     public static string Import(string text, string path)
     {
         JsonElement root = SecretDocumentParser.ParseJsonObjectElement(text, path, "JsonWithCommentsOnce import");

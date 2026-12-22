@@ -352,7 +352,10 @@ internal sealed class InstallationKeys(
                 }
                 catch (Exception exception) when (own is not null && exception is IOException or UnauthorizedAccessException)
                 {
-                    continue; // Not one of our files. If it is, the kept key still opens it.
+                    warn(new SupprocomSecretsNotice(
+                        "FileNotChecked",
+                        $"'{path}' couldn't be read while the old key was replaced ({exception.GetType().Name}). If it holds encrypted settings, the kept key still opens it."));
+                    continue;
                 }
 
                 if (EncryptAgain(path, content, old, key) is { } changed)
@@ -458,6 +461,12 @@ internal sealed class InstallationKeys(
         {
             data = DataFolder();
         }
+        // UGG override: UGG3106
+        // Guard: leaves out the data folder of an account whose home can't be used.
+        // From: the operating system's answer when the folder is asked for.
+        // Not fixed there: the account has no home that it can write to.
+        // Proof: PromiseTests.AHomeThatCannotBeCreatedLeavesNoPlaceForAKey
+        // Trace: without another place for a key, the start fails with KeyLocationUnavailable.
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             // The account's home doesn't exist, or it can't write there.
@@ -499,7 +508,9 @@ internal sealed class InstallationKeys(
             return path;
         string real = Path.Combine(RealPath(parent), Path.GetFileName(path));
         FileSystemInfo item = Directory.Exists(real) ? new DirectoryInfo(real) : new FileInfo(real);
-        return item.Exists && item.LinkTarget is not null ? RealPath(item.ResolveLinkTarget(returnFinalTarget: true)!.FullName) : real;
+        return item.Exists && item.LinkTarget is not null && item.ResolveLinkTarget(returnFinalTarget: true) is { } target
+            ? RealPath(target.FullName)
+            : real;
     }
 
     private static bool IsContainer() =>
@@ -543,7 +554,7 @@ internal sealed class InstallationKeys(
     private static bool BelongsToRoot(string path) => OwnerOf(path) == 0;
 
     /// <summary>The user ID that owns a file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? OwnerOf(string path) => FileFact(path, wanted: 0x8, offset: 20);
+    internal static uint? OwnerOf(string path) => StatusOf(path, StatusFields.Owner)?.Owner;
 
     /// <summary>
     /// In a folder that every account can write to, anybody can put a file or a link. The account that <paramref name="owner"/>
@@ -558,36 +569,40 @@ internal sealed class InstallationKeys(
     internal static Func<SafeFileHandle, uint?> KeyOwnerOf { get; set; } = OwnerOf;
 
     /// <summary>The user ID that owns a link itself, not what it leads to. The tests replace it.</summary>
-    internal static Func<string, uint?> LinkOwnerOf { get; set; } = path => FileFact(path, wanted: 0x8, offset: 20, flags: 0x100);
+    internal static Func<string, uint?> LinkOwnerOf { get; set; } = path => StatusOf(path, StatusFields.Owner, StatusLookup.LinkItself)?.Owner;
 
     /// <summary>How many names a file has, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? NameCountOf(string path) => FileFact(path, wanted: 0x4, offset: 16);
+    internal static uint? NameCountOf(string path) => StatusOf(path, StatusFields.Links)?.LinkCount;
 
     /// <summary>The group ID of a file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? GroupOf(string path) => FileFact(path, wanted: 0x10, offset: 24);
+    internal static uint? GroupOf(string path) => StatusOf(path, StatusFields.Group)?.Group;
 
     /// <summary>The user ID that owns an open file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? OwnerOf(SafeFileHandle file) => Fact(result => StatxOpen(file, "", EmptyPath, 0x8, result), offset: 20);
+    internal static uint? OwnerOf(SafeFileHandle file) => StatusOf(file, StatusFields.Owner)?.Owner;
 
     /// <summary>The group ID of an open file, or <see langword="null"/> when that can't be found out.</summary>
-    internal static uint? GroupOf(SafeFileHandle file) => Fact(result => StatxOpen(file, "", EmptyPath, 0x10, result), offset: 24);
+    internal static uint? GroupOf(SafeFileHandle file) => StatusOf(file, StatusFields.Group)?.Group;
 
-    private const int EmptyPath = 0x1000; // The handle itself, not a name under it.
-
-    private static uint? FileFact(string path, uint wanted, int offset, int flags = 0)
+    private static FileStatus? StatusOf(string path, StatusFields wanted, StatusLookup lookup = StatusLookup.FollowLinks)
     {
         const int currentDirectory = -100;
-        return Fact(result => Statx(currentDirectory, path, flags, wanted, result), offset);
+        // UGG override: UGG7001
+        // Why: Linux defines this number for the current folder.
+        return StatusFrom((out FileStatus status) => Statx(currentDirectory, path, lookup, wanted, out status));
     }
 
-    private static uint? Fact(Func<byte[], int> statx, int offset)
+    private static FileStatus? StatusOf(SafeFileHandle file, StatusFields wanted) =>
+        StatusFrom((out FileStatus status) => StatxOpen(file, "", StatusLookup.OpenFile, wanted, out status));
+
+    private delegate int StatusCall(out FileStatus status);
+
+    private static FileStatus? StatusFrom(StatusCall statx)
     {
         if (!OperatingSystem.IsLinux())
             return null;
-        byte[] result = new byte[256];
         try
         {
-            return statx(result) == 0 ? BitConverter.ToUInt32(result, offset) : null;
+            return statx(out FileStatus status) == 0 ? status : null;
         }
         catch (EntryPointNotFoundException)
         {
@@ -595,9 +610,38 @@ internal sealed class InstallationKeys(
         }
     }
 
-    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
-    private static extern int Statx(int directory, string path, int flags, uint mask, byte[] result);
+    // The names and numbers below are those of Linux, in linux/stat.h and linux/fcntl.h.
+    [Flags]
+    private enum StatusFields : uint
+    {
+        Links = 0x4,
+        Owner = 0x8,
+        Group = 0x10
+    }
+
+    [Flags]
+    private enum StatusLookup
+    {
+        FollowLinks = 0,
+        LinkItself = 0x100,
+        OpenFile = 0x1000 // The handle itself, not a name under it.
+    }
+
+    // The start of struct statx. The size is that of the whole struct, which the system fills.
+    [StructLayout(LayoutKind.Sequential, Size = 256)]
+    private struct FileStatus
+    {
+        public uint Mask;
+        public uint BlockSize;
+        public ulong Attributes;
+        public uint LinkCount;
+        public uint Owner;
+        public uint Group;
+    }
 
     [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
-    private static extern int StatxOpen(SafeFileHandle file, string path, int flags, uint mask, byte[] result);
+    private static extern int Statx(int directory, string path, StatusLookup lookup, StatusFields mask, out FileStatus status);
+
+    [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi)]
+    private static extern int StatxOpen(SafeFileHandle file, string path, StatusLookup lookup, StatusFields mask, out FileStatus status);
 }

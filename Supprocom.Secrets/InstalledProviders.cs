@@ -31,7 +31,7 @@ internal static class InstalledProviders
 
         try
         {
-            for (string parent = folder; parent != app; parent = Path.GetDirectoryName(parent)!)
+            for (string parent = folder; parent != app && Path.GetDirectoryName(parent) is { } next; parent = next)
                 Check(new DirectoryInfo(parent));
             foreach (FileSystemInfo item in new DirectoryInfo(folder).EnumerateFileSystemInfos("*", new EnumerationOptions
                      {

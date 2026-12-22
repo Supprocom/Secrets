@@ -7,19 +7,28 @@ namespace Supprocom.Secrets;
 internal static class EnvValueCipher
 {
     public const string Prefix = "encrypted:v1:";
+    // UGG override: UGG7001
+    // Why: The format of saved values fixes this size; with another one, existing files couldn't be opened.
     private const int NonceSize = 12;
+    // UGG override: UGG7001
+    // Why: The format of saved values fixes this size; with another one, existing files couldn't be opened.
     private const int TagSize = 16;
+    // UGG override: UGG7001
+    // Why: Saved values are padded to this size, so that a ciphertext doesn't show how long a password is.
     private const int BlockSize = 64;
     private const byte EndOfValue = 0x80;
+    // UGG override: UGG7001
+    // Why: The format of saved values fixes this size; with another one, existing files couldn't be opened.
+    private const int KeyIdLength = 8;
 
     public static string KeyId(ReadOnlySpan<byte> key) =>
-        Convert.ToHexStringLower(HMACSHA256.HashData(key, "supprocom-secrets key id"u8))[..8];
+        Convert.ToHexStringLower(HMACSHA256.HashData(key, "supprocom-secrets key id"u8))[..KeyIdLength];
 
     public static bool IsEncrypted(string value) => value.StartsWith(Prefix, StringComparison.Ordinal);
 
     /// <summary>The ID of the key that opens a value.</summary>
     public static string KeyIdOf(string name, string value) =>
-        value[Prefix.Length..].Split(':') is [{ Length: 8 } id, _] && id.All(char.IsAsciiHexDigitLower) ? id : throw Damaged(name);
+        value[Prefix.Length..].Split(':') is [{ Length: KeyIdLength } id, _] && id.All(char.IsAsciiHexDigitLower) ? id : throw Damaged(name);
 
     /// <summary>
     /// The value's own name is authenticated, so a ciphertext moved to another name is refused. The value is filled up
@@ -50,7 +59,7 @@ internal static class EnvValueCipher
 
         try
         {
-            byte[] sealedValue = Convert.FromBase64String(text[(Prefix.Length + 9)..]);
+            byte[] sealedValue = Convert.FromBase64String(text[(Prefix.Length + KeyIdLength + 1)..]);
             byte[] plain = new byte[sealedValue.Length - NonceSize - TagSize];
             using var aes = new AesGcm(key, TagSize);
             aes.Decrypt(sealedValue.AsSpan(0, NonceSize), sealedValue.AsSpan(NonceSize, plain.Length), sealedValue.AsSpan(NonceSize + plain.Length), plain, Name(name));

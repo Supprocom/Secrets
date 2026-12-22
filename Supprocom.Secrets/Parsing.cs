@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using UnnecessaryGuardGuard;
 
 namespace Supprocom.Secrets;
 
@@ -65,6 +66,12 @@ internal static partial class SecretDocumentParser
         {
             string line = lines[index];
             int start = line.Length - line.TrimStart().Length;
+            // UGG override: UGG3105
+            // Guard: passes over blank lines.
+            // From: the .env file, where people separate settings with them.
+            // Not fixed there: a blank line is valid.
+            // Proof: PromiseTests.AnEmptyValueStaysVisiblyEmptyUntilItIsFilledIn
+            // Trace: none; a blank line holds no setting and stays in the file.
             if (start == line.Length)
                 continue;
             if (line[start] == '#')
@@ -239,6 +246,7 @@ internal static partial class SecretDocumentParser
         }
     }
 
+    [GuardBoundary]
     public static Dictionary<string, string> FlattenJsonObject(
         string json,
         string path,
@@ -253,6 +261,7 @@ internal static partial class SecretDocumentParser
         return values;
     }
 
+    [GuardBoundary]
     public static Dictionary<string, string> FlattenJsonElement(
         JsonElement element,
         string path,
@@ -266,11 +275,11 @@ internal static partial class SecretDocumentParser
         return values;
     }
 
+    [GuardBoundary]
     public static bool TryParseJsonObject(
         string text,
         string path,
-        out JsonElement element,
-        out string error)
+        out JsonElement element)
     {
         try
         {
@@ -278,22 +287,26 @@ internal static partial class SecretDocumentParser
             if (document.RootElement.ValueKind != JsonValueKind.Object)
             {
                 element = default;
-                error = "The JSON root must be an object.";
                 return false;
             }
 
             element = document.RootElement.Clone();
-            error = string.Empty;
             return true;
         }
-        catch (SupprocomSecretsException exception)
+        // UGG override: UGG3106
+        // Guard: answers that the text isn't a JSON object.
+        // From: the content of the .env file.
+        // Not fixed there: a .env file is the normal content.
+        // Proof: SupprocomSecretsTests.JsonWithCommentsImportIsOneTimeAndPreservesOriginalBytes
+        // Trace: the text is then read as .env, which throws what it can't read.
+        catch (SupprocomSecretsException)
         {
             element = default;
-            error = exception.Message;
             return false;
         }
     }
 
+    [GuardBoundary]
     public static JsonElement ParseJsonObjectElement(string json, string path, string context)
     {
         using JsonDocument document = ParseJsonDocument(json, path, context);
@@ -303,6 +316,7 @@ internal static partial class SecretDocumentParser
         return document.RootElement.Clone();
     }
 
+    [GuardBoundary]
     private static LocalOptionsRead ReadLocalOptions(
         string firstValue,
         string[] lines,
@@ -426,12 +440,9 @@ internal static partial class SecretDocumentParser
                     $"Duplicate SUPPROCOM_LOCAL_OPTIONS assignment after its first block in '{path}'.");
             }
 
-            if (trimmed.Length != 0)
-            {
-                throw Error(
-                    "LocalOptionsMustBeFinal",
-                    $"SUPPROCOM_LOCAL_OPTIONS in '{path}' must be the final assignment.");
-            }
+            throw Error(
+                "LocalOptionsMustBeFinal",
+                $"SUPPROCOM_LOCAL_OPTIONS in '{path}' must be the final assignment.");
         }
     }
 
@@ -448,6 +459,7 @@ internal static partial class SecretDocumentParser
         }
     }
 
+    [GuardBoundary]
     private static void FlattenObject(
         JsonElement element,
         string? prefix,
@@ -466,6 +478,7 @@ internal static partial class SecretDocumentParser
             Flatten(Join(prefix, property.Name), property.Value, values, path, context);
     }
 
+    [GuardBoundary]
     private static void Flatten(
         string prefix,
         JsonElement element,

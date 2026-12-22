@@ -75,6 +75,12 @@ internal sealed class FileLock : IDisposable
             file = new FileStream(path, options);
             return true;
         }
+        // UGG override: UGG3106
+        // Guard: answers that another writer holds the lock.
+        // From: the operating system's refusal to open the lock file while another process holds it.
+        // Not fixed there: the other writer holds it on purpose.
+        // Proof: PromiseTests.ASaveWaitsForAnotherWriterUpToTheConfiguredTime
+        // Trace: the caller waits and tries again, and throws FileLockTimeout after the configured time.
         catch (IOException exception) when (
             exception.HResult == WindowsSharingViolation ||
             (OperatingSystem.IsMacOS() && exception.HResult == MacWouldBlock))

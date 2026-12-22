@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -30,6 +31,10 @@ internal static class Disk
 
     private const int IoError = 5; // The one number that means the disk reported an error.
     private const int ReadOnlyFileSystem = 30;
+
+    /// <summary>The folder of a file, given by its full path.</summary>
+    public static string FolderOf(string path) =>
+        Path.GetDirectoryName(path) ?? throw new UnreachableException("The full path of a file always has a folder.");
 
     /// <summary>
     /// Linux only. Opens what has this name and never goes through a link there, also not to create the file, which
@@ -82,7 +87,7 @@ internal static class Disk
             throw cause.NativeErrorCode == accessDenied ? new UnauthorizedAccessException(message, cause) : new IOException(message, cause);
         }
 
-        FlushedHook?.Invoke(Path.GetDirectoryName(target)!);
+        FlushedHook?.Invoke(FolderOf(target));
     }
 
     /// <summary>
@@ -121,6 +126,12 @@ internal static class Disk
             Move(source, target, overwrite: false);
             return true;
         }
+        // UGG override: UGG3106
+        // Guard: answers that the name is taken.
+        // From: a move that fails because another process put a file there first.
+        // Not fixed there: the other process is free to create it.
+        // Proof: PromiseTests.ANewFileGoesOnlyWhereTheNameIsFree
+        // Trace: the caller uses the file that is there.
         catch (IOException) when (File.Exists(source) && File.Exists(target))
         {
             return false;
@@ -157,6 +168,12 @@ internal static class Disk
     /// </summary>
     public static void FlushAbove(string path)
     {
+        // UGG override: UGG3105
+        // Guard: leaves Windows out, where folders are not flushed.
+        // From: the operating system that the program runs on.
+        // Not fixed there: it is a property of the platform.
+        // Proof: WindowsKeyTests.TheFoldersAboveAPathAreNotFlushedOnWindows
+        // Trace: none; on Windows the move of a new file writes its name through.
         if (OperatingSystem.IsWindows())
             return;
         while (Path.GetDirectoryName(path) is { } parent)
@@ -212,6 +229,8 @@ internal static class Disk
     private static string LongPath(string path)
     {
         path = Path.GetFullPath(path);
+        // UGG override: UGG7001
+        // Why: Windows takes a longer path only in this form.
         return path.Length < 260 || path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path
             : path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..]
             : @"\\?\" + path;

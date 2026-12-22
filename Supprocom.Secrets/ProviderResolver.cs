@@ -1,11 +1,13 @@
 using System.Reflection;
 using System.Text.Json;
+using UnnecessaryGuardGuard;
 
 namespace Supprocom.Secrets;
 
 internal static class ProviderResolver
 {
     internal const string InstalledManifestName = "supprocom-secrets.installed.json";
+    private const int ManifestVersion = 1;
 
     public static ISecretStoreProvider Resolve(
         Uri source,
@@ -34,6 +36,7 @@ internal static class ProviderResolver
             : $"{source.Host}{source.AbsolutePath}";
 
     /// <summary>Creates the adapter that a list names for a scheme; no other adapter in the list is loaded.</summary>
+    [GuardBoundary]
     internal static ISecretStoreProvider? LoadFromManifest(string path, string wantedScheme, Func<string, Assembly> load)
     {
         if (!File.Exists(path))
@@ -63,7 +66,8 @@ internal static class ProviderResolver
                 });
             if (!document.RootElement.TryGetProperty("version", out JsonElement version) ||
                 version.ValueKind != JsonValueKind.Number ||
-                version.GetInt32() != 1 ||
+                !version.TryGetInt32(out int number) ||
+                number != ManifestVersion ||
                 !document.RootElement.TryGetProperty("providers", out JsonElement providerArray) ||
                 providerArray.ValueKind != JsonValueKind.Array)
             {
@@ -76,21 +80,15 @@ internal static class ProviderResolver
             var schemes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (JsonElement item in providerArray.EnumerateArray())
             {
-                if (!item.TryGetProperty("scheme", out JsonElement schemeElement) ||
-                    !item.TryGetProperty("assembly", out JsonElement assemblyElement) ||
-                    !item.TryGetProperty("providerType", out JsonElement typeElement) ||
-                    schemeElement.ValueKind != JsonValueKind.String ||
-                    assemblyElement.ValueKind != JsonValueKind.String ||
-                    typeElement.ValueKind != JsonValueKind.String)
+                if (StringOf(item, "scheme") is not { } scheme ||
+                    StringOf(item, "assembly") is not { } assemblyName ||
+                    StringOf(item, "providerType") is not { } typeName)
                 {
                     throw new SupprocomSecretsException(
                         "InvalidProviderManifest",
                         $"Provider manifest '{path}' contains a provider without an assembly and providerType.");
                 }
 
-                string assemblyName = assemblyElement.GetString()!;
-                string typeName = typeElement.GetString()!;
-                string scheme = schemeElement.GetString()!;
                 if (string.IsNullOrWhiteSpace(scheme) || !schemes.Add(scheme))
                 {
                     throw new SupprocomSecretsException(
@@ -104,6 +102,8 @@ internal static class ProviderResolver
                 Type? providerType;
                 try
                 {
+                    // UGG override: UGG4001
+                    // Why: The provider list names its types as text, so they can only be found while the app runs.
                     providerType = load(assemblyName).GetType(typeName, throwOnError: false, ignoreCase: false);
                 }
                 catch (Exception exception) when (
@@ -125,6 +125,8 @@ internal static class ProviderResolver
                 ISecretStoreProvider provider;
                 try
                 {
+                    // UGG override: UGG4001
+                    // Why: The provider list names its types as text, so they can only be found while the app runs.
                     if (Activator.CreateInstance(providerType) is not ISecretStoreProvider instance)
                     {
                         throw new SupprocomSecretsException(
@@ -177,4 +179,9 @@ internal static class ProviderResolver
                 $"Provider manifest '{path}' has an invalid JSON shape or version.");
         }
     }
+
+    /// <summary>The text of a property; <see langword="null"/> when it is missing or not a string.</summary>
+    [GuardBoundary]
+    private static string? StringOf(JsonElement item, string name) =>
+        item.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 }

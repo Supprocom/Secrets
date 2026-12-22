@@ -336,7 +336,7 @@ internal sealed class SecretFileRuntime
         if (file.NeedsSaving || (file.IsProtected && file.Exists && (_keys.MustRetireOldKey || HasPlainKeptCopy())))
         {
             // Asked first, so that a folder that can't be written doesn't get a new key on every start.
-            bool canWrite = CanWriteFolder(Path.GetDirectoryName(FollowLink(path))!);
+            bool canWrite = CanWriteFolder(Disk.FolderOf(FollowLink(path)));
             if (!canWrite && !file.CanStayAsItIs && file.WasPlain)
             {
                 throw new SupprocomSecretsException(
@@ -414,6 +414,12 @@ internal sealed class SecretFileRuntime
                 return SecretDocumentParser.Parse(File.ReadAllText(path), path).Values.Any(item =>
                     item.Value.Length != 0 && !EnvValueCipher.IsEncrypted(item.Value) && settings.Values.ContainsKey(item.Key));
             }
+            // UGG override: UGG3106
+            // Guard: answers that a file beside the settings doesn't hold them.
+            // From: the other files in the folder.
+            // Not fixed there: they aren't this package's files and may hold anything.
+            // Proof: PromiseTests.AFileThatIsNoEnvFileIsNotNamedBesideTheEncryptedOne
+            // Trace: none; such a file is not named in the ReadableCopies notice.
             catch (Exception exception) when (exception is SupprocomSecretsException or IOException or UnauthorizedAccessException)
             {
                 return false; // Not a .env file, and nothing in its name says that it is one.
@@ -465,6 +471,12 @@ internal sealed class SecretFileRuntime
                 "EnvFileReadableByAll",
                 $"Every account on this machine can read '{path}', and it holds settings in plain text. To close it: chmod o-rwx {quoted}"));
         }
+        // UGG override: UGG3106
+        // Guard: keeps a warning that fails from stopping the start.
+        // From: the file system, or the app's notice handler writing to a closed stream.
+        // Not fixed there: both are outside this package.
+        // Proof: PromiseTests.AWarningThatCannotBeGivenDoesNotStopTheStart
+        // Trace: none; the notice is in Notices when only its handler failed.
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ObjectDisposedException or SupprocomSecretsException)
         {
             // A right or a file that can't be read, or a closed standard error, must not stop the start.
@@ -586,9 +598,15 @@ internal sealed class SecretFileRuntime
         string probe = Path.Combine(folder, $".supprocom-{Guid.NewGuid():N}.tmp");
         try
         {
-            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 0, FileOptions.DeleteOnClose))
                 return true;
         }
+        // UGG override: UGG3106
+        // Guard: answers that this account can't write to the folder.
+        // From: the rights and the file system of the folder.
+        // Not fixed there: they are the choice of whoever installed the app.
+        // Proof: PromiseTests.AKeyThatCannotBeMovedIsReportedOnEveryStart
+        // Trace: the callers act on the answer and say so, such as with OldKeyNotMoved.
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return false;
@@ -634,7 +652,7 @@ internal sealed class SecretFileRuntime
             RefuseFolder(path);
             if (new FileInfo(path) is not { LinkTarget: not null } link)
                 return path;
-            return OperatingSystem.IsLinux() ? FollowCheckedLinks(path, RefuseLinkOfAStranger) : link.ResolveLinkTarget(returnFinalTarget: true)!.FullName;
+            return OperatingSystem.IsLinux() ? FollowCheckedLinks(path, RefuseLinkOfAStranger) : link.ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? path;
         });
 
     /// <summary>
@@ -643,7 +661,7 @@ internal sealed class SecretFileRuntime
     /// </summary>
     internal static string FollowCheckedLinks(string path, Action<string, string> check)
     {
-        string folder = InstallationKeys.RealPath(Path.GetDirectoryName(path)!);
+        string folder = InstallationKeys.RealPath(Disk.FolderOf(path));
         var rest = new Stack<string>([Path.GetFileName(path)]);
         for (int links = 0; rest.TryPop(out string? name);)
         {
@@ -656,6 +674,8 @@ internal sealed class SecretFileRuntime
                 continue;
             }
 
+            // UGG override: UGG7001
+            // Why: Linux gives up after 40 links too.
             if (++links > 40)
                 throw new IOException("Too many links.");
             check(next, folder);
@@ -689,7 +709,7 @@ internal sealed class SecretFileRuntime
     private Task<FileLock> EnterAsync(CancellationToken cancellationToken, string? path = null)
     {
         string file = FollowLink(path ?? ActivePath);
-        return FileLock.EnterAsync(Path.GetDirectoryName(file)!, LockMode(file), _fileOptions.LockTimeout, _fileOptions.LockRetryDelay, cancellationToken);
+        return FileLock.EnterAsync(Disk.FolderOf(file), LockMode(file), _fileOptions.LockTimeout, _fileOptions.LockRetryDelay, cancellationToken);
     }
 
     /// <summary>
@@ -727,6 +747,12 @@ internal sealed class SecretFileRuntime
         {
             return await OpenAsync(content, path, cancellationToken).ConfigureAwait(false) with { Rights = rights };
         }
+        // UGG override: UGG3103
+        // Guard: puts the template in the place of a file that can't be read, when the app asked for recovery.
+        // From: the .env file on the disk.
+        // Not fixed there: the file was damaged or lost its key outside the program.
+        // Proof: PromiseTests.NoSavingMethodResetsADamagedFile
+        // Trace: the FileReset notice gives the reason and the name under which the old file is kept.
         catch (SupprocomSecretsException exception) when (
             recover && _fileOptions.Recovery == SecretFileRecovery.QuarantineAndRestoreTemplate &&
             exception.Code is not ("InstallationKeyReadFailed" or "InstallationKeyReadDenied" or "KeyLocationUnavailable" or "KeyLocationInAppFolder"))
@@ -777,17 +803,16 @@ internal sealed class SecretFileRuntime
                 "FileUpgraded", $"'{path}' was converted from the format of 0.1.x."))
             : null;
         string modern;
-        try
-        {
-            modern = SecretDocumentEditor.Modernize(text, path, legacy);
-        }
-        catch (SupprocomSecretsException) when (
-            _fileOptions.Import == SecretFileImport.JsonWithCommentsOnce &&
-            SecretDocumentParser.TryParseJsonObject(text, path, out _, out _))
+        // A JSON object is never a .env: its first line starts with a brace or with a slash.
+        if (_fileOptions.Import == SecretFileImport.JsonWithCommentsOnce && SecretDocumentParser.TryParseJsonObject(text, path, out _))
         {
             modern = JsonWithCommentsImporter.Import(text, path);
             keep = new KeptOriginal(Encoding.UTF8.GetBytes(text), ".pre-supprocom-import-", "ImportPreservationFailed", new SupprocomSecretsNotice(
                 "FileImported", $"The JSON settings in '{path}' were converted to .env lines."));
+        }
+        else
+        {
+            modern = SecretDocumentEditor.Modernize(text, path, legacy);
         }
 
         ParsedSecretDocument stored = SecretDocumentParser.Parse(modern, path);
@@ -857,6 +882,12 @@ internal sealed class SecretFileRuntime
             {
                 return await _keys.ReadAsync(EnvValueCipher.KeyIdOf(name, value.Text), cancellationToken).ConfigureAwait(false);
             }
+            // UGG override: UGG3106
+            // Guard: tries the next switched-off value when the key of one isn't available.
+            // From: encrypted values in comments, which may come from another account or machine.
+            // Not fixed there: their key is not here.
+            // Proof: PromiseTests.ASwitchedOffValueOfAnotherAccountStaysAsItIs
+            // Trace: none; a comment has no effect, and the line stays in the file as it is.
             catch (SupprocomSecretsException)
             {
                 // Another account's value stays as it is.
@@ -891,6 +922,8 @@ internal sealed class SecretFileRuntime
                     : EnvValueCipher.Encrypt(name, value, key));
                 if (keep is not null && !SecretFileProtectionCodec.IsEnvelope(keep.Content) && Utf8.IsValid(keep.Content))
                     keep = keep with { Content = SecretFileProtectionCodec.Encrypt(keep.Content, key) };
+                // UGG override: UGG7001
+                // Why: A file with one name has a link count of 1.
                 bool hasOtherName = previous.WasPlain && InstallationKeys.NameCountOf(FollowLink(path)) > 1;
                 await InstallAsync(path, Encoding.UTF8.GetBytes(text), previous.Rights, keep, null, "EnvFileWriteFailed", cancellationToken).ConfigureAwait(false);
                 if (hasOtherName)
@@ -979,7 +1012,7 @@ internal sealed class SecretFileRuntime
         if (new FileInfo(path).LinkTarget is not null)
             return false;
         using FileStream file = Guard("KeptCopyReadFailed", path, () => File.OpenRead(path));
-        return file.ReadByte() is not (-1 or 1) && Utf8.IsValid(Guard("KeptCopyReadFailed", path, () => File.ReadAllBytes(path)));
+        return file.ReadByte() is not (-1 or SecretFileProtectionCodec.Version) && Utf8.IsValid(Guard("KeptCopyReadFailed", path, () => File.ReadAllBytes(path)));
     });
 
     private IEnumerable<string> KeptCopies() => Directory.Exists(DirectoryPath)
@@ -1012,16 +1045,16 @@ internal sealed class SecretFileRuntime
         CancellationToken cancellationToken,
         bool replaceLink = false)
     {
-        string? keptAt = keep is null ? null : CreateUniqueSibling(path, keep.Prefix);
+        (KeptOriginal Original, string At)? kept = keep is null ? null : (keep, CreateUniqueSibling(path, keep.Prefix));
         if (!replaceLink) // A kept copy that has just become a link is replaced, not followed.
             path = FollowLink(path);
         SupprocomSecretsException? unflushed = await WriteBesideAsync(path, content, permissions, failureCode, async () =>
         {
-            if (keep is not null)
+            if (kept is (var original, var at))
             {
                 // Windows would give the copy the folder's rules, so it gets the file's. Elsewhere a new file is the owner's alone.
                 FilePermissionSnapshot? keptRights = OperatingSystem.IsWindows() ? permissions : null;
-                SupprocomSecretsException? unkept = await WriteBesideAsync(keptAt!, keep.Content, keptRights, keep.FailureCode, async () =>
+                SupprocomSecretsException? unkept = await WriteBesideAsync(at, original.Content, keptRights, original.FailureCode, async () =>
                 {
                     if (ImportPreservationBeforeInstallHook is { } hook)
                         await hook(cancellationToken).ConfigureAwait(false);
@@ -1039,8 +1072,8 @@ internal sealed class SecretFileRuntime
                 "GroupNotKept", $"'{path}' belonged to a group that this account isn't in, so that group can't use the file any more. Give it back with chgrp and chmod, or add this account to the group."));
         }
 
-        if (keep is not null)
-            _options.Notify(keep.Notice with { Message = $"{keep.Notice.Message} The old file is '{keptAt}'." });
+        if (kept is (var old, var name))
+            _options.Notify(old.Notice with { Message = $"{old.Notice.Message} The old file is '{name}'." });
         if (unflushed is not null)
             throw unflushed; // Only now, so that what happened to the file is told.
     }
@@ -1057,7 +1090,7 @@ internal sealed class SecretFileRuntime
         Func<Task> beforeInstall,
         CancellationToken cancellationToken)
     {
-        string temporary = Path.Combine(Path.GetDirectoryName(path)!, $".supprocom-{Guid.NewGuid():N}.tmp");
+        string temporary = Path.Combine(Disk.FolderOf(path), $".supprocom-{Guid.NewGuid():N}.tmp");
         try
         {
             var options = new FileStreamOptions
@@ -1083,7 +1116,7 @@ internal sealed class SecretFileRuntime
             Disk.Move(temporary, path, overwrite: true);
             try
             {
-                Disk.FlushExisting(Path.GetDirectoryName(path)!);
+                Disk.FlushExisting(Disk.FolderOf(path));
             }
             catch (IOException exception)
             {
@@ -1113,6 +1146,12 @@ internal sealed class SecretFileRuntime
         {
             File.Delete(path);
         }
+        // UGG override: UGG3106
+        // Guard: takes a missing folder to mean that there's no temporary file.
+        // From: a folder that was removed while the file was written.
+        // Not fixed there: another program removed it.
+        // Proof: PromiseTests.AFolderRemovedDuringAWriteIsReportedAsAFailedWrite
+        // Trace: none; the write itself fails with its own error.
         catch (DirectoryNotFoundException)
         {
         }

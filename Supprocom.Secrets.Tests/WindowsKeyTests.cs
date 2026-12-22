@@ -26,6 +26,25 @@ public sealed class WindowsKeyTests
             Check();
     }
 
+    [Test]
+    public void TheFoldersAboveAPathAreNotFlushedOnWindows()
+    {
+        if (!OperatingSystem.IsWindows())
+            Assert.Ignore("Folders are flushed on Unix.");
+        var flushed = new List<string>();
+        Disk.FlushedHook = flushed.Add;
+        try
+        {
+            Disk.FlushAbove(Path.GetTempPath());
+        }
+        finally
+        {
+            Disk.FlushedHook = null;
+        }
+
+        Assert.That(flushed, Is.Empty);
+    }
+
     [SupportedOSPlatform("windows")]
     private static void Check()
     {

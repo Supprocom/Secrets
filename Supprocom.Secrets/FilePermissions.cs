@@ -10,7 +10,7 @@ internal sealed class FilePermissionSnapshot
 {
     private readonly FileSystemAccessRule[]? _windowsRules;
     private readonly bool _windowsRulesProtected;
-    private UnixFileMode? _unixMode;
+    private UnixFileMode _unixMode; // Not used on Windows.
     private readonly uint? _owner;
     private readonly uint? _group;
 
@@ -76,11 +76,7 @@ internal sealed class FilePermissionSnapshot
     }
 
     /// <summary>The new file is the owner's alone, whatever the rights of the old one were.</summary>
-    public void CloseToOthers()
-    {
-        if (_unixMode is not null)
-            _unixMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-    }
+    public void CloseToOthers() => _unixMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
 
     /// <summary>
     /// Gives a new file these rights, on Linux through its open handle: whoever can write to the folder can put a link in
@@ -98,8 +94,7 @@ internal sealed class FilePermissionSnapshot
             return;
         }
 
-        if (_unixMode is not { } mode)
-            return;
+        UnixFileMode mode = _unixMode;
         const uint unchanged = uint.MaxValue;
         const UnixFileMode groupRights = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute;
         uint owner = Environment.IsPrivilegedProcess && _owner is { } old ? old : unchanged; // Only root can give a file away.

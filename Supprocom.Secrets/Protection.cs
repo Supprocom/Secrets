@@ -9,6 +9,8 @@ namespace Supprocom.Secrets;
 
 public sealed class FileInstallationKeyStore : IInstallationKeyStore
 {
+    // UGG override: UGG7001
+    // Why: The format of saved values fixes this size; with another one, existing files couldn't be opened.
     internal const int KeySize = 32;
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> KeyLocks =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -128,7 +130,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
     {
         if (FlushedKeys.ContainsKey(path))
             return;
-        string directory = Path.GetDirectoryName(path)!;
+        string directory = Disk.FolderOf(path);
         Disk.FlushExisting(directory);
         Disk.FlushAbove(directory);
         FlushedKeys.TryAdd(path, true);
@@ -141,7 +143,9 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
     /// </summary>
     private static async Task<bool> InstallAsync(string path, byte[] key, CancellationToken cancellationToken)
     {
-        string directory = Path.GetDirectoryName(path)!;
+        // Only a root folder has no folder of its own.
+        string directory = Path.GetDirectoryName(path)
+            ?? throw new SupprocomSecretsException("InstallationKeyUnavailable", $"'{path}' is a folder, not a key file.");
         string temporary = Path.Combine(directory, $".supprocom-key-{Guid.NewGuid():N}.tmp");
         try
         {
@@ -239,8 +243,9 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                 }
             }
 
-            await using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous);
-            string holding = Path.GetDirectoryName(Path.GetFullPath(file))!;
+            var reading = new FileStreamOptions { Mode = FileMode.Open, Access = FileAccess.Read, Share = FileShare.Read, Options = FileOptions.Asynchronous };
+            await using var stream = new FileStream(file, reading);
+            string holding = Disk.FolderOf(Path.GetFullPath(file));
             if (InstallationKeys.StrangerIn(holding, () => InstallationKeys.KeyOwnerOf(stream.SafeFileHandle)) is { } other)
                 stranger ??= KeyOfAStranger(file, other, holding);
             if (toWriteWith && stranger is not null)
@@ -359,13 +364,19 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
 
     private async Task MigrateLegacyKeyAsync(byte[] key, CancellationToken cancellationToken)
     {
-        string temporary = Path.Combine(Path.GetDirectoryName(_path)!, $".supprocom-key-{Guid.NewGuid():N}.tmp");
+        string temporary = Path.Combine(Disk.FolderOf(_path), $".supprocom-key-{Guid.NewGuid():N}.tmp");
         try
         {
             try
             {
                 await WriteKeyAsync(temporary, key, cancellationToken).ConfigureAwait(false);
             }
+            // UGG override: UGG3106
+            // Guard: leaves a key of the old form as it is when its folder can't be written.
+            // From: a key on a read-only folder or mount.
+            // Not fixed there: mounting it read-only is a valid choice.
+            // Proof: PromiseTests.AnOldFormOfKeyInAReadOnlyFolderStaysAsItIs
+            // Trace: none; both forms read as the same key.
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 return; // A read-only folder keeps the Base64 form, which reads the same.
@@ -406,6 +417,12 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         {
             File.Delete(path);
         }
+        // UGG override: UGG3106
+        // Guard: takes a missing folder to mean that there's no temporary file.
+        // From: a key's folder that was removed while the key was written.
+        // Not fixed there: another program removed it.
+        // Proof: PromiseTests.AKeyFolderRemovedDuringAWriteIsReportedAsAFailedWrite
+        // Trace: none; the write itself fails with its own error.
         catch (DirectoryNotFoundException)
         {
         }
@@ -474,9 +491,15 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
 
 internal static class SecretFileProtectionCodec
 {
-    private const byte Version = 1;
+    internal const byte Version = 1;
+    // UGG override: UGG7001
+    // Why: The format of saved values fixes this size; with another one, existing files couldn't be opened.
     private const int NonceSize = 12;
+    // UGG override: UGG7001
+    // Why: The format of saved values fixes this size; with another one, existing files couldn't be opened.
     private const int TagSize = 16;
+    // UGG override: UGG7001
+    // Why: The format of saved values fixes this size; with another one, existing files couldn't be opened.
     private const int MinimumEnvelopeSize = 1 + NonceSize + TagSize;
 
     public static bool IsEnvelope(ReadOnlySpan<byte> bytes) =>
