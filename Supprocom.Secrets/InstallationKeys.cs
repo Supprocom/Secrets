@@ -38,6 +38,8 @@ internal sealed class InstallationKeys(
     public async Task<byte[]> ReadAsync(string keyId, CancellationToken cancellationToken)
     {
         SupprocomSecretsException? failure = null;
+        string? configuredFailure = null;
+        bool configured = true; // The first candidate is the place that the app configured.
         foreach (Func<Task<byte[]?>> candidate in Candidates($"{keyId}.key", cancellationToken))
         {
             try
@@ -45,17 +47,20 @@ internal sealed class InstallationKeys(
                 if (await candidate().ConfigureAwait(false) is { } key && EnvValueCipher.KeyId(key) == keyId)
                     return key;
             }
+            catch (SupprocomSecretsException exception) when (exception.Code == "InstallationKeyUnavailable")
+            {
+                if (configured)
+                    configuredFailure = exception.Message;
+            }
             catch (SupprocomSecretsException exception)
             {
                 failure ??= exception;
             }
+
+            configured = false;
         }
 
-        throw failure ?? new SupprocomSecretsException(
-            "InstallationKeyUnavailable",
-            $"The values in '{environmentDirectory}' were encrypted with key {keyId}, which this program didn't find. {WhereItLooked(keyId)} " +
-            $"Another account or service that started the app first, or another machine, has it in '{keyId}.key'. Copy that file here and let only this account read it, " +
-            "or set InstallationKeyPath to it. Nothing was changed.");
+        throw failure ?? new SupprocomSecretsException("InstallationKeyUnavailable", MissingKey(keyId, configuredFailure));
     }
 
     /// <summary>Opens a file that 0.1.x encrypted as a whole. It doesn't name its key, so each known key is tried.</summary>
@@ -88,17 +93,59 @@ internal sealed class InstallationKeys(
             $"'{path}' is encrypted, and its key isn't available to this account.");
     }
 
-    private string WhereItLooked(string keyId)
+    // Says only what was looked at, and asks only for what this app would read.
+    private string MissingKey(string keyId, string? storeFailure)
     {
-        string? configured = options.InstallationKeyStore is not null ? "the app's own key store"
-            : KeyFromVariable() is not null ? $"the {Variable} variable"
-            : options.InstallationKeyPath is { } path ? $"'{path}'"
-            : null;
-        string[] places = [.. KeyFolders().Select(folder => $"'{Path.Combine(folder, $"{keyId}.key")}'")];
-        string missing = places.Length == 0 ? "" : $"There is no {string.Join(" and no ", places)}.";
-        return configured is null
-            ? places.Length == 0 ? "This is a container, or an account without a data folder, so it has no key of its own." : missing
-            : $"This app takes its key from {configured}, which has another one or none. {missing}".TrimEnd();
+        List<string> sentences = [$"The values in '{environmentDirectory}' were encrypted with key {keyId}, and this program doesn't have that key."];
+        string remedy;
+        string[] folders = [.. KeyFolders()];
+        if (options.InstallationKeyStore is not null)
+        {
+            sentences.Add(storeFailure ?? "The app's own key store returned another key.");
+            remedy = $"The app's own key store has to return key {keyId}.";
+        }
+        else if (KeyFromVariable() is not null)
+        {
+            sentences.Add($"The {Variable} variable holds another key.");
+            remedy = $"Set {Variable} to key {keyId}.";
+        }
+        else if (options.InstallationKeyPath is { } path)
+        {
+            sentences.Add(LookedAt(Path.GetFullPath(path)));
+            remedy = $"Put the file with key {keyId} there, or set InstallationKeyPath to it.";
+        }
+        else if (folders.Length == 0)
+        {
+            remedy = $"Set {Variable} to key {keyId}, or InstallationKeyPath to a file with it.";
+        }
+        else
+        {
+            remedy = $"If another account or service started the app first, copy {keyId}.key from its data folder to the place above, readable only for this account. " +
+                     $"If the key came from {Variable} or InstallationKeyPath, set that again.";
+        }
+
+        if (HasOldKey)
+            sentences.Add(LookedAt(OldPath));
+        sentences.AddRange(folders.Select(folder => LookedAt(Path.Combine(folder, $"{keyId}.key"))));
+        sentences.Add(remedy);
+        return string.Join(" ", sentences);
+    }
+
+    // File.Exists also says no when this account may not look, so it can't tell the two apart.
+    private static string LookedAt(string path)
+    {
+        try
+        {
+            return File.GetAttributes(path).HasFlag(FileAttributes.Directory) ? $"'{path}' isn't there." : $"'{path}' holds another key.";
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return $"'{path}' isn't there.";
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
+        {
+            return $"'{path}' can't be opened by this account.";
+        }
     }
 
     /// <summary>Where a key is, in words for a message.</summary>
@@ -267,7 +314,7 @@ internal sealed class InstallationKeys(
 
         if (KeyFromVariable() is { } key)
             return key;
-        if (options.InstallationKeyPath is not { } path || (!create && !File.Exists(path)))
+        if (options.InstallationKeyPath is not { } path)
             return null;
         return create
             ? await FileStore(path).GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false)

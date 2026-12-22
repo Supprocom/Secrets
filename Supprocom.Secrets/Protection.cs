@@ -11,6 +11,8 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
     internal const int KeySize = 32;
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> KeyLocks =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    // Keys whose folders this process has flushed.
+    private static readonly ConcurrentDictionary<string, bool> FlushedKeys = new(KeyLocks.Comparer);
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private readonly string _path;
     private readonly Action<SupprocomSecretsNotice> _warn;
@@ -94,7 +96,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         try
         {
             // The process that created it may have stopped before the disk had its name.
-            Disk.FlushFolderAndParents(Path.GetDirectoryName(_path)!);
+            FlushExistingKey(_path);
             return existing;
         }
         catch (IOException exception)
@@ -103,6 +105,16 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
             throw new SupprocomSecretsException(
                 "InstallationKeyCreationFailed", $"The disk didn't confirm that it has the installation key '{_path}'.", exception);
         }
+    }
+
+    private static void FlushExistingKey(string path)
+    {
+        if (FlushedKeys.ContainsKey(path))
+            return;
+        string directory = Path.GetDirectoryName(path)!;
+        Disk.FlushExisting(directory);
+        Disk.FlushAbove(directory);
+        FlushedKeys.TryAdd(path, true);
     }
 
     /// <summary>
@@ -115,7 +127,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
         string temporary = Path.Combine(directory, $".supprocom-key-{Guid.NewGuid():N}.tmp");
         try
         {
-            CreatePrivateDirectory(directory);
+            string highest = CreatePrivateDirectory(directory);
             await WriteKeyAsync(temporary, key, cancellationToken).ConfigureAwait(false);
             bool first = true;
             try
@@ -127,7 +139,17 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                 first = false;
             }
 
-            Disk.FlushFolderAndParents(directory);
+            if (first)
+            {
+                Disk.FlushNew(directory);
+                Disk.FlushAbove(highest);
+                FlushedKeys.TryAdd(path, true);
+            }
+            else
+            {
+                FlushExistingKey(path);
+            }
+
             return first;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -144,19 +166,23 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
     }
 
     // Whoever can write to the folder of a key can put another key in its place.
-    private static void CreatePrivateDirectory(string path)
+    // Returns the highest folder that got a new name, or the folder itself when all of them were there.
+    private static string CreatePrivateDirectory(string path)
     {
         if (OperatingSystem.IsWindows())
         {
             Directory.CreateDirectory(path);
-            return;
+            return path;
         }
 
         if (Directory.Exists(path))
-            return;
-        if (Path.GetDirectoryName(path) is { } parent)
-            CreatePrivateDirectory(parent);
+            return path;
+        string? parent = Path.GetDirectoryName(path);
+        string highest = parent is null ? path : CreatePrivateDirectory(parent);
         Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        if (parent is not null)
+            Disk.FlushNew(parent);
+        return highest;
     }
 
     private static async Task WriteKeyAsync(string path, byte[] key, CancellationToken cancellationToken)
@@ -293,6 +319,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
                 await hook(cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             Disk.Move(temporary, _path, overwrite: true);
+            Disk.FlushAbove(_path); // Both forms of the key read the same, so no error here matters.
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {

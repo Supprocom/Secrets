@@ -9,71 +9,111 @@ namespace Supprocom.Secrets;
 /// </summary>
 internal static class Disk
 {
-    /// <summary>Lets a test see what is in place at the moment a folder's names are on the disk, or fail there.</summary>
+    /// <summary>Lets a test see what is in place when a folder's names are on the disk: fsync, or MoveFileEx, succeeded.</summary>
     internal static Action<string>? FlushedHook { get; set; }
 
-    /// <summary>Moves a file within its folder, and returns when the disk has its new name.</summary>
+    /// <summary>Lets a test give the error number that the fsync of a folder reports; zero for the real fsync.</summary>
+    internal static Func<string, int>? ErrorHook { get; set; }
+
+    /// <summary>Lets a test see that everything was written to the disk at once.</summary>
+    internal static Action? SyncedHook { get; set; }
+
+    private const int IoError = 5; // The one number that means the disk reported an error.
+    private const int ReadOnlyFileSystem = 30;
+
+    /// <summary>
+    /// Moves a file within its folder. On Windows it returns when the disk has the new name; elsewhere the caller flushes
+    /// the folder.
+    /// </summary>
     public static void Move(string source, string target, bool overwrite)
     {
-        if (OperatingSystem.IsWindows())
+        if (!OperatingSystem.IsWindows())
         {
-            const uint replaceExisting = 0x1;
-            const uint writeThrough = 0x8;
-            if (!MoveFileEx(LongPath(source), LongPath(target), writeThrough | (overwrite ? replaceExisting : 0)))
-            {
-                var cause = new Win32Exception(Marshal.GetLastPInvokeError());
-                const int accessDenied = 5;
-                string message = $"'{target}' couldn't be put in place: {cause.Message}";
-                throw cause.NativeErrorCode == accessDenied ? new UnauthorizedAccessException(message, cause) : new IOException(message, cause);
-            }
-
-            FlushedHook?.Invoke(Path.GetDirectoryName(target)!);
+            File.Move(source, target, overwrite);
             return;
         }
 
-        File.Move(source, target, overwrite);
-        FlushFolder(Path.GetDirectoryName(target)!);
-    }
-
-    /// <summary>Returns when the disk has the names in a folder, and the folder itself in the ones above it.</summary>
-    public static void FlushFolderAndParents(string folder)
-    {
-        FlushFolder(folder);
-        while (!OperatingSystem.IsWindows() && Path.GetDirectoryName(folder) is { } parent && TryFlush(parent) == 0)
-            folder = parent; // It ends at the root, or at a folder this account can't read and so didn't create.
-    }
-
-    private static void FlushFolder(string folder)
-    {
-        const int ioError = 5;
-        const int readOnlyFileSystem = 30;
-        if (!OperatingSystem.IsWindows())
+        const uint replaceExisting = 0x1;
+        const uint writeThrough = 0x8;
+        if (!MoveFileEx(LongPath(source), LongPath(target), writeThrough | (overwrite ? replaceExisting : 0)))
         {
-            int error = TryFlush(folder);
-            if (error == ioError)
-                throw new IOException($"The disk reported an error for '{folder}'.");
-            if (error is not (0 or readOnlyFileSystem))
-                Sync(); // Without the right to read the folder, or on a file system that can't write one alone.
+            var cause = new Win32Exception(Marshal.GetLastPInvokeError());
+            const int accessDenied = 5;
+            string message = $"'{target}' couldn't be put in place: {cause.Message}";
+            throw cause.NativeErrorCode == accessDenied ? new UnauthorizedAccessException(message, cause) : new IOException(message, cause);
         }
 
-        FlushedHook?.Invoke(folder);
+        FlushedHook?.Invoke(Path.GetDirectoryName(target)!);
+    }
+
+    /// <summary>
+    /// For a folder that holds a name this process has just created. Returns when the disk has its names: where the folder
+    /// can't be flushed alone, everything is written to the disk.
+    /// </summary>
+    public static void FlushNew(string folder)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        int error = TryFlush(folder, out _);
+        ThrowIfTheDiskFailed(folder, error);
+        if (error is not (0 or ReadOnlyFileSystem))
+        {
+            Sync();
+            SyncedHook?.Invoke();
+        }
+    }
+
+    /// <summary>For a folder that holds a file which was there before. Only an error of the disk is one.</summary>
+    public static void FlushExisting(string folder)
+    {
+        if (!OperatingSystem.IsWindows())
+            ThrowIfTheDiskFailed(folder, TryFlush(folder, out _));
+    }
+
+    /// <summary>
+    /// Flushes the folders above a path, up to one that can't be opened. .NET, or a process that stopped, may have created
+    /// them. Every error is ignored, so that a folder which was there before never stops a start.
+    /// </summary>
+    public static void FlushAbove(string path)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        while (Path.GetDirectoryName(path) is { } parent)
+        {
+            _ = TryFlush(parent, out bool opened);
+            if (!opened)
+                break;
+            path = parent;
+        }
+    }
+
+    private static void ThrowIfTheDiskFailed(string folder, int error)
+    {
+        if (error == IoError)
+            throw new IOException($"The disk reported an error for '{folder}'.");
     }
 
     /// <summary>Zero, or the error number.</summary>
-    private static int TryFlush(string folder)
+    private static int TryFlush(string folder, out bool opened)
     {
-        int file = Repeat(() => Open(folder, 0));
-        if (file < 0)
+        // O_CLOEXEC, so that a program the app starts meanwhile doesn't inherit the handle.
+        int closeOnExec = OperatingSystem.IsMacOS() ? 0x1000000 : 0x80000;
+        int file = Repeat(() => Open(folder, closeOnExec));
+        opened = file >= 0;
+        if (!opened)
             return Marshal.GetLastPInvokeError();
         try
         {
-            return Repeat(() => FSync(file)) == 0 ? 0 : Marshal.GetLastPInvokeError();
+            int error = ErrorHook?.Invoke(folder) ?? 0;
+            if (error == 0 && Repeat(() => FSync(file)) != 0)
+                error = Marshal.GetLastPInvokeError();
+            if (error == 0)
+                FlushedHook?.Invoke(folder);
+            return error;
         }
         finally
         {
-            int error = Marshal.GetLastPInvokeError();
             _ = Close(file);
-            Marshal.SetLastPInvokeError(error);
         }
     }
 

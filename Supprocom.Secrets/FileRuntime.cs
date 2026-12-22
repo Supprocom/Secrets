@@ -850,7 +850,17 @@ internal sealed class SecretFileRuntime
 
             await beforeInstall().ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
+            string done = File.Exists(path) ? "replaced" : "written";
             Disk.Move(temporary, path, overwrite: true);
+            try
+            {
+                Disk.FlushExisting(Path.GetDirectoryName(path)!);
+            }
+            catch (IOException exception)
+            {
+                throw new SupprocomSecretsException(
+                    failureCode, $"'{path}' was {done}, but the disk reported an error, so the change may be lost.", exception);
+            }
         }
         catch (Exception exception)
         {

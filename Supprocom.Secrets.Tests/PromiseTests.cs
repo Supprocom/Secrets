@@ -33,6 +33,9 @@ public sealed class PromiseTests
             Environment.SetEnvironmentVariable(name, value);
         _variables.Clear();
         InstallationKeys.ContainerMarkers = ["/.dockerenv", "/run/.containerenv"];
+        Disk.FlushedHook = null;
+        Disk.ErrorHook = null;
+        Disk.SyncedHook = null;
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(_app, (UnixFileMode)0b111_111_101);
         Directory.Delete(_root, recursive: true);
@@ -391,27 +394,37 @@ public sealed class PromiseTests
 
         if (place.EndsWith("left", StringComparison.Ordinal))
             File.WriteAllBytes(chosen, [.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
-        var seen = new List<string>();
-        try
-        {
-            // The disk fails before it has the key's name: nothing may be encrypted with that key.
+        // Windows has no flush of a folder: the disk has a name when MoveFileEx returns, and nothing moves a key that was there.
+        bool keyMoves = !(OperatingSystem.IsWindows() && place.EndsWith("left", StringComparison.Ordinal));
+
+        // The disk fails before it has the key's name: nothing may be encrypted with that key.
+        if (OperatingSystem.IsWindows())
             Disk.FlushedHook = _ => throw new IOException("made-up");
+        else
+            Disk.ErrorHook = _ => 5;
+        if (keyMoves)
+        {
             Assert.That(Code(() => Start(Chosen())), Is.EqualTo("InstallationKeyCreationFailed"));
             Assert.That(File.ReadAllText(Env), Is.EqualTo(plain));
             Assert.That(Directory.GetFiles(_root, "*.tmp", SearchOption.AllDirectories), Is.Empty);
-
-            Disk.FlushedHook = folder => seen.Add(
-                Directory.GetFiles(folder, "*.key").Length != 0 ? $"key, .env is {(File.ReadAllText(Env) == plain ? "plain" : "encrypted")}"
-                : folder == _app ? $".env is {(File.ReadAllText(Env) == plain ? "plain" : "encrypted")}"
-                : folder);
-            Assert.That(Start(Chosen())["Password"], Is.EqualTo(Secret));
+            if (OperatingSystem.IsWindows())
+                File.Delete(chosen); // The move had put it there before the failure, and a key that is there isn't moved again.
         }
-        finally
+
+        var seen = new List<string>();
+        Disk.ErrorHook = null;
+        Disk.FlushedHook = folder =>
         {
-            Disk.FlushedHook = null;
-        }
+            string state = File.ReadAllText(Env) == plain ? "plain" : "encrypted";
+            if (Directory.GetFiles(folder, "*.key").Length != 0)
+                seen.Add($"key, .env is {state}");
+            else if (folder == _app)
+                seen.Add($".env is {state}");
+        };
+        Assert.That(Start(Chosen())["Password"], Is.EqualTo(Secret));
+        Disk.FlushedHook = null;
 
-        Assert.That(seen.Distinct(), Is.EqualTo(new[] { "key, .env is plain", ".env is encrypted" }));
+        Assert.That(seen.Distinct(), Is.EqualTo(keyMoves ? ["key, .env is plain", ".env is encrypted"] : new[] { ".env is encrypted" }));
         Assert.That(Start(Chosen())["Password"], Is.EqualTo(Secret));
     }
 
@@ -443,7 +456,7 @@ public sealed class PromiseTests
         string wanted = Path.Combine(mine, "Supprocom.Secrets", "keys", Path.GetFileName(key));
         var exception = Assert.Throws<SupprocomSecretsException>(() => Start())!;
         Assert.That(exception.Code, Is.EqualTo("InstallationKeyUnavailable"));
-        Assert.That(exception.Message, Does.Contain($"'{wanted}'").And.Contain("Another account or service").And.Contain("InstallationKeyPath").And.Not.Contain(Secret));
+        Assert.That(exception.Message, Does.Contain($"'{wanted}'").And.Contain("another account or service").And.Contain("InstallationKeyPath").And.Not.Contain(Secret));
 
         // With its own place for the key, the app names that one, whether the file is missing or holds another key.
         string chosen = Path.Combine(_root, "chosen.key");
@@ -465,6 +478,360 @@ public sealed class PromiseTests
         options = Options();
         options.File.InstallationKeyPath = key;
         Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+    }
+
+    [TestCase("default folder")]
+    [TestCase("wrong variable")]
+    [TestCase("wrong InstallationKeyPath")]
+    [TestCase("missing InstallationKeyPath")]
+    [TestCase("own store with a missing file")]
+    [TestCase("own store with another key")]
+    [TestCase("container without any key")]
+    [TestCase("variable unset after it was used")]
+    [TestCase("key folder without access")]
+    [TestCase("right key in a folder without access")]
+    public void TheMissingKeyMessageSaysOnlyWhatIsTrueAndItsRemedyWorks(string situation)
+    {
+        bool withoutAccess = situation.EndsWith("without access", StringComparison.Ordinal);
+        if (withoutAccess && (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess))
+            Assert.Ignore("Needs a folder that this account can't open.");
+        byte[] made = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        byte[] wrong = [.. Enumerable.Range(101, 32).Select(value => (byte)value)];
+        string chosen = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName, "chosen.key");
+        bool fromVariable = situation.Contains("variable", StringComparison.Ordinal);
+        bool fromStore = situation.StartsWith("own store", StringComparison.Ordinal);
+        bool fromPath = situation.Contains("InstallationKeyPath", StringComparison.Ordinal) || situation.StartsWith("right key", StringComparison.Ordinal);
+        SupprocomSecretsOptions Configured(string file)
+        {
+            var options = Options();
+            if (fromStore)
+                options.File.InstallationKeyStore = new FileInstallationKeyStore(file);
+            else if (fromPath)
+                options.File.InstallationKeyPath = file;
+            return options;
+        }
+
+        if (fromVariable)
+            Variable(InstallationKeys.Variable, Convert.ToBase64String(made));
+        Write("Password=" + Secret + "\n");
+        Start(Configured(chosen));
+        string encrypted = File.ReadAllText(Env);
+        byte[] key = fromVariable ? made
+            : File.ReadAllBytes(fromStore || fromPath ? chosen : Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single());
+        string id = EnvValueCipher.KeyId(key);
+        string data = Path.Combine(_root, "this-machine");
+        string Own() => Path.Combine(data, "Supprocom.Secrets", "keys", $"{id}.key");
+        string start = $"The values in '{_app}' were encrypted with key {id}, and this program doesn't have that key.";
+        string There(string path) => $"'{path}' isn't there.";
+        string longRemedy = $"If another account or service started the app first, copy {id}.key from its data folder to the place above, readable only for this account. " +
+                            "If the key came from SUPPROCOM_SECRETS_KEY or InstallationKeyPath, set that again.";
+        string pathRemedy = $"Put the file with key {id} there, or set InstallationKeyPath to it.";
+        string storeRemedy = $"The app's own key store has to return key {id}.";
+
+        string expected;
+        Func<SupprocomSecretsOptions> followRemedy = () => Configured(chosen);
+        string? closed = null;
+        switch (situation)
+        {
+            case "default folder":
+                data = Path.Combine(_root, "another-account");
+                Variable("XDG_DATA_HOME", data);
+                expected = $"{start} {There(Own())} {longRemedy}";
+                followRemedy = () =>
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(Own())!);
+                    File.WriteAllBytes(Own(), key);
+                    return Options();
+                };
+                break;
+            case "wrong variable":
+                Variable(InstallationKeys.Variable, Convert.ToBase64String(wrong));
+                expected = $"{start} The SUPPROCOM_SECRETS_KEY variable holds another key. {There(Own())} Set SUPPROCOM_SECRETS_KEY to key {id}.";
+                followRemedy = () =>
+                {
+                    Variable(InstallationKeys.Variable, Convert.ToBase64String(made));
+                    return Options();
+                };
+                break;
+            case "wrong InstallationKeyPath":
+                File.WriteAllBytes(chosen, wrong);
+                expected = $"{start} '{chosen}' holds another key. {There(Own())} {pathRemedy}";
+                followRemedy = () =>
+                {
+                    File.WriteAllBytes(chosen, key);
+                    return Configured(chosen);
+                };
+                break;
+            case "missing InstallationKeyPath":
+            case "own store with a missing file":
+                File.Delete(chosen);
+                expected = fromStore
+                    ? $"{start} The existing installation key '{chosen}' is unavailable. {There(Own())} {storeRemedy}"
+                    : $"{start} {There(chosen)} {There(Own())} {pathRemedy}";
+                followRemedy = () =>
+                {
+                    File.WriteAllBytes(chosen, key);
+                    return Configured(chosen);
+                };
+                break;
+            case "own store with another key":
+                File.WriteAllBytes(chosen, wrong);
+                expected = $"{start} The app's own key store returned another key. {There(Own())} {storeRemedy}";
+                followRemedy = () =>
+                {
+                    File.WriteAllBytes(chosen, key);
+                    return Configured(chosen);
+                };
+                break;
+            case "container without any key":
+                Variable("DOTNET_RUNNING_IN_CONTAINER", "true");
+                expected = $"{start} Set SUPPROCOM_SECRETS_KEY to key {id}, or InstallationKeyPath to a file with it.";
+                followRemedy = () =>
+                {
+                    File.WriteAllBytes(chosen, key);
+                    var options = Options();
+                    options.File.InstallationKeyPath = chosen;
+                    Assert.That(Start(options)["Password"], Is.EqualTo(Secret), "the second remedy");
+                    Variable(InstallationKeys.Variable, Convert.ToBase64String(key));
+                    return Options();
+                };
+                break;
+            case "variable unset after it was used":
+                Variable(InstallationKeys.Variable, null);
+                expected = $"{start} {There(Own())} {longRemedy}";
+                followRemedy = () =>
+                {
+                    Variable(InstallationKeys.Variable, Convert.ToBase64String(made));
+                    return Options();
+                };
+                break;
+            case "key folder without access":
+                closed = Path.Combine(data, "Supprocom.Secrets");
+                expected = $"{start} '{Own()}' can't be opened by this account. {longRemedy}";
+                followRemedy = () => Options(); // The place above has the key, once this account can read it.
+                break;
+            default:
+                closed = Path.GetDirectoryName(chosen)!;
+                expected = $"{start} '{chosen}' can't be opened by this account. {There(Own())} {pathRemedy}";
+                followRemedy = () =>
+                {
+                    string copy = Path.Combine(_root, "copy.key");
+                    File.WriteAllBytes(copy, key);
+                    return Configured(copy);
+                };
+                break;
+        }
+
+        UnixFileMode mode = default;
+        if (closed is not null && !OperatingSystem.IsWindows())
+        {
+            mode = File.GetUnixFileMode(closed);
+            File.SetUnixFileMode(closed, UnixFileMode.None);
+        }
+
+        try
+        {
+            var exception = Assert.Throws<SupprocomSecretsException>(() => Start(Configured(chosen)))!;
+            TestContext.Progress.WriteLine($"MESSAGE [{situation}] {exception.Message}");
+            Assert.That(exception.Code, Is.EqualTo("InstallationKeyUnavailable"));
+            Assert.That(exception.Message, Is.EqualTo(expected));
+            Assert.That(exception.Message, Does.Not.Contain(Secret).And.Not.Contain(Convert.ToBase64String(key)).And.Not.Contain(Convert.ToHexString(key)));
+            Assert.That(File.ReadAllText(Env), Is.EqualTo(encrypted));
+            if (situation == "right key in a folder without access")
+                Assert.That(Start(followRemedy())["Password"], Is.EqualTo(Secret));
+        }
+        finally
+        {
+            if (closed is not null && !OperatingSystem.IsWindows())
+                File.SetUnixFileMode(closed, mode);
+        }
+
+        Assert.That(Start(followRemedy())["Password"], Is.EqualTo(Secret));
+    }
+
+    [Test]
+    public void TheResetNoticeDoesNotSayThatNothingWasChanged()
+    {
+        File.WriteAllText(Path.Combine(_app, ".env.template"), "Password=\n");
+        Write("Password=" + Secret + "\n");
+        Start();
+        Variable("XDG_DATA_HOME", Path.Combine(_root, "another-account"));
+        var options = Options();
+        options.File.Recovery = SecretFileRecovery.QuarantineAndRestoreTemplate;
+        Start(options);
+        string message = options.Notices.Single(item => item.Code == "FileReset").Message;
+        TestContext.Progress.WriteLine($"MESSAGE [reset notice] {message}");
+        Assert.That(message, Does.Contain("ALL SETTINGS WERE RESET").And.Not.Contain("Nothing was changed").And.Not.Contain(Secret));
+    }
+
+    [Test]
+    public void AnOldFileWithAMissingInstallationKeyPathNamesThatPath()
+    {
+        byte[] old = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+        File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", old));
+        // This account has a key of its own, which doesn't open the file.
+        byte[] other = [.. Enumerable.Range(101, 32).Select(value => (byte)value)];
+        string keys = Directory.CreateDirectory(Path.Combine(_root, "this-machine", "Supprocom.Secrets", "keys")).FullName;
+        File.WriteAllBytes(Path.Combine(keys, EnvValueCipher.KeyId(other) + ".key"), other);
+        var options = Options();
+        options.File.InstallationKeyPath = Path.Combine(_root, "chosen.key");
+        var exception = Assert.Throws<SupprocomSecretsException>(() => Start(options))!;
+        TestContext.Progress.WriteLine($"MESSAGE [old file, missing InstallationKeyPath] {exception.Code} {exception.Message}");
+        Assert.That(exception.Code, Is.EqualTo("InstallationKeyUnavailable"));
+        Assert.That(exception.Message, Does.Contain($"'{options.File.InstallationKeyPath}'"));
+    }
+
+    [TestCase("key folder", true)]
+    [TestCase("new folder above it", true)]
+    [TestCase("folder that holds the highest new one", true)]
+    [TestCase("folder further up", false)]
+    public void AnErrorOfTheDiskStopsTheStartOnlyForAFolderThatGotANewName(string where, bool stops)
+    {
+        OnlyWhereFoldersAreFlushed();
+        const string plain = "Password=" + Secret + "\n";
+        Write(plain);
+        string holder = Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName;
+        string above = Path.Combine(holder, "new1"), folder = Path.Combine(above, "new2");
+        string failing = where switch { "key folder" => folder, "new folder above it" => above, "folder further up" => _root, _ => holder };
+        int reported = 0;
+        Disk.ErrorHook = path => path == failing && ++reported > 0 ? 5 : 0;
+        var options = Options();
+        options.File.InstallationKeyPath = Path.Combine(folder, "app.key");
+        if (stops)
+        {
+            Assert.That(Code(() => Start(options)), Is.EqualTo("InstallationKeyCreationFailed"));
+            Assert.That(File.ReadAllText(Env), Is.EqualTo(plain));
+        }
+        else
+        {
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+        }
+
+        Assert.That(reported, Is.GreaterThan(0), "the folder was flushed");
+    }
+
+    [TestCase("new")]
+    [TestCase("there")]
+    public void TheFoldersAboveAKeyAreFlushedToo(string key)
+    {
+        OnlyWhereFoldersAreFlushed();
+        Write("Password=" + Secret + "\n");
+        string folder = Directory.CreateDirectory(Path.Combine(_root, "keys", "deeper")).FullName;
+        var options = Options();
+        options.File.InstallationKeyPath = Path.Combine(folder, "app.key");
+        if (key == "there")
+            File.WriteAllBytes(options.File.InstallationKeyPath, [.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
+        var seen = new List<string>();
+        Disk.FlushedHook = seen.Add;
+        Start(options);
+        Assert.That(seen, Does.Contain(folder).And.Contain(Path.Combine(_root, "keys")).And.Contain(_root).And.Contain(Path.GetDirectoryName(_root)!));
+    }
+
+    [TestCase("its own folder", true)]
+    [TestCase("a folder further up", false)]
+    public async Task TheFolderOfAKeyThatWasThereIsFlushedOncePerProcess(string failing, bool stops)
+    {
+        OnlyWhereFoldersAreFlushed();
+        const string plain = "Password=" + Secret + "\n";
+        Write(plain);
+        string folder = Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName;
+        var options = Options();
+        options.File.InstallationKeyPath = Path.Combine(folder, "app.key");
+        File.WriteAllBytes(options.File.InstallationKeyPath, [.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
+        string bad = stops ? folder : _root;
+        Disk.ErrorHook = path => path == bad ? 5 : 0;
+        if (stops)
+        {
+            Assert.That(Code(() => Start(options)), Is.EqualTo("InstallationKeyCreationFailed"));
+            Assert.That(File.ReadAllText(Env), Is.EqualTo(plain));
+        }
+
+        Disk.ErrorHook = stops ? null : Disk.ErrorHook;
+        var seen = new List<string>();
+        Disk.FlushedHook = seen.Add;
+        var store = new SupprocomSecretFileStore(options);
+        for (int save = 0; save < 3; save++)
+            await store.SetAsync($"Value{save}", "made-up");
+        Assert.That(seen.Count(path => path == folder), Is.EqualTo(1));
+    }
+
+    [Test]
+    public void AFolderThatCannotBeFlushedAloneIsWrittenWithEverythingOnce()
+    {
+        OnlyWhereFoldersAreFlushed();
+        Write("Password=" + Secret + "\n");
+        string drop = Directory.CreateDirectory(Path.Combine(_root, "drop")).FullName;
+        int synced = 0;
+        Disk.SyncedHook = () => synced++;
+        var options = Options();
+        options.File.InstallationKeyPath = Path.Combine(drop, "sub", "app.key");
+        SetMode(drop, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        try
+        {
+            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+            Assert.That(synced, Is.EqualTo(1));
+        }
+        finally
+        {
+            SetMode(drop, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Test]
+    public async Task SavingWithAKeyThatWasThereNeverWritesTheWholeMachine()
+    {
+        OnlyWhereFoldersAreFlushed();
+        Write("Password=" + Secret + "\n");
+        string folder = Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName;
+        var options = Options();
+        options.File.InstallationKeyPath = Path.Combine(folder, "app.key");
+        File.WriteAllBytes(options.File.InstallationKeyPath, [.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
+        SetMode(options.File.InstallationKeyPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        int synced = 0;
+        Disk.SyncedHook = () => synced++;
+        SetMode(folder, UnixFileMode.UserExecute);
+        try
+        {
+            Start(options);
+            var store = new SupprocomSecretFileStore(options);
+            await store.SetAsync("Second", "made-up");
+            await store.SetAsync("Third", "made-up");
+            Assert.That(synced, Is.Zero);
+        }
+        finally
+        {
+            SetMode(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Test]
+    public async Task AnErrorOfTheDiskAfterEnvWasReplacedSaysThatItWasReplaced()
+    {
+        OnlyWhereFoldersAreFlushed();
+        Write("Password=" + Secret + "\n");
+        Start();
+        string before = File.ReadAllText(Env);
+        Disk.ErrorHook = path => path == _app ? 5 : 0;
+        var store = new SupprocomSecretFileStore(Options());
+        var exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("Other", "made-up"))!;
+        TestContext.Progress.WriteLine($"MESSAGE [EIO on the .env folder] {exception.Code} {exception.Message}");
+        Assert.That(exception.Code, Is.EqualTo("EnvFileWriteFailed"));
+        Assert.That(exception.Message, Is.EqualTo($"'{Env}' was replaced, but the disk reported an error, so the change may be lost."));
+        Assert.That(File.ReadAllText(Env), Is.Not.EqualTo(before).And.Contain("Other="));
+        Disk.ErrorHook = null;
+        Assert.That((await new SupprocomSecretFileStore(Options()).LoadAsync())["Other"], Is.EqualTo("made-up"));
+    }
+
+    private static void OnlyWhereFoldersAreFlushed()
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            Assert.Ignore("Folders are flushed on Unix only, and their modes don't stop root.");
+    }
+
+    private static void SetMode(string path, UnixFileMode mode)
+    {
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(path, mode);
     }
 
     [Test]
