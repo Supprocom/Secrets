@@ -243,7 +243,11 @@ internal sealed class FilePermissionSnapshot
         return new FilePermissionSnapshot(File.GetUnixFileMode(path));
     }
 
-    public void Apply(string path)
+    /// <summary>
+    /// Gives a new file these rights, on Linux through its open handle: whoever can write to the folder can put a link in
+    /// place of its name. On Windows the open file can't be renamed.
+    /// </summary>
+    public void Apply(FileStream file)
     {
         if (_windowsRules is not null)
         {
@@ -251,12 +255,12 @@ internal sealed class FilePermissionSnapshot
             security.SetAccessRuleProtection(_windowsRulesProtected, preserveInheritance: !_windowsRulesProtected);
             foreach (FileSystemAccessRule rule in _windowsRules)
                 security.AddAccessRule(rule);
-            new FileInfo(path).SetAccessControl(security);
+            new FileInfo(file.Name).SetAccessControl(security);
             return;
         }
 
         if (_unixMode.HasValue)
-            File.SetUnixFileMode(path, _unixMode.Value);
+            File.SetUnixFileMode(file.SafeFileHandle, _unixMode.Value);
     }
 }
 #pragma warning restore CA1416

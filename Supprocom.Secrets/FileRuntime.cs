@@ -939,7 +939,7 @@ internal sealed class SecretFileRuntime
         {
             await using (FileStream stream = SecretFile.Create(temporary, bufferSize: 81920))
             {
-                permissions?.Apply(temporary);
+                permissions?.Apply(stream);
                 await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
             }

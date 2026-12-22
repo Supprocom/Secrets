@@ -489,6 +489,38 @@ public sealed partial class SecurityUpdateTests
         }
     }
 
+    // Whoever can write to the folder sees a new file appear and puts a link in its place.
+    [Test]
+    public async Task RightsAreNeverSetThroughALinkPutInPlaceOfANewFile()
+    {
+        AssumeUnix();
+        using var folder = new Folder();
+        using var elsewhere = new Folder();
+        elsewhere.Write("somebody's file", "made-up", OwnerOnly);
+        string target = elsewhere.PathOf("somebody's file");
+        folder.Write(".env", "ApiKey=made-up\n", Readable | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite);
+        int swapped = 0;
+        SecretFile.CreatedHook = path =>
+        {
+            if (swapped != 0 || System.IO.Path.GetDirectoryName(path) != folder.Path)
+                return;
+            swapped++;
+            File.Move(path, path + ".away");
+            File.CreateSymbolicLink(path, target);
+        };
+        try
+        {
+            await folder.Store(protect: true).LoadAsync();
+        }
+        finally
+        {
+            SecretFile.CreatedHook = null;
+        }
+
+        Assert.That(swapped, Is.EqualTo(1));
+        AssertMode(target, OwnerOnly);
+    }
+
     // ---- what exception texts may say ----
 
     private const string Marker = "Zq7mArKeR9xPv3";
