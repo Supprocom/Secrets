@@ -690,6 +690,7 @@ internal sealed class SecretFileRuntime
                         $"The key is {_keys.Describe(key)}. For a plain file, set {InstallationKeys.PlainFileLine}"));
                 }
 
+                WarnAboutTextAfterHash(document, previous.WasPlain);
                 await EncryptKeptCopiesAsync(key, cancellationToken).ConfigureAwait(false);
                 await _keys.RetireOldKeyAsync(
                     key,
@@ -708,6 +709,31 @@ internal sealed class SecretFileRuntime
         {
             _options.Notify(new SupprocomSecretsNotice(
                 "FileDecrypted", $"The values in '{path}' are plain text now, because the app sets {InstallationKeys.PlainFileLine}"));
+        }
+    }
+
+    /// <summary>
+    /// Names the values typed without quotes that have a comment behind them. 0.1.x read <c>A=abc #1</c> as a whole, so
+    /// a password may be cut off there, and nobody can see that once the value is encrypted.
+    /// </summary>
+    private void WarnAboutTextAfterHash(ParsedSecretDocument document, bool wasPlain)
+    {
+        // An empty value stays plain text, so it is named only once, with the file's first encryption.
+        string[] lines = SecretDocumentParser.SplitLines(document.RawText);
+        string[] names =
+        [
+            .. document.Spans
+                .Where(item => (item.Value.Text.Length != 0 || wasPlain) &&
+                    lines[item.Value.LastLine][item.Value.End..].TrimStart().StartsWith('#') &&
+                    lines[item.Value.FirstLine][item.Value.Start] is not ('"' or '\''))
+                .Select(item => item.Key)
+        ];
+        if (names.Length != 0)
+        {
+            _options.Notify(new SupprocomSecretsNotice(
+                "TextAfterHashIgnored",
+                $"In '{document.Path}', the text after # was read as a comment: {string.Join(", ", names.Select(name => name.Replace(":", "__", StringComparison.Ordinal)))}. " +
+                "If it belongs to the value, type the whole value again in quotes and delete the text after it.") { Keys = names });
         }
     }
 

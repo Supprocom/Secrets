@@ -270,6 +270,35 @@ public sealed class PromiseTests
     }
 
     [Test]
+    public void AValueCutOffAtAHashIsNamedOnceWithoutQuotingIt()
+    {
+        Write("Mail__Password=abc #1" + Secret + "\nEmpty= #2" + Secret + "\nQuoted='abc #3' # note\nPlain=abc#4\n");
+        var options = Options();
+        IConfiguration read = Start(options);
+        Assert.That(read["Mail:Password"], Is.EqualTo("abc"));
+        Assert.That(read["Quoted"], Is.EqualTo("abc #3"));
+        SupprocomSecretsNotice notice = options.Notices.Single(item => item.Code == "TextAfterHashIgnored");
+        Assert.That(notice.Keys, Is.EqualTo(new[] { "Mail:Password", "Empty" }));
+        Assert.That(notice.Message, Does.Contain("Mail__Password, Empty.").And.Not.Contain(Secret).And.Not.Contain("abc"));
+
+        options = Options();
+        Start(options);
+        Assert.That(options.Notices, Is.Empty, "said once");
+
+        // Also when the line is typed into a file that is already encrypted.
+        File.AppendAllText(Env, "Typed=abc #5\n");
+        options = Options();
+        Start(options);
+        Assert.That(options.Notices.Single().Keys, Is.EqualTo(new[] { "Typed" }));
+
+        // The advice in the notice works.
+        Write("Mail__Password='abc #1'\n");
+        options = Options();
+        Assert.That(Start(options)["Mail:Password"], Is.EqualTo("abc #1"));
+        Assert.That(options.Notices.Select(item => item.Code), Does.Not.Contain("TextAfterHashIgnored"));
+    }
+
+    [Test]
     public void ReadableFilesBesideTheEncryptedOneAreNamedOnEveryStartAndLeftAlone()
     {
         Write("Password=" + Secret + "\n");
