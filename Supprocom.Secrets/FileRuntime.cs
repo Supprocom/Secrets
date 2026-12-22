@@ -204,7 +204,7 @@ internal sealed class SecretFileRuntime
         CreateDirectory();
         using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
         byte[] current = File.Exists(ActivePath)
-            ? await ReadFileAsync(ActivePath, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false)
+            ? await ReadFileAsync(FollowLink(ActivePath), "EnvFileReadFailed", cancellationToken).ConfigureAwait(false)
             : [];
         string? keyId = KeyIdOf(current);
         bool protect = Protects(keyId is not null || SecretFileProtectionCodec.IsEnvelope(current));
@@ -217,7 +217,7 @@ internal sealed class SecretFileRuntime
         ValidatePaths();
         using FileLock _ = await EnterAsync(cancellationToken).ConfigureAwait(false);
         return File.Exists(ActivePath)
-            ? Classify(await ReadFileAsync(ActivePath, "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false), ActivePath)
+            ? Classify(await ReadFileAsync(FollowLink(ActivePath), "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false), ActivePath)
             : SecretFileProtectionState.Missing;
     }
 
@@ -240,7 +240,7 @@ internal sealed class SecretFileRuntime
                 $"Cannot unprotect active file '{ActivePath}' because it does not exist.");
         }
 
-        byte[] content = await ReadFileAsync(ActivePath, "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false);
+        byte[] content = await ReadFileAsync(FollowLink(ActivePath), "ProtectionFileReadFailed", cancellationToken).ConfigureAwait(false);
         if (Classify(content, ActivePath) == SecretFileProtectionState.Plaintext && KeyIdOf(content) is null)
         {
             throw new SupprocomSecretsException(
@@ -617,8 +617,55 @@ internal sealed class SecretFileRuntime
         Guard("EnvFileReadFailed", path, () =>
         {
             RefuseFolder(path);
-            return new FileInfo(path) is { LinkTarget: not null } link ? link.ResolveLinkTarget(returnFinalTarget: true)!.FullName : path;
+            if (new FileInfo(path) is not { LinkTarget: not null } link)
+                return path;
+            return OperatingSystem.IsLinux() ? FollowCheckedLinks(path) : link.ResolveLinkTarget(returnFinalTarget: true)!.FullName;
         });
+
+    /// <summary>
+    /// Resolves a link step by step and checks each link on the way, links to folders included. What comes out has no
+    /// link in it, and it's what gets read and written, so a link can't be exchanged between the check and the use.
+    /// </summary>
+    private static string FollowCheckedLinks(string path)
+    {
+        string folder = InstallationKeys.RealPath(Path.GetDirectoryName(path)!);
+        var rest = new Stack<string>([Path.GetFileName(path)]);
+        for (int links = 0; rest.TryPop(out string? name);)
+        {
+            if (name == ".")
+                continue;
+            string next = name == ".." ? Path.GetDirectoryName(folder) ?? folder : Path.Combine(folder, name);
+            if (name == ".." || new FileInfo(next).LinkTarget is not { } target)
+            {
+                folder = next;
+                continue;
+            }
+
+            if (++links > 40)
+                throw new IOException("Too many links.");
+            RefuseLinkOfAStranger(next, folder);
+            if (Path.IsPathRooted(target))
+                folder = "/";
+            string[] parts = target.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            for (int part = parts.Length - 1; part >= 0; part--)
+                rest.Push(parts[part]);
+        }
+
+        return folder;
+    }
+
+    // In a folder that every account can write to, anybody can put a link, so only some owners' links are followed there.
+    private static void RefuseLinkOfAStranger(string link, string folder)
+    {
+        if (!OperatingSystem.IsWindows() && File.GetUnixFileMode(folder).HasFlag(UnixFileMode.OtherWrite) &&
+            InstallationKeys.LinkOwnerOf(link) is { } owner && owner != 0 && owner != InstalledProviders.EffectiveUser() &&
+            InstallationKeys.OwnerOf(folder) is { } holder && owner != holder)
+        {
+            throw new SupprocomSecretsException(
+                "LinkOfAnotherAccount",
+                $"'{link}' is a link that belongs to account {owner}, which owns neither the app nor the folder '{folder}', so it isn't followed. Make it a link of the folder's owner, or put the file there.");
+        }
+    }
 
     private static void RefuseFolder(string path)
     {
@@ -659,7 +706,7 @@ internal sealed class SecretFileRuntime
                 : OpenedFile.Missing(path, Protects(false)) with { Exists = info.Exists };
         }
 
-        byte[] content = await ReadFileAsync(path, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
+        byte[] content = await ReadFileAsync(FollowLink(path), "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
         try
         {
             return await OpenAsync(content, path, cancellationToken).ConfigureAwait(false);

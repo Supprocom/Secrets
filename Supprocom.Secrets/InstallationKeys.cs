@@ -531,13 +531,16 @@ internal sealed class InstallationKeys(
     /// <summary>The user ID that owns a file, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? OwnerOf(string path) => FileFact(path, wanted: 0x8, offset: 20);
 
+    /// <summary>The user ID that owns a link itself, not what it leads to. The tests replace it.</summary>
+    internal static Func<string, uint?> LinkOwnerOf { get; set; } = path => FileFact(path, wanted: 0x8, offset: 20, flags: 0x100);
+
     /// <summary>How many names a file has, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? NameCountOf(string path) => FileFact(path, wanted: 0x4, offset: 16);
 
     /// <summary>The group ID of a file, or <see langword="null"/> when that can't be found out.</summary>
     internal static uint? GroupOf(string path) => FileFact(path, wanted: 0x10, offset: 24);
 
-    private static uint? FileFact(string path, uint wanted, int offset)
+    private static uint? FileFact(string path, uint wanted, int offset, int flags = 0)
     {
         const int currentDirectory = -100;
         if (!OperatingSystem.IsLinux())
@@ -545,7 +548,7 @@ internal sealed class InstallationKeys(
         byte[] result = new byte[256];
         try
         {
-            return Statx(currentDirectory, path, 0, wanted, result) == 0 ? BitConverter.ToUInt32(result, offset) : null;
+            return Statx(currentDirectory, path, flags, wanted, result) == 0 ? BitConverter.ToUInt32(result, offset) : null;
         }
         catch (EntryPointNotFoundException)
         {

@@ -106,7 +106,7 @@ internal static class InstalledProviders
         "InstalledProviderRefused", $"The adapter in '{path}' wasn't loaded, because {reason}.");
 
     [DllImport("libc", EntryPoint = "geteuid")]
-    private static extern uint EffectiveUser();
+    internal static extern uint EffectiveUser();
 
     /// <summary>Keeps the adapter's own packages apart from the app's, except for this library, which both share.</summary>
     private sealed class AdapterContext(string path) : AssemblyLoadContext("Supprocom.Secrets adapter")

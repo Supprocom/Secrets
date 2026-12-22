@@ -1453,6 +1453,48 @@ public sealed class PromiseTests
         Assert.That(Files(), Is.EqualTo(before));
     }
 
+    // The owner of a link is made up here: the tests run as one account.
+    [TestCase(0b111_111_111, "file", false)]
+    [TestCase(0b111_111_111, "folder", false)]
+    [TestCase(0b111_111_101, "file", true)]
+    [TestCase(0b111_101_101, "folder", true)]
+    public void AStrangersLinkIsNotFollowedWhereEverybodyCanWrite(int folderMode, string strangers, bool followed)
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("The rule is for Linux.");
+        // .env -> ..data/.env and ..data -> ..real, as Kubernetes lays out a mounted folder.
+        string real = Directory.CreateDirectory(Path.Combine(_app, "..real")).FullName;
+        string target = Path.Combine(real, ".env");
+        byte[] content = Encoding.UTF8.GetBytes("Password=" + Secret + "\n");
+        File.WriteAllBytes(target, content);
+        Directory.CreateSymbolicLink(Path.Combine(_app, "..data"), "..real");
+        File.CreateSymbolicLink(Env, "..data/.env");
+        SetMode(_app, (UnixFileMode)folderMode);
+        string link = strangers == "file" ? Env : Path.Combine(InstallationKeys.RealPath(_app), "..data");
+        string name = Path.GetFileName(link);
+        Func<string, uint?> actual = InstallationKeys.LinkOwnerOf;
+        InstallationKeys.LinkOwnerOf = path => Path.GetFileName(path) == name ? 4242u : actual(path);
+        try
+        {
+            if (followed)
+            {
+                Assert.That(Start()["Password"], Is.EqualTo(Secret));
+                return;
+            }
+
+            var exception = Assert.Throws<SupprocomSecretsException>(() => Start())!;
+            Assert.That(exception.Code, Is.EqualTo("LinkOfAnotherAccount"));
+            Assert.That(exception.Message, Does.Contain("belongs to account 4242, which owns neither the app nor the folder"));
+            Assert.That(Code(() => new SupprocomSecretFileStore(Options()).SetAsync("Password", "made-up").GetAwaiter().GetResult()),
+                Is.EqualTo("LinkOfAnotherAccount"));
+            Assert.That(File.ReadAllBytes(target), Is.EqualTo(content));
+        }
+        finally
+        {
+            InstallationKeys.LinkOwnerOf = actual;
+        }
+    }
+
     /// <summary>Puts a .env and its template in place, with recovery switched on.</summary>
     private SupprocomSecretsOptions WithRecovery(SupprocomSecretsOptions options)
     {
