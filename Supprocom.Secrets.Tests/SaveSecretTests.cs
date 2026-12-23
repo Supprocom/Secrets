@@ -219,6 +219,19 @@ public sealed class SaveSecretTests
         Assert.That(_store.Writes, Is.Zero);
     }
 
+    [Test]
+    public void TheFileStoreNamesTheCallThatWorks()
+    {
+        Write(Pointer);
+        _store.Values["Db:Password"] = "stored";
+        var file = new SupprocomSecretFileStore(Options());
+        const string start = NothingSaved + "The app reads 'Db:Password' from 'vault'. Change it there, or use ";
+        SupprocomSecretsException save = Refused("KeyComesFromProvider", () => file.SetAsync("Db:Password", Secret));
+        SupprocomSecretsException delete = Refused("KeyComesFromProvider", () => file.DeleteAsync("Db:Password"));
+        Assert.That(save.Message, Is.EqualTo(start + "SaveSecretAsync on the app's configuration."));
+        Assert.That(delete.Message, Is.EqualTo(start + "DeleteSecretAsync on the app's configuration."));
+    }
+
     // The call.
 
     [Test]

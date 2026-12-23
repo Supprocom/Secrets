@@ -443,7 +443,11 @@ internal sealed class SecretFileRuntime
         List<string> saved = Saved(file.Document.Values, after, named);
         if (EnvironmentRefusal(after.Values, saved) is { } refusal)
             throw refusal;
-        await RefuseProviderKeysAsync(file.Document.SourceDirective ?? beside?.Document.SourceDirective, saved, cancellationToken)
+        await RefuseProviderKeysAsync(
+                file.Document.SourceDirective ?? beside?.Document.SourceDirective,
+                saved,
+                deleted: named is not null && !after.Values.ContainsKey(named) ? named : null,
+                cancellationToken)
             .ConfigureAwait(false);
         if (beside is (var path, var overlay))
             RefuseDevelopmentKeys(path, overlay, after, saved);
@@ -877,7 +881,7 @@ internal sealed class SecretFileRuntime
     /// A setting that the provider has too would never be used, so saving or deleting it here is refused. The names come
     /// from the app's own start, or from the provider when the configuration wasn't loaded with these options.
     /// </summary>
-    private async Task RefuseProviderKeysAsync(string? fromFile, List<string> saved, CancellationToken cancellationToken)
+    private async Task RefuseProviderKeysAsync(string? fromFile, List<string> saved, string? deleted, CancellationToken cancellationToken)
     {
         if (saved.Count == 0 || ProviderRuntime.SelectSource(_options, fromFile) is not { } source)
             return;
@@ -887,9 +891,10 @@ internal sealed class SecretFileRuntime
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (saved.FirstOrDefault(provided.Contains) is { } key)
         {
+            string call = key == deleted ? "DeleteSecretAsync" : "SaveSecretAsync";
             throw new SupprocomSecretsException(
                 "KeyComesFromProvider",
-                $"The app reads '{key}' from '{ProviderResolver.SafeLabel(source)}'. Change it there.");
+                $"The app reads '{key}' from '{ProviderResolver.SafeLabel(source)}'. Change it there, or use {call} on the app's configuration.");
         }
     }
 
