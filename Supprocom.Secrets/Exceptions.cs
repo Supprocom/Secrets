@@ -25,7 +25,10 @@ public enum SecretStoreFailure
     NotFound,
     Unreachable,
     RequestFailed,
-    SecretNotFound
+    SecretNotFound,
+
+    /// <summary>The store refused to save or delete, and nothing was changed.</summary>
+    Rejected
 }
 
 /// <summary>
