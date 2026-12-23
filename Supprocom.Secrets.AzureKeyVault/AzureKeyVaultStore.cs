@@ -60,13 +60,15 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
     {
         // Until the save below, the new value hasn't been sent, so every failure means that it wasn't saved.
         RecoverDeletedSecretOperation? started = null;
+        var restoring = new Attempts();
         try
         {
-            await ChangeAsync(name, async () =>
+            await RunAsync(name, restoring, async () =>
                 started = await client.StartRecoverDeletedSecretAsync(name, cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
         }
         catch (SecretStoreException exception)
         {
+            string begun = restoring.Unanswered ? " The restore may have begun, so the old value may be back in the vault." : "";
             throw exception.Failure == SecretStoreFailure.AccessDenied
                 ? new SecretStoreException(
                     SecretStoreFailure.AccessDenied,
@@ -74,7 +76,7 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
                     exception)
                 : new SecretStoreException(
                     SecretStoreFailure.Rejected,
-                    $"'{name}' was deleted, Azure still keeps it, and the request to restore it failed. The new value wasn't saved: {exception.Message}",
+                    $"'{name}' was deleted, and the request to restore it failed. The new value wasn't saved: {exception.Message}{begun}",
                     exception);
         }
 
@@ -95,7 +97,7 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
         await NextStepAsync(
             name,
             failure => failure,
-            $"'{name}' was restored, so its old value is back in the vault, and saving the new value failed",
+            $"'{name}' was restored with its old value, and saving the new value failed",
             () => client.SetSecretAsync(name, value, cancellationToken)).ConfigureAwait(false);
     }
 
@@ -139,33 +141,53 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
         });
     }
 
-    private static Task RunAsync(string? secret, Func<Task> request) => RunAsync(secret, false, request);
+    private static Task RunAsync(string? secret, Func<Task> request) => RunAsync(secret, null, request);
 
     // A save or delete also says whether the vault refused it, so that the value wasn't saved or deleted.
-    private static Task ChangeAsync(string secret, Func<Task> request) => RunAsync(secret, true, request);
+    private static Task ChangeAsync(string secret, Func<Task> request) => RunAsync(secret, new Attempts(), request);
 
     /// <summary>Runs one request and names the cause when it fails. The service's own text isn't passed on.</summary>
-    private static async Task RunAsync(string? secret, bool change, Func<Task> request)
+    private static async Task RunAsync(string? secret, Attempts? attempts, Func<Task> request)
     {
+        bool change = attempts is not null;
         string what = secret is null ? "listing the secrets" : $"the secret '{secret}'";
         try
         {
-            await request().ConfigureAwait(false);
+            using (attempts is null ? null : LostAnswerPolicy.Watch(attempts))
+                await request().ConfigureAwait(false);
         }
         catch (AuthenticationFailedException exception)
         {
-            string code = EntraError().Match(exception.Message) is { Success: true } match ? $" ({match.Value})" : "";
-            throw new SecretStoreException(
-                SecretStoreFailure.SignInFailed, $"no Azure sign-in worked on this machine{code}.", exception);
+            throw Settle(NoSignIn(exception), attempts);
         }
         catch (RequestFailedException exception)
         {
-            throw Explain(exception, secret, what, change);
+            throw Settle(Explain(exception, secret, what, change), attempts);
         }
-        catch (AggregateException exception) when (exception.InnerExceptions.OfType<RequestFailedException>().FirstOrDefault() is { } last)
+        // The client gave up after its retries. What the last attempt got is the answer.
+        catch (AggregateException exception) when (exception.InnerExceptions is [.., AuthenticationFailedException last])
         {
-            throw Explain(last, secret, what, change); // The client gave up after its retries.
+            throw Settle(NoSignIn(last), attempts);
         }
+        catch (AggregateException exception) when (exception.InnerExceptions.OfType<RequestFailedException>().LastOrDefault() is { } last)
+        {
+            throw Settle(Explain(last, secret, what, change), attempts);
+        }
+    }
+
+    // After an attempt that may have reached the vault, no later answer shows that nothing was changed.
+    private static SecretStoreException Settle(SecretStoreException failure, Attempts? attempts)
+    {
+        bool saysUnknown = failure.Failure is SecretStoreFailure.RequestFailed or SecretStoreFailure.Unreachable;
+        return attempts is { Unanswered: true } && (!saysUnknown || failure.InnerException is RequestFailedException { Status: (int)HttpStatusCode.TooManyRequests })
+            ? new(SecretStoreFailure.RequestFailed, $"{failure.Message} An earlier attempt got no clear answer.", failure.InnerException)
+            : failure;
+    }
+
+    private static SecretStoreException NoSignIn(AuthenticationFailedException exception)
+    {
+        string code = EntraError().Match(exception.Message) is { Success: true } match ? $" ({match.Value})" : "";
+        return new(SecretStoreFailure.SignInFailed, $"no Azure sign-in worked on this machine{code}.", exception);
     }
 
     private static SecretStoreException Explain(RequestFailedException exception, string? secret, string what, bool change)

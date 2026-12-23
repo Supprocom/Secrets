@@ -11,7 +11,7 @@ namespace Supprocom.Secrets.AzureKeyVault;
 public sealed class AzureKeyVaultProvider : ISecretStoreProvider
 {
     private readonly TokenCredential _credential;
-    private readonly SecretClientOptions? _clientOptions;
+    private readonly SecretClientOptions _clientOptions;
 
     /// <summary>Signs in with <see cref="DefaultAzureCredential"/>: a managed identity, the AZURE_ variables or the Azure CLI.</summary>
     public AzureKeyVaultProvider()
@@ -19,12 +19,15 @@ public sealed class AzureKeyVaultProvider : ISecretStoreProvider
     {
     }
 
-    /// <summary>Signs in with the app's own credential.</summary>
+    /// <summary>
+    /// Signs in with the app's own credential. The adapter adds a policy to <paramref name="clientOptions"/> that notes a lost
+    /// answer. It changes nothing that the app has set.
+    /// </summary>
     public AzureKeyVaultProvider(TokenCredential credential, SecretClientOptions? clientOptions = null)
     {
         ArgumentNullException.ThrowIfNull(credential);
         _credential = credential;
-        _clientOptions = clientOptions;
+        _clientOptions = LostAnswerPolicy.AddTo(clientOptions ?? new SecretClientOptions());
     }
 
     /// <inheritdoc/>

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -309,7 +310,7 @@ public sealed class AzureKeyVaultTests
         ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
         var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
         Assert.That(error.Failure, Is.EqualTo(failure));
-        Assert.That(error.Message, Does.Contain("old value is back in the vault").And.Contain($"{status} SomeCode").And.Not.Contain("made-up"));
+        Assert.That(error.Message, Does.Contain("was restored with its old value").And.Contain($"{status} SomeCode").And.Not.Contain("made-up"));
         Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-old"));
     }
 
@@ -367,6 +368,267 @@ public sealed class AzureKeyVaultTests
         Assert.That(limit.IsCancellationRequested);
     }
 
+    // A change that was sent more than once: the vault carried out the first attempt, and its answer was lost.
+
+    [TestCase("403", "403")]
+    [TestCase("409", "409")]
+    [TestCase("400", "400")]
+    [TestCase("429", "429")]
+    [TestCase("sign-in", "didn't accept the sign-in")]
+    [TestCase("credential", "no Azure sign-in worked")]
+    [TestCase("unknown host", "there is no vault with this name")]
+    public async Task ARefusedSecondAttemptOfASaveIsNotCalledRefused(string second, string named)
+    {
+        var vault = new Vault();
+        LoseThenAnswer(vault, HttpMethod.Put, () => Refusal(second));
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault", CredentialFor(second, vault));
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-value"))!;
+        AssertUnknown(error, named);
+        Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-value"));
+    }
+
+    [TestCase("403", "403")]
+    [TestCase("409", "Azure is still deleting")]
+    [TestCase("400", "400")]
+    [TestCase("sign-in", "didn't accept the sign-in")]
+    [TestCase("credential", "no Azure sign-in worked")]
+    [TestCase("unknown host", "there is no vault with this name")]
+    public async Task ARefusedSecondAttemptOfADeleteIsNotCalledRefused(string second, string named)
+    {
+        var vault = new Vault { Secrets = { ["A"] = "made-up-a" } };
+        LoseThenAnswer(vault, HttpMethod.Delete, () => second == "409" ? Error(409, "Conflict", "ObjectIsBeingDeleted") : Refusal(second));
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault", CredentialFor(second, vault));
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.DeleteAsync("A"))!;
+        AssertUnknown(error, named);
+        Assert.That(vault.Secrets, Is.Empty);
+    }
+
+    [Test]
+    public async Task ASecondDeleteThatFindsNothingSucceeds()
+    {
+        var vault = new Vault { Secrets = { ["A"] = "made-up-a" } };
+        int deletes = 0;
+        vault.Loses = request => request.Method == HttpMethod.Delete && ++deletes == 1;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        Assert.DoesNotThrowAsync(() => store.DeleteAsync("A"));
+        Assert.That(deletes, Is.EqualTo(2));
+    }
+
+    [TestCase("403", "403")]
+    [TestCase("409", "409")]
+    [TestCase("credential", "no Azure sign-in worked")]
+    public async Task ARefusedSecondAttemptOfARestoreSaysThatItMayHaveBegun(string second, string named)
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
+        LoseThenAnswer(vault, HttpMethod.Post, () => Refusal(second));
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault", CredentialFor(second, vault));
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.Rejected));
+        Assert.That(error.Message, Does.Contain(named).And.Contain("The new value wasn't saved").And.Contain("earlier attempt")
+            .And.Contain("The restore may have begun, so the old value may be back in the vault.")
+            .And.Not.Contain("may not restore").And.Not.Contain("made-up"));
+        Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-old"));
+    }
+
+    [TestCase("403", "403")]
+    [TestCase("400", "400")]
+    [TestCase("credential", "no Azure sign-in worked")]
+    public async Task ARefusedSecondAttemptOfTheSaveAfterARestoreIsNotCalledRefused(string second, string named)
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
+        // The first save finds the secret deleted. The one after the restore is carried out, and its answer is lost.
+        int saves = 0;
+        vault.Answer = request => request.Method == HttpMethod.Put && ++saves == 3 ? Refusal(second) : null;
+        vault.Loses = request => request.Method == HttpMethod.Put && saves == 2;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault", CredentialFor(second, vault));
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
+        AssertUnknown(error, named);
+        Assert.That(error.Message, Does.Contain("was restored with its old value").And.Not.Contain("is back"));
+        Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-new"));
+    }
+
+    [TestCase(408)]
+    [TestCase(503)]
+    public async Task AnAttemptThatTheVaultGaveUpOnMayHaveReachedIt(int first)
+    {
+        int saves = 0;
+        var vault = new Vault { Answer = request => Error(++saves == 1 ? first : 403) };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        AssertUnknown(Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-value"))!, "403");
+    }
+
+    [TestCase(HttpRequestError.NameResolutionError)]
+    [TestCase(HttpRequestError.ConnectionError)]
+    [TestCase(HttpRequestError.SecureConnectionError)]
+    [TestCase(null)]
+    public async Task AnAttemptThatSurelyChangedNothingLeavesTheRefusal(HttpRequestError? beforeSending)
+    {
+        int saves = 0;
+        var vault = new Vault
+        {
+            Answer = _ => ++saves != 1 ? Error(403)
+                : beforeSending is { } error ? throw new HttpRequestException(error, "network") : Error(429)
+        };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var failure = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-value"))!;
+        Assert.That(failure.Failure, Is.EqualTo(SecretStoreFailure.AccessDenied));
+        Assert.That(failure.Message, Does.Not.Contain("earlier attempt"));
+        Assert.That(saves, Is.EqualTo(2));
+    }
+
+    /// <summary>The errors come from .NET's own connection to this machine, not from the made-up vault.</summary>
+    [TestCase(false, SecretStoreFailure.AccessDenied)]
+    [TestCase(true, SecretStoreFailure.RequestFailed)]
+    public async Task ARealConnectionErrorIsReadAsItArrives(bool connects, SecretStoreFailure expected)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var address = new Uri($"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/");
+        Thread? server = null;
+        if (connects)
+        {
+            // Takes the request and closes the connection without an answer. A second connection is refused.
+            server = new Thread(() =>
+            {
+                using TcpClient connection = listener.AcceptTcpClient();
+                listener.Stop();
+                _ = connection.GetStream().Read(new byte[4096]);
+            });
+            server.Start();
+        }
+        else
+        {
+            listener.Stop();
+        }
+
+        HttpRequestError? real = null;
+        int saves = 0;
+        var vault = new Vault
+        {
+            Answer = _ =>
+            {
+                if (++saves != 1)
+                    return Error(403);
+                using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false });
+                try
+                {
+                    return client.Send(new HttpRequestMessage(HttpMethod.Post, address) { Content = new StringContent("made-up") });
+                }
+                catch (HttpRequestException exception)
+                {
+                    real = exception.HttpRequestError;
+                    throw;
+                }
+            }
+        };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-value"))!;
+        Assert.That(real, Is.EqualTo(connects ? HttpRequestError.ResponseEnded : HttpRequestError.ConnectionError));
+        Assert.That(error.Failure, Is.EqualTo(expected));
+        server?.Join();
+    }
+
+    [Test]
+    public async Task ALostAnswerWhileLoadingOrWaitingSaysNothingAboutALaterSave()
+    {
+        var vault = new Vault { Secrets = { ["B"] = "made-up-b" } };
+        int lists = 0;
+        vault.Loses = request => request.Method == HttpMethod.Get && ++lists == 1;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        await store.LoadAsync();
+        vault.Answer = _ => Error(403);
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-value"))!;
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.AccessDenied));
+    }
+
+    [Test]
+    public void ASaveThroughTheLibrarySaysThatNobodyKnowsAndKeepsTheOldLine()
+    {
+        var vault = new Vault();
+        string directory = Directory.CreateTempSubdirectory("supprocom-azure-").FullName;
+        try
+        {
+            string file = Path.Combine(directory, ".env");
+            File.WriteAllText(file, "SUPPROCOM_SECRET_SOURCE=azure-keyvault://my-vault\nDb__Password=made-up-old\n");
+            IConfiguration app = Start(vault, null, directory, options => options.RemoveOverriddenLineOnSave = true);
+            string before = File.ReadAllText(file);
+            LoseThenAnswer(vault, HttpMethod.Put, () => Error(403));
+            var error = Assert.ThrowsAsync<SupprocomSecretsException>(() => app.SaveSecretAsync("Db:Password", "made-up-new"))!;
+            Assert.That(error.Code, Is.EqualTo("ProviderRequestFailed"));
+            Assert.That(error.Message, Does.Contain("It isn't known whether").And.Contain("403").And.Not.Contain("made-up"));
+            Assert.That(File.ReadAllText(file), Is.EqualTo(before).And.Contain("Db__Password="));
+            Assert.That(vault.Secrets["Db--Password"], Is.EqualTo("made-up-new"));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+
+    }
+
+    [Test]
+    public async Task TheAppsOwnOptionsKeepWhatTheAppSetAndGetNothingTwice()
+    {
+        var vault = new Vault();
+        var options = new SecretClientOptions { Transport = new HttpClientTransport(new HttpClient(vault)) };
+        options.Retry.MaxRetries = 1;
+        options.Retry.Delay = options.Retry.MaxDelay = TimeSpan.FromMilliseconds(1);
+        var own = new Counting();
+        options.AddPolicy(own, HttpPipelinePosition.PerRetry);
+        var address = new Uri("azure-keyvault://my-vault");
+        var first = new AzureKeyVaultProvider(new Credential(() => { }), options);
+        await (await first.OpenAsync(address)).SetAsync("A", "made-up-value");
+        var second = new AzureKeyVaultProvider(new Credential(() => { }), options);
+        ISecretStore store = await second.OpenAsync(address);
+        await second.OpenAsync(address);
+
+        int attempts = own.Attempts;
+        LoseThenAnswer(vault, HttpMethod.Put, () => Error(403));
+        AssertUnknown(Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-value"))!, "403");
+        Assert.That(own.Attempts - attempts, Is.EqualTo(2), "the app's own policy saw both attempts");
+        object? policies = typeof(ClientOptions)
+            .GetProperty("Policies", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(options);
+        Assert.That(((System.Collections.ICollection)policies!).Count, Is.EqualTo(2), "the app's policy and one of the adapter");
+        Assert.That(options.Retry.MaxRetries, Is.EqualTo(1));
+    }
+
+    private static void LoseThenAnswer(Vault vault, HttpMethod method, Func<HttpResponseMessage> second)
+    {
+        int seen = 0;
+        vault.Answer = request => request.Method == method && ++seen == 2 ? second() : null;
+        vault.Loses = request => request.Method == method && seen == 1;
+    }
+
+    private static void AssertUnknown(SecretStoreException error, string named)
+    {
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.RequestFailed));
+        Assert.That(error.Message, Does.Contain(named).And.Contain("An earlier attempt got no clear answer.").And.Not.Contain("made-up"));
+    }
+
+    private static HttpResponseMessage Refusal(string kind)
+    {
+        if (kind == "unknown host")
+        {
+            throw new HttpRequestException(
+                HttpRequestError.NameResolutionError, "network", new SocketException((int)SocketError.HostNotFound));
+        }
+
+        // With "credential", the sign-in fails before the second attempt reaches the vault.
+        return Error(kind is "sign-in" or "credential" ? 401 : int.Parse(kind));
+    }
+
+    // With "credential", each token is used up at once, and no sign-in works after the lost answer.
+    private static Credential CredentialFor(string kind, Vault vault) =>
+        kind != "credential"
+            ? new Credential(() => { })
+            : new Credential(
+                () =>
+                {
+                    if (vault.LostAnswers > 0)
+                        throw new AuthenticationFailedException("made-up");
+                },
+                DateTimeOffset.UnixEpoch);
+
     private static SupprocomSecretsException StartFails(Vault vault, Credential? credential = null, string inFile = "")
     {
         SupprocomSecretsException? exception = null;
@@ -406,7 +668,8 @@ public sealed class AzureKeyVaultTests
         return new AzureKeyVaultProvider(credential ?? new Credential(() => { }), options);
     }
 
-    private static Task<ISecretStore> OpenAsync(Vault vault, string source) => Provider(vault).OpenAsync(new Uri(source));
+    private static Task<ISecretStore> OpenAsync(Vault vault, string source, Credential? credential = null) =>
+        Provider(vault, credential).OpenAsync(new Uri(source));
 
     private static HttpResponseMessage Error(int status, string code = "SomeCode", string? inner = null) =>
         Json(
@@ -416,16 +679,23 @@ public sealed class AzureKeyVaultTests
     private static HttpResponseMessage Json(object content, HttpStatusCode status = HttpStatusCode.OK) =>
         new(status) { Content = new StringContent(JsonSerializer.Serialize(content), Encoding.UTF8, "application/json") };
 
-    private sealed class Credential(Action check) : TokenCredential
+    private sealed class Credential(Action check, DateTimeOffset? expires = null) : TokenCredential
     {
         public override AccessToken GetToken(TokenRequestContext context, CancellationToken cancellationToken)
         {
             check();
-            return new AccessToken("made-up", DateTimeOffset.MaxValue);
+            return new AccessToken("made-up", expires ?? DateTimeOffset.MaxValue);
         }
 
         public override ValueTask<AccessToken> GetTokenAsync(TokenRequestContext context, CancellationToken cancellationToken) =>
             ValueTask.FromResult(GetToken(context, cancellationToken));
+    }
+
+    private sealed class Counting : HttpPipelineSynchronousPolicy
+    {
+        public int Attempts { get; private set; }
+
+        public override void OnSendingRequest(HttpMessage message) => Attempts++;
     }
 
     private sealed class Vault : HttpMessageHandler
@@ -469,7 +739,24 @@ public sealed class AzureKeyVaultTests
         /// <summary>Answers a signed-in request in place of the vault, when it returns something.</summary>
         public Func<HttpRequestMessage, HttpResponseMessage?>? Answer { get; set; }
 
+        /// <summary>The vault does what this signed-in request asks, and its answer is lost.</summary>
+        public Func<HttpRequestMessage, bool>? Loses { get; set; }
+
+        public int LostAnswers { get; private set; }
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            HttpResponseMessage response = await HandleAsync(request, cancellationToken);
+            if (request.Headers.Authorization is not null && Loses?.Invoke(request) == true)
+            {
+                LostAnswers++;
+                throw new HttpRequestException(HttpRequestError.ResponseEnded, "network");
+            }
+
+            return response;
+        }
+
+        private async Task<HttpResponseMessage> HandleAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Requests++;
             Uri uri = request.RequestUri!;
