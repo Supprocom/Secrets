@@ -64,9 +64,53 @@ public sealed class AzureKeyVaultTests
         Assert.That(vault.Hosts, Is.EqualTo(new[] { "my-vault.vault.azure.net" }));
 
         await store.DeleteAsync("API_KEY");
-        var missing = Assert.ThrowsAsync<SecretStoreException>(() => store.DeleteAsync("API_KEY"))!;
-        Assert.That(missing.Failure, Is.EqualTo(SecretStoreFailure.SecretNotFound));
-        Assert.That(missing.Message, Does.Contain("'API-x5F-KEY'"));
+        Assert.That(vault.Secrets.Keys, Does.Not.Contain("API-x5F-KEY"));
+    }
+
+    [Test]
+    public async Task DeletingASecretThatIsNotThereIsNoError()
+    {
+        ISecretStore store = await OpenAsync(new Vault(), "azure-keyvault://my-vault");
+        Assert.DoesNotThrowAsync(() => store.DeleteAsync("A"));
+    }
+
+    [Test]
+    public async Task ADeleteReturnsOnlyWhenTheVaultNoLongerGivesTheSecretOut()
+    {
+        var vault = new Vault { Secrets = { ["A"] = "made-up-a" }, StepsToDelete = 2 };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        await store.DeleteAsync("A");
+        Assert.That(vault.Secrets, Is.Empty);
+        Assert.That(vault.Deleted.Keys, Is.EqualTo(new[] { "A" }));
+    }
+
+    [Test]
+    public async Task AnAccountThatMayNotSeeDeletedSecretsCanStillDelete()
+    {
+        var vault = new Vault { Secrets = { ["A"] = "made-up-a" }, StepsToDelete = 2, Forbidden = { "getdeleted" } };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        Assert.DoesNotThrowAsync(() => store.DeleteAsync("A"));
+    }
+
+    [Test]
+    public async Task AFailedWaitForADeleteIsNotCalledARefusal()
+    {
+        var vault = new Vault { Secrets = { ["A"] = "made-up-a" }, StepsToDelete = 2 };
+        vault.Answer = request => request.Method == HttpMethod.Get ? Error(429) : null;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.DeleteAsync("A"))!;
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.RequestFailed));
+        Assert.That(error.Message, Does.Contain("didn't confirm").And.Contain("429").And.Not.Contain("made-up"));
+    }
+
+    [Test]
+    public async Task TheCallersTokenEndsTheWaitForADelete()
+    {
+        var vault = new Vault { Secrets = { ["A"] = "made-up-a" }, StepsToDelete = int.MaxValue };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        Assert.CatchAsync<OperationCanceledException>(() => store.DeleteAsync("A", limit.Token).WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.That(limit.IsCancellationRequested);
     }
 
     [Test]
@@ -213,8 +257,7 @@ public sealed class AzureKeyVaultTests
         var vault = new Vault { Answer = _ => Error(status) };
         ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
         var errors = new List<SecretStoreException> { Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-value"))! };
-        if (status != 404)
-            errors.Add(Assert.ThrowsAsync<SecretStoreException>(() => store.DeleteAsync("A"))!);
+        errors.Add(Assert.ThrowsAsync<SecretStoreException>(() => store.DeleteAsync("A"))!);
         foreach (SecretStoreException error in errors)
         {
             Assert.That(error.Failure, Is.EqualTo(failure));
@@ -392,6 +435,11 @@ public sealed class AzureKeyVaultTests
         /// <summary>How often a restored secret is asked for before the vault gives it out.</summary>
         public int StepsToRestore { get; init; }
 
+        /// <summary>How often a deleted secret is asked for before the vault stops giving it out.</summary>
+        public int StepsToDelete { get; init; }
+
+        private readonly Dictionary<string, int> _deleting = [];
+
         /// <summary>What the signed-in account may not do.</summary>
         public HashSet<string> Forbidden { get; } = [];
 
@@ -447,6 +495,8 @@ public sealed class AzureKeyVaultTests
                     _restoring.Remove(name);
                 }
 
+                if (request.Method == HttpMethod.Put && _deleting.ContainsKey(name))
+                    return Error(409, "Conflict", "ObjectIsBeingDeleted");
                 if (request.Method == HttpMethod.Put && Deleted.ContainsKey(name))
                     return Error(409, "Conflict", "ObjectIsDeletedButRecoverable");
                 if (request.Method == HttpMethod.Get && Disabled.Contains(name))
@@ -468,9 +518,14 @@ public sealed class AzureKeyVaultTests
                 if (request.Method == HttpMethod.Put)
                     Secrets[name] = JsonDocument.Parse(body).RootElement.GetProperty("value").GetString()!;
                 if (!Secrets.TryGetValue(name, out string? value))
-                    return Error(404);
+                    return Error(404, "SecretNotFound");
                 if (request.Method == HttpMethod.Delete)
-                    Secrets.Remove(name);
+                {
+                    _deleting[name] = StepsToDelete;
+                    FinishDelete(name);
+                    return Json(new { id = Id(name), recoveryId = $"https://{uri.Host}/deletedsecrets/{name}", attributes = Attributes(name) });
+                }
+
                 return Json(new { id = Id(name), value, attributes = new { enabled = true } });
             }
 
@@ -486,10 +541,26 @@ public sealed class AzureKeyVaultTests
 
             string Id(string item) => $"https://{uri.Host}/secrets/{item}/0123456789abcdef0123456789abcdef";
 
+            void FinishDelete(string item)
+            {
+                if (_deleting[item] > 0)
+                    return;
+                _deleting.Remove(item);
+                Deleted[item] = Secrets[item];
+                Secrets.Remove(item);
+            }
+
             HttpResponseMessage ForDeleted(string item, bool recover)
             {
                 if (Forbidden.Contains(recover ? "recover" : "getdeleted"))
                     return Error(403, "Forbidden");
+                if (!recover && _deleting.TryGetValue(item, out int left))
+                {
+                    if (left > 0)
+                        _deleting[item] = left - 1;
+                    FinishDelete(item);
+                }
+
                 if (!Deleted.TryGetValue(item, out string? kept))
                     return Error(404, "SecretNotFound");
                 if (recover)

@@ -104,7 +104,26 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
     public Task DeleteAsync(string key, CancellationToken cancellationToken = default)
     {
         string name = VaultNames.ToVault(key);
-        return ChangeAsync(name, () => client.StartDeleteSecretAsync(name, cancellationToken));
+        return ChangeAsync(name, async () =>
+        {
+            DeleteSecretOperation deletion;
+            // UGG override: UGG3106
+            // Why: a secret that the vault doesn't have is what a delete asks for, so there is nothing to report.
+            try
+            {
+                deletion = await client.StartDeleteSecretAsync(name, cancellationToken).ConfigureAwait(false);
+            }
+            catch (RequestFailedException exception) when (exception is { Status: (int)HttpStatusCode.NotFound, ErrorCode: "SecretNotFound" })
+            {
+                return; // The vault has no such secret, which is what was asked for.
+            }
+
+            // Until this ends, the vault may still give the secret out.
+            await AfterAChangeAsync(
+                name,
+                $"the vault began to delete '{name}', but didn't confirm that it's done",
+                () => deletion.WaitForCompletionAsync(cancellationToken).AsTask()).ConfigureAwait(false);
+        });
     }
 
     private static Task RunAsync(string? secret, Func<Task> request) => RunAsync(secret, false, request);
