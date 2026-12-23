@@ -233,6 +233,84 @@ public sealed class AzureKeyVaultTests
         Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.Unreachable));
     }
 
+    [Test]
+    public async Task SavingADeletedSecretRestoresItAndSavesTheNewValue()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" }, StepsToRestore = 2 };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        await store.SetAsync("A", "made-up-new");
+        Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-new"));
+        Assert.That(vault.Deleted, Is.Empty);
+    }
+
+    [Test]
+    public async Task AnAccountThatMayNotRestoreIsToldWhatToDo()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" }, Forbidden = { "recover" } };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.AccessDenied));
+        Assert.That(error.Message, Is.EqualTo(
+            "'A' was deleted, and Azure still keeps it. This account may not restore it, so somebody has to restore or purge it."));
+        Assert.That(vault.Deleted.Keys, Is.EqualTo(new[] { "A" }));
+    }
+
+    [TestCase(400)]
+    [TestCase(503)]
+    public async Task ASaveThatFailsAfterRestoringSaysThatTheOldValueIsBack(int status)
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
+        vault.Answer = request => request.Method == HttpMethod.Put && vault.Secrets.ContainsKey("A") ? Error(status) : null;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.RequestFailed));
+        Assert.That(error.Message, Does.Contain("old value is back in the vault").And.Contain($"{status} SomeCode").And.Not.Contain("made-up"));
+        Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-old"));
+    }
+
+    [Test]
+    public async Task AFailedWaitForARestoreIsNotCalledARefusal()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" }, StepsToRestore = 2 };
+        vault.Answer = request => request.Method == HttpMethod.Get ? Error(429) : null;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.RequestFailed));
+        Assert.That(error.Message, Does.Contain("may be back").And.Not.Contain("made-up"));
+    }
+
+    [TestCase("ObjectIsBeingDeleted", "deleting")]
+    [TestCase("ObjectIsBeingRecovered", "restoring")]
+    public async Task ASecretThatAzureIsStillWorkingOnIsRefused(string conflict, string doing)
+    {
+        var vault = new Vault { Answer = _ => Error(409, "Conflict", conflict) };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.Rejected));
+        Assert.That(error.Message, Is.EqualTo($"Azure is still {doing} the secret 'A'. Try again in a moment."));
+    }
+
+    [Test]
+    public async Task ASecretThatWasDisabledWhenItWasDeletedIsNotSaved()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" }, Disabled = { "A" }, StepsToRestore = 1 };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.RequestFailed));
+        Assert.That(error.Message, Does.Contain("It was disabled when it was deleted, so it is disabled again. Enable it in the vault first."));
+        Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-old"));
+    }
+
+    [Test]
+    public async Task TheCallersTokenEndsTheWaitForARestore()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" }, StepsToRestore = int.MaxValue };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        Assert.CatchAsync<OperationCanceledException>(() => store.SetAsync("A", "made-up-new", limit.Token).WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.That(limit.IsCancellationRequested);
+    }
+
     private static SupprocomSecretsException StartFails(Vault vault, Credential? credential = null, string inFile = "")
     {
         SupprocomSecretsException? exception = null;
@@ -274,8 +352,10 @@ public sealed class AzureKeyVaultTests
 
     private static Task<ISecretStore> OpenAsync(Vault vault, string source) => Provider(vault).OpenAsync(new Uri(source));
 
-    private static HttpResponseMessage Error(int status) =>
-        Json(new { error = new { code = "SomeCode", message = "text from the service" } }, (HttpStatusCode)status);
+    private static HttpResponseMessage Error(int status, string code = "SomeCode", string? inner = null) =>
+        Json(
+            new { error = new { code, message = "text from the service", innererror = inner is null ? null : new { code = inner } } },
+            (HttpStatusCode)status);
 
     private static HttpResponseMessage Json(object content, HttpStatusCode status = HttpStatusCode.OK) =>
         new(status) { Content = new StringContent(JsonSerializer.Serialize(content), Encoding.UTF8, "application/json") };
@@ -305,6 +385,17 @@ public sealed class AzureKeyVaultTests
         public Dictionary<string, long> Expires { get; } = [];
 
         public Dictionary<string, long> NotBefore { get; } = [];
+
+        /// <summary>Secrets that were deleted and that the vault still keeps.</summary>
+        public SortedDictionary<string, string> Deleted { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>How often a restored secret is asked for before the vault gives it out.</summary>
+        public int StepsToRestore { get; init; }
+
+        /// <summary>What the signed-in account may not do.</summary>
+        public HashSet<string> Forbidden { get; } = [];
+
+        private readonly Dictionary<string, int> _restoring = [];
 
         public HashSet<string> Hosts { get; } = [];
 
@@ -337,9 +428,29 @@ public sealed class AzureKeyVaultTests
             if (Answer?.Invoke(request) is { } answer)
                 return answer;
             string body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
-            string name = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).ElementAtOrDefault(1) ?? "";
+            string[] path = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            string name = path.ElementAtOrDefault(1) ?? "";
             lock (Secrets)
             {
+                if (path[0] == "deletedsecrets")
+                    return ForDeleted(name, path.ElementAtOrDefault(2) == "recover");
+                if (_restoring.TryGetValue(name, out int steps))
+                {
+                    if (request.Method == HttpMethod.Put)
+                        return Error(409, "Conflict", "ObjectIsBeingRecovered");
+                    if (steps > 0)
+                    {
+                        _restoring[name] = steps - 1;
+                        return Error(404, "SecretNotFound");
+                    }
+
+                    _restoring.Remove(name);
+                }
+
+                if (request.Method == HttpMethod.Put && Deleted.ContainsKey(name))
+                    return Error(409, "Conflict", "ObjectIsDeletedButRecoverable");
+                if (request.Method == HttpMethod.Get && Disabled.Contains(name))
+                    return Error(403, "Forbidden", "SecretDisabled");
                 if (name.Length == 0)
                 {
                     int from = int.Parse(Regex.Match(uri.Query, "from=([0-9]+)") is { Success: true } match ? match.Groups[1].Value : "0");
@@ -374,6 +485,22 @@ public sealed class AzureKeyVaultTests
             }
 
             string Id(string item) => $"https://{uri.Host}/secrets/{item}/0123456789abcdef0123456789abcdef";
+
+            HttpResponseMessage ForDeleted(string item, bool recover)
+            {
+                if (Forbidden.Contains(recover ? "recover" : "getdeleted"))
+                    return Error(403, "Forbidden");
+                if (!Deleted.TryGetValue(item, out string? kept))
+                    return Error(404, "SecretNotFound");
+                if (recover)
+                {
+                    Secrets[item] = kept;
+                    Deleted.Remove(item);
+                    _restoring[item] = StepsToRestore;
+                }
+
+                return Json(new { id = Id(item), attributes = Attributes(item) });
+            }
         }
     }
 }
