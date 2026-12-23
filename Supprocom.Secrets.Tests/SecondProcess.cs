@@ -14,6 +14,8 @@ internal static class StartupHook
         if (Environment.GetEnvironmentVariable(SecondProcess.Variable) is not { } task)
             return;
         string[] parts = task.Split('|');
+        // The tests keep their keys in a folder of their own, and on Windows no variable hands it over.
+        InstallationKeys.DataFolder = () => parts[5];
         SecondProcess.RunAsync(parts[0], parts[1], parts[2], parts[3], parts[4]).GetAwaiter().GetResult();
         Environment.Exit(0);
     }
@@ -35,7 +37,7 @@ namespace Supprocom.Secrets.Tests
             };
             start.ArgumentList.Add(assembly);
             start.Environment["DOTNET_STARTUP_HOOKS"] = assembly;
-            start.Environment[Variable] = string.Join('|', app, values, go, name, secret);
+            start.Environment[Variable] = string.Join('|', app, values, go, name, secret, InstallationKeys.DataFolder());
             return Process.Start(start)!;
         }
 
