@@ -232,7 +232,7 @@ internal sealed class SecretFileRuntime
         }
 
         // The old values are only opened when a variable stands against one of the new ones.
-        if (EnvironmentRefusal(after, after.Values.Keys) is { } conflict)
+        if (EnvironmentRefusal(after.Values, after.Values.Keys) is { } conflict)
         {
             OpenedFile old;
             try
@@ -244,7 +244,7 @@ internal sealed class SecretFileRuntime
                 throw conflict; // The old values can't be read, as before a repair, so every setting counts as new.
             }
 
-            if (EnvironmentRefusal(after, Saved(old.Document.Values, after, named: null)) is { } refusal)
+            if (EnvironmentRefusal(after.Values, Saved(old.Document.Values, after, named: null)) is { } refusal)
                 throw refusal;
         }
 
@@ -333,7 +333,7 @@ internal sealed class SecretFileRuntime
     /// Runs one save. Its errors say first that nothing was saved, unless the new file is already in place when they are
     /// thrown.
     /// </summary>
-    private static async Task SavingAsync(Func<Action, Task> save)
+    internal static async Task SavingAsync(Func<Action, Task> save)
     {
         bool saved = false;
         try
@@ -388,13 +388,32 @@ internal sealed class SecretFileRuntime
             cancellationToken));
     }
 
+    /// <summary>
+    /// Saves or deletes a setting in the file, when the next start reads from the files. When it reads from a store,
+    /// nothing is changed, and the store is returned.
+    /// </summary>
+    public Task<StoreRoute?> ChangeUnlessStoredAsync(string key, string? value, Action inPlace, CancellationToken cancellationToken)
+    {
+        string name = NormalizeMutationKey(key);
+        return ChangeAsync(
+            document => SecretDocumentEditor.Set(document.RawText, ActivePath, name, value),
+            name,
+            inPlace,
+            cancellationToken,
+            stopAtStore: true);
+    }
+
     /// <summary>Opens the active file, changes its text and saves it once, so a failure leaves the file untouched.</summary>
-    private async Task ChangeAsync(
-        Func<ParsedSecretDocument, string> change, string? named, Action inPlace, CancellationToken cancellationToken)
+    private async Task<StoreRoute?> ChangeAsync(
+        Func<ParsedSecretDocument, string> change, string? named, Action inPlace, CancellationToken cancellationToken,
+        bool stopAtStore = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidatePaths();
         DevelopmentSelection? development = SelectDevelopment();
+        // With a store that the environment names, an app may have no settings folder, and a save makes none.
+        if (stopAtStore && !Directory.Exists(DirectoryPath) && ProviderRuntime.SelectSource(_options, null) is { } fromEnvironment)
+            return new StoreRoute(fromEnvironment, DevelopmentFile: null);
         CreateDirectory();
         using HeldFiles held = await EnterAsync(cancellationToken).ConfigureAwait(false);
         OpenedFile file = await OpenOrTemplateAsync(held.Folder, held.Name, held.Settings, ActivePath, _fileOptions.TemplateName, recover: false, cancellationToken)
@@ -402,7 +421,17 @@ internal sealed class SecretFileRuntime
         (string Path, ParsedSecretDocument Document)? beside = development is { } selected
             ? await ReadDevelopmentAsync(selected, held, cancellationToken).ConfigureAwait(false)
             : null;
-        if (beside is (var unread, _) && development?.Composition == SecretFileComposition.Replace)
+        bool replaced = beside is not null && development?.Composition == SecretFileComposition.Replace;
+        if (stopAtStore && NextSource(file.Document, beside?.Document, replaced) is { } store)
+        {
+            return new StoreRoute(
+                store,
+                beside is (var developmentPath, var developmentDocument) && named is not null && developmentDocument.Values.ContainsKey(named)
+                    ? developmentPath
+                    : null);
+        }
+
+        if (replaced && beside is (var unread, _))
         {
             throw new SupprocomSecretsException(
                 "KeyComesFromDevelopmentFile", $"In Development, the app reads '{unread}' instead of '{ActivePath}'. Change it there.");
@@ -412,15 +441,80 @@ internal sealed class SecretFileRuntime
         cancellationToken.ThrowIfCancellationRequested();
         ParsedSecretDocument after = SecretDocumentParser.Parse(changed, ActivePath);
         List<string> saved = Saved(file.Document.Values, after, named);
-        if (EnvironmentRefusal(after, saved) is { } refusal)
+        if (EnvironmentRefusal(after.Values, saved) is { } refusal)
             throw refusal;
-        await RefuseProviderKeysAsync(file.Document.SourceDirective ?? beside?.Document.SourceDirective, saved, cancellationToken)
+        await RefuseProviderKeysAsync(
+                file.Document.SourceDirective ?? beside?.Document.SourceDirective,
+                saved,
+                deleted: named is not null && !after.Values.ContainsKey(named) ? named : null,
+                cancellationToken)
             .ConfigureAwait(false);
         if (beside is (var path, var overlay))
             RefuseDevelopmentKeys(path, overlay, after, saved);
         await SaveAsync(held, ActivePath, changed, file, cancellationToken, inPlace).ConfigureAwait(false);
         WarnIfSavedWithoutLock(held, ActivePath);
+        return null;
     }
+
+    /// <summary>The store that the next start takes from the files or the environment, as <see cref="LoadAsync"/> does.</summary>
+    private Uri? NextSource(ParsedSecretDocument settings, ParsedSecretDocument? beside, bool replaced)
+    {
+        if (!replaced && settings.SourceDirective is not null && beside?.SourceDirective is not null)
+        {
+            throw new SupprocomSecretsException(
+                "DuplicateSecretSource",
+                "SUPPROCOM_SECRET_SOURCE is declared more than once across the composed files.");
+        }
+
+        return ProviderRuntime.SelectSource(_options, replaced ? beside?.SourceDirective : settings.SourceDirective ?? beside?.SourceDirective);
+    }
+
+    /// <summary>
+    /// Removes a setting's line from the file, as a delete does; <see langword="false"/> when the file has no such line.
+    /// </summary>
+    public async Task<bool> RemoveDeletedLineAsync(string name, CancellationToken cancellationToken)
+    {
+        if (!Directory.Exists(DirectoryPath))
+            return false;
+        using HeldFiles held = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        OpenedFile file = await OpenOrTemplateAsync(held.Folder, held.Name, held.Settings, ActivePath, _fileOptions.TemplateName, recover: false, cancellationToken)
+            .ConfigureAwait(false);
+        if (!file.Document.Values.ContainsKey(name))
+            return false;
+        string changed = SecretDocumentEditor.Set(file.Document.RawText, ActivePath, name, null);
+        await SaveAsync(held, ActivePath, changed, file, cancellationToken).ConfigureAwait(false);
+        WarnIfSavedWithoutLock(held, ActivePath);
+        return true;
+    }
+
+    /// <summary>
+    /// Removes the line that a store's value overrides, and leaves every other byte of the file as it is: nothing is
+    /// encrypted or converted. <see langword="false"/> when there is no file or no such line.
+    /// </summary>
+    public async Task<bool> RemoveOverriddenLineAsync(string name, CancellationToken cancellationToken)
+    {
+        if (!SecretFolder.HasFile(ActivePath))
+            return false;
+        using HeldFiles held = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        byte[] content;
+        FilePermissionSnapshot rights;
+        using (SecretFile? file = OpenToRead(held.Folder, held.Name, "EnvFileReadFailed"))
+        {
+            if (file is null)
+                return false;
+            (content, rights) = await ReadWithRightsAsync(file, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
+        }
+
+        if (SecretDocumentEditor.Remove(DecodeText(content, ActivePath, "InvalidDocumentEncoding"), ActivePath, name) is not { } changed)
+            return false;
+        await InstallAsync(held.Folder, held.Name, Encoding.UTF8.GetBytes(changed), rights, keep: null, beforeInstall: null, "EnvFileWriteFailed", cancellationToken)
+            .ConfigureAwait(false);
+        WarnIfSavedWithoutLock(held, ActivePath);
+        return true;
+    }
+
+    /// <summary>The full path of the settings file, for a message.</summary>
+    public string SettingsFile => ActivePath;
 
     /// <summary>
     /// The development file as the start reads it, without saving anything; <see langword="null"/> when it is the settings
@@ -791,14 +885,14 @@ internal sealed class SecretFileRuntime
     /// Why one of these settings can't be saved: a process variable with another value would replace it at the next
     /// start. <see langword="null"/> when none would.
     /// </summary>
-    private SupprocomSecretsException? EnvironmentRefusal(ParsedSecretDocument after, IEnumerable<string> keys)
+    internal SupprocomSecretsException? EnvironmentRefusal(IReadOnlyDictionary<string, string> after, IEnumerable<string> keys)
     {
         if (_options.FileOverridesProcessEnvironment)
             return null;
         Dictionary<string, (string Name, string Value)> variables = SupprocomSecretsConfigurationProvider.ProcessVariables();
         foreach (string key in keys)
         {
-            if (after.Values.TryGetValue(key, out string? value) && variables.TryGetValue(key, out var variable) && variable.Value != value)
+            if (after.TryGetValue(key, out string? value) && variables.TryGetValue(key, out var variable) && variable.Value != value)
             {
                 return new SupprocomSecretsException(
                     "KeyComesFromEnvironment",
@@ -813,7 +907,7 @@ internal sealed class SecretFileRuntime
     /// A setting that the provider has too would never be used, so saving or deleting it here is refused. The names come
     /// from the app's own start, or from the provider when the configuration wasn't loaded with these options.
     /// </summary>
-    private async Task RefuseProviderKeysAsync(string? fromFile, List<string> saved, CancellationToken cancellationToken)
+    private async Task RefuseProviderKeysAsync(string? fromFile, List<string> saved, string? deleted, CancellationToken cancellationToken)
     {
         if (saved.Count == 0 || ProviderRuntime.SelectSource(_options, fromFile) is not { } source)
             return;
@@ -823,9 +917,10 @@ internal sealed class SecretFileRuntime
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (saved.FirstOrDefault(provided.Contains) is { } key)
         {
+            string call = key == deleted ? "DeleteSecretAsync" : "SaveSecretAsync";
             throw new SupprocomSecretsException(
                 "KeyComesFromProvider",
-                $"The app reads '{key}' from '{ProviderResolver.SafeLabel(source)}'. Change it there.");
+                $"The app reads '{key}' from '{ProviderResolver.SafeLabel(source)}'. Change it there, or use {call} on the app's configuration.");
         }
     }
 
@@ -1650,6 +1745,11 @@ internal sealed class SecretFileRuntime
             new(new ParsedSecretDocument(path, string.Empty), isProtected, false, false);
     }
 }
+
+/// <summary>A save that belongs in the store.</summary>
+/// <param name="Source">The store.</param>
+/// <param name="DevelopmentFile">The development file, if it sets the setting too.</param>
+internal sealed record StoreRoute(Uri Source, string? DevelopmentFile);
 
 /// <summary>What the files of one environment folder say.</summary>
 /// <param name="Values">The settings.</param>

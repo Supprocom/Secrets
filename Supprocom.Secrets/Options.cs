@@ -48,6 +48,14 @@ public sealed class SupprocomSecretsOptions
     /// </summary>
     public bool AllowDisabledProviderSecrets { get; set; }
 
+    /// <summary>
+    /// Whether a successful <c>SaveSecretAsync</c> into a store also removes that setting's line from the settings file.
+    /// The default is <see langword="false"/>: the line stays, unused while the store is selected. Without the line there
+    /// is no old value to go back to when the store is taken out of use. The setting
+    /// <c>SUPPROCOM_REMOVE_OVERRIDDEN_LINE_ON_SAVE</c>, <c>true</c> or <c>false</c>, goes before this.
+    /// </summary>
+    public bool RemoveOverriddenLineOnSave { get; set; }
+
     public TimeSpan ProviderLoadTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     public CancellationToken StartupCancellationToken { get; set; }
@@ -70,11 +78,16 @@ public sealed class SupprocomSecretsOptions
         }
     }
 
-    internal void Notify(SupprocomSecretsNotice notice)
+    internal void Notify(SupprocomSecretsNotice notice) => Say(notice, again: false);
+
+    /// <summary>Says a notice although it was said before, because it happened again.</summary>
+    internal void NotifyAgain(SupprocomSecretsNotice notice) => Say(notice, again: true);
+
+    private void Say(SupprocomSecretsNotice notice, bool again)
     {
         lock (_notices)
         {
-            if (_notices.Any(known => known.Code == notice.Code && known.Message == notice.Message))
+            if (!again && _notices.Any(known => known.Code == notice.Code && known.Message == notice.Message))
                 return;
             _notices.Add(notice);
         }

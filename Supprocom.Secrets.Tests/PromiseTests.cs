@@ -2944,7 +2944,7 @@ public sealed class PromiseTests
         Write("SUPPROCOM_SECRET_SOURCE=test-store://vault\nDb__Password=old\n");
         var store = new SupprocomSecretFileStore(Options());
         var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("Db:Password", "x"))!;
-        Assert.That(refused.Message, Is.EqualTo(NothingSaved + "The app reads 'Db:Password' from 'vault'. Change it there."));
+        Assert.That(refused.Message, Is.EqualTo(NothingSaved + "The app reads 'Db:Password' from 'vault'. Change it there, or use SaveSecretAsync on the app's configuration."));
 
         Write("this is not a setting\n");
         foreach ((string name, Func<SupprocomSecretFileStore, Task> run) in Methods)
