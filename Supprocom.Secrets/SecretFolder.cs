@@ -86,8 +86,7 @@ internal sealed class SecretFolder : IDisposable
                     continue;
                 if (part != ".." && folder.LinkTarget(part) is { } target)
                 {
-                    // UGG override: UGG7001
-                    // Why: Linux gives up after 40 links too.
+                    // Linux gives up after 40 links too.
                     if (++links > 40)
                         throw new IOException("Too many links.");
                     string link = System.IO.Path.Combine(folder.Path, part);
@@ -375,8 +374,6 @@ internal sealed class SecretFolder : IDisposable
             stream = new FileStream(path, options);
         }
 
-        // UGG override: UGG7001
-        // Why: a new file is temporary until it has been put in place.
         var temporary = new SecretFile(this, name, path, stream, status: null) { IsTemporary = true };
         try
         {
@@ -583,8 +580,6 @@ internal sealed class SecretFolder : IDisposable
     private void ThrowIfTheDiskFailed(int error)
     {
         const int ioError = 5; // The one number that means the disk reported an error.
-        // UGG override: UGG7001
-        // Why: Linux and macOS define this number for a disk error.
         if (error == ioError)
             throw new IOException($"The disk reported an error for '{Path}'.");
     }

@@ -3,6 +3,6 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Supprocom.UnnecessaryGuardGuard" Version="0.1.0" PrivateAssets="all" />
+    <PackageReference Include="Supprocom.UnnecessaryGuardGuard" Version="0.1.1" PrivateAssets="all" />
   </ItemGroup>
 </Project>
