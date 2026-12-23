@@ -7,7 +7,7 @@ Azure Key Vault by changing one line in `.env`. Your code stays the same.
 Supprocom.Secrets runs on Linux and Windows. macOS isn't supported.
 
 ```shell
-dotnet add package Supprocom.Secrets --version 0.2.1
+dotnet add package Supprocom.Secrets --version 0.2.4
 ```
 
 ```csharp
@@ -57,7 +57,7 @@ read. A program running as the same account, or an administrator, can read the k
 Add the adapter once:
 
 ```shell
-dotnet add package Supprocom.Secrets.AzureKeyVault --version 0.2.1
+dotnet add package Supprocom.Secrets.AzureKeyVault --version 0.2.4
 ```
 
 Then add one line to `.env`. Remove it to go back.
@@ -71,6 +71,8 @@ SUPPROCOM_SECRET_SOURCE=azure-keyvault://<your-vault>
 - **If both have a setting,** the vault's value is used, and the app names the settings in `.env` that aren't.
 - **If a secret can't be read,** the app doesn't start, and the error says why: sign-in, access, no such vault or no answer.
 - **A secret that is disabled in the vault** stops the start too. To start without such secrets, set `options.AllowDisabledProviderSecrets = true`. The app then names them at every start.
+- **To save a setting from the app,** its account needs write access to the vault, for example the role Key Vault Secrets Officer. With that role
+  it can change and delete every secret in the vault, so give it only to an app that saves.
 
 Key Vault names allow only letters, digits and dashes:
 
@@ -86,8 +88,12 @@ The app creates its own settings and key, offline, with nobody there to manage t
 the first `.env`. Save a setting from the app like this:
 
 ```csharp
-await new SupprocomSecretFileStore(new SupprocomSecretsOptions()).SetAsync("Mail:Password", password);
+await app.Configuration.SaveSecretAsync("Mail:Password", password);
 ```
+
+It's saved where the app reads it from: in the vault if this installation uses one, otherwise in `.env`. `DeleteSecretAsync` deletes a setting.
+After a save into a vault, the setting's old line in `.env` stays, unused. To have it removed, set `options.RemoveOverriddenLineOnSave = true`, or
+`SUPPROCOM_REMOVE_OVERRIDDEN_LINE_ON_SAVE=true` on one installation.
 
 ## Containers
 
