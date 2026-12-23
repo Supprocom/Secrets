@@ -92,15 +92,16 @@ public sealed class AzureKeyVaultTests
         Assert.DoesNotThrowAsync(() => store.DeleteAsync("A"));
     }
 
-    [Test]
-    public async Task AFailedWaitForADeleteIsNotCalledARefusal()
+    [TestCase(401)]
+    [TestCase(429)]
+    public async Task AFailedWaitForADeleteIsNotCalledARefusal(int status)
     {
         var vault = new Vault { Secrets = { ["A"] = "made-up-a" }, StepsToDelete = 2 };
-        vault.Answer = request => request.Method == HttpMethod.Get ? Error(429) : null;
+        vault.Answer = request => request.Method == HttpMethod.Get ? Error(status) : null;
         ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
         var error = Assert.ThrowsAsync<SecretStoreException>(() => store.DeleteAsync("A"))!;
         Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.RequestFailed));
-        Assert.That(error.Message, Does.Contain("didn't confirm").And.Contain("429").And.Not.Contain("made-up"));
+        Assert.That(error.Message, Does.Contain("didn't confirm").And.Contain(status.ToString()).And.Not.Contain("made-up"));
     }
 
     [Test]
@@ -246,7 +247,7 @@ public sealed class AzureKeyVaultTests
 
     [TestCase(400, SecretStoreFailure.Rejected)]
     [TestCase(409, SecretStoreFailure.Rejected)]
-    [TestCase(429, SecretStoreFailure.Rejected)]
+    [TestCase(429, SecretStoreFailure.RequestFailed)]
     [TestCase(408, SecretStoreFailure.RequestFailed)]
     [TestCase(503, SecretStoreFailure.RequestFailed)]
     [TestCase(401, SecretStoreFailure.SignInFailed)]
@@ -298,28 +299,40 @@ public sealed class AzureKeyVaultTests
         Assert.That(vault.Deleted.Keys, Is.EqualTo(new[] { "A" }));
     }
 
-    [TestCase(400)]
-    [TestCase(503)]
-    public async Task ASaveThatFailsAfterRestoringSaysThatTheOldValueIsBack(int status)
+    [TestCase(400, SecretStoreFailure.Rejected)]
+    [TestCase(403, SecretStoreFailure.AccessDenied)]
+    [TestCase(503, SecretStoreFailure.RequestFailed)]
+    public async Task ASaveThatFailsAfterRestoringSaysThatTheOldValueIsBack(int status, SecretStoreFailure failure)
     {
         var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
         vault.Answer = request => request.Method == HttpMethod.Put && vault.Secrets.ContainsKey("A") ? Error(status) : null;
         ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
         var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
-        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.RequestFailed));
+        Assert.That(error.Failure, Is.EqualTo(failure));
         Assert.That(error.Message, Does.Contain("old value is back in the vault").And.Contain($"{status} SomeCode").And.Not.Contain("made-up"));
         Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-old"));
     }
 
     [Test]
-    public async Task AFailedWaitForARestoreIsNotCalledARefusal()
+    public async Task AFailedWaitForARestoreMeansThatTheNewValueWasNotSaved()
     {
         var vault = new Vault { Deleted = { ["A"] = "made-up-old" }, StepsToRestore = 2 };
         vault.Answer = request => request.Method == HttpMethod.Get ? Error(429) : null;
         ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
         var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
-        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.RequestFailed));
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.Rejected));
         Assert.That(error.Message, Does.Contain("may be back").And.Not.Contain("made-up"));
+    }
+
+    [Test]
+    public async Task AFailedRequestToRestoreMeansThatTheNewValueWasNotSaved()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
+        vault.Answer = request => request.Method == HttpMethod.Post ? Error(503) : null;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.Rejected));
+        Assert.That(error.Message, Does.Contain("The new value wasn't saved").And.Contain("503").And.Not.Contain("made-up"));
     }
 
     [TestCase("ObjectIsBeingDeleted", "deleting")]
@@ -339,7 +352,7 @@ public sealed class AzureKeyVaultTests
         var vault = new Vault { Deleted = { ["A"] = "made-up-old" }, Disabled = { "A" }, StepsToRestore = 1 };
         ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
         var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
-        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.RequestFailed));
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.Rejected));
         Assert.That(error.Message, Does.Contain("It was disabled when it was deleted, so it is disabled again. Enable it in the vault first."));
         Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-old"));
     }

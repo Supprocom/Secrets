@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.RegularExpressions;
@@ -57,38 +58,50 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
     // Azure keeps a deleted secret for a while, and its name can only be used again after restoring or purging it.
     private async Task RestoreAndSetAsync(string name, string value, CancellationToken cancellationToken)
     {
-        RecoverDeletedSecretOperation restore;
+        // Until the save below, the new value hasn't been sent, so every failure means that it wasn't saved.
+        RecoverDeletedSecretOperation? started = null;
         try
         {
-            restore = await client.StartRecoverDeletedSecretAsync(name, cancellationToken).ConfigureAwait(false);
+            await ChangeAsync(name, async () =>
+                started = await client.StartRecoverDeletedSecretAsync(name, cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
         }
-        catch (RequestFailedException exception) when (exception.Status == (int)HttpStatusCode.Forbidden)
+        catch (SecretStoreException exception)
         {
-            throw new SecretStoreException(
-                SecretStoreFailure.AccessDenied,
-                $"'{name}' was deleted, and Azure still keeps it. This account may not restore it, so somebody has to restore or purge it.",
-                exception);
+            throw exception.Failure == SecretStoreFailure.AccessDenied
+                ? new SecretStoreException(
+                    SecretStoreFailure.AccessDenied,
+                    $"'{name}' was deleted, and Azure still keeps it. This account may not restore it, so somebody has to restore or purge it.",
+                    exception)
+                : new SecretStoreException(
+                    SecretStoreFailure.Rejected,
+                    $"'{name}' was deleted, Azure still keeps it, and the request to restore it failed. The new value wasn't saved: {exception.Message}",
+                    exception);
         }
 
-        await AfterAChangeAsync(
+        RecoverDeletedSecretOperation restore = started ??
+            throw new UnreachableException("The request to restore ended without an error, so it returned an operation.");
+        await NextStepAsync(
             name,
+            _ => SecretStoreFailure.Rejected,
             $"'{name}' was deleted, and the vault began to restore it, so its old value may be back. The new value wasn't saved",
             () => restore.WaitForCompletionAsync(cancellationToken).AsTask()).ConfigureAwait(false);
         if (restore.Value.Enabled == false)
         {
             throw new SecretStoreException(
-                SecretStoreFailure.RequestFailed,
+                SecretStoreFailure.Rejected,
                 $"'{name}' was deleted, and Azure still kept it, so it was restored. It was disabled when it was deleted, so it is disabled again. Enable it in the vault first.");
         }
 
-        await AfterAChangeAsync(
+        await NextStepAsync(
             name,
+            failure => failure,
             $"'{name}' was restored, so its old value is back in the vault, and saving the new value failed",
             () => client.SetSecretAsync(name, value, cancellationToken)).ConfigureAwait(false);
     }
 
-    // The vault has already changed something, so a later failure is never a refusal.
-    private static async Task AfterAChangeAsync(string name, string done, Func<Task> request)
+    // A request that follows one that the vault has accepted. What its failure means depends on the step before it.
+    private static async Task NextStepAsync(
+        string name, Func<SecretStoreFailure, SecretStoreFailure> meaning, string done, Func<Task> request)
     {
         try
         {
@@ -96,8 +109,7 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
         }
         catch (SecretStoreException exception)
         {
-            SecretStoreFailure failure = exception.Failure == SecretStoreFailure.Rejected ? SecretStoreFailure.RequestFailed : exception.Failure;
-            throw new SecretStoreException(failure, $"{done}: {exception.Message}", exception);
+            throw new SecretStoreException(meaning(exception.Failure), $"{done}: {exception.Message}", exception);
         }
     }
 
@@ -115,12 +127,13 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
             }
             catch (RequestFailedException exception) when (exception is { Status: (int)HttpStatusCode.NotFound, ErrorCode: "SecretNotFound" })
             {
-                return; // The vault has no such secret, which is what was asked for.
+                return;
             }
 
             // Until this ends, the vault may still give the secret out.
-            await AfterAChangeAsync(
+            await NextStepAsync(
                 name,
+                _ => SecretStoreFailure.RequestFailed,
                 $"the vault began to delete '{name}', but didn't confirm that it's done",
                 () => deletion.WaitForCompletionAsync(cancellationToken).AsTask()).ConfigureAwait(false);
         });
@@ -128,7 +141,7 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
 
     private static Task RunAsync(string? secret, Func<Task> request) => RunAsync(secret, false, request);
 
-    // A save or delete also says whether the vault refused it, so that nothing was changed.
+    // A save or delete also says whether the vault refused it, so that the value wasn't saved or deleted.
     private static Task ChangeAsync(string secret, Func<Task> request) => RunAsync(secret, true, request);
 
     /// <summary>Runs one request and names the cause when it fails. The service's own text isn't passed on.</summary>
@@ -173,8 +186,9 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
             HttpStatusCode.Forbidden => new(SecretStoreFailure.AccessDenied, $"the signed-in account has no access to {what} ({answer}).", exception),
             HttpStatusCode.NotFound when secret is not null => new(SecretStoreFailure.SecretNotFound, $"there is no secret '{secret}' in the vault.", exception),
             HttpStatusCode.NotFound => new(SecretStoreFailure.NotFound, $"there is no vault at this address ({answer}).", exception),
-            // A request that the vault gave up waiting for may still have reached it.
-            >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError and not HttpStatusCode.RequestTimeout when change =>
+            // After a timeout or a retry's "too many requests", an earlier attempt may still have reached the vault.
+            >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError
+                and not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests) when change =>
                 new(SecretStoreFailure.Rejected, $"the vault refused to change {what} ({answer}).", exception),
             _ => new(SecretStoreFailure.RequestFailed, $"{what} failed ({answer}).", exception)
         };
