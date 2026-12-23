@@ -368,6 +368,86 @@ public sealed class SaveSecretTests
         return options;
     }
 
+    [Test]
+    public async Task OnlyTheLineInTheSettingsFileIsRemovedInDevelopment([Values] bool inBoth)
+    {
+        SupprocomSecretsOptions options = RemovingInDevelopment(inBoth);
+        IConfiguration app = Start(options);
+        byte[] development = File.ReadAllBytes(DevelopmentEnv);
+        byte[] before = Bytes();
+
+        await app.SaveSecretAsync("Db:Password", Secret);
+
+        Assert.That(File.ReadAllBytes(DevelopmentEnv), Is.EqualTo(development));
+        string[] notices = [.. options.Notices.Where(item => item.Code == "OverriddenLineRemoved").Select(item => item.Message)];
+        if (inBoth)
+        {
+            Assert.That(Bytes(), Is.EqualTo(Encoding.UTF8.GetBytes(Pointer)));
+            Assert.That(notices, Is.EqualTo(new[] { $"The old line of 'Db:Password' was removed from '{Env}', because the value is saved in 'vault'." }));
+        }
+        else
+        {
+            Assert.That(Bytes(), Is.EqualTo(before));
+            Assert.That(notices, Is.Empty);
+        }
+
+        // The development file still has its line, so the running app says what the next start says.
+        SupprocomSecretsOptions next = RemovingOptionsForDevelopment();
+        Assert.That(Start(next)["Db:Password"], Is.EqualTo(Secret));
+        Assert.That(next.OverriddenKeys, Is.EqualTo(new[] { "Db:Password" }));
+        Assert.That(options.OverriddenKeys, Is.EqualTo(next.OverriddenKeys));
+    }
+
+    [Test]
+    public void ALineThatCannotBeRemovedInDevelopmentIsOnlyOfTheSettingsFile()
+    {
+        SupprocomSecretsOptions options = RemovingInDevelopment(inBoth: true);
+        options.File.LockTimeout = TimeSpan.FromMilliseconds(100);
+        IConfiguration app = Start(options);
+        byte[] development = File.ReadAllBytes(DevelopmentEnv);
+        byte[] before = Bytes();
+        SecretFolder? folder = null;
+        IDisposable? held = null;
+        _store.BeforeWrite = () =>
+        {
+            folder = SecretFolder.Open(_app);
+            held = folder.OpenLock(FileLock.Name, UnixFileMode.UserRead | UnixFileMode.UserWrite, out _, out _);
+        };
+        try
+        {
+            SupprocomSecretsException refused = Refused("OverriddenLineNotRemoved", () => app.SaveSecretAsync("Db:Password", Secret));
+            Assert.That(refused.Message, Does.StartWith($"'Db:Password' was saved in 'vault', but its old line is still in '{Env}': ")
+                .And.Not.Contain(".dev.env"));
+        }
+        finally
+        {
+            held?.Dispose();
+            folder?.Dispose();
+        }
+
+        Assert.That(Bytes(), Is.EqualTo(before));
+        Assert.That(File.ReadAllBytes(DevelopmentEnv), Is.EqualTo(development));
+        Assert.That(options.OverriddenKeys, Is.EqualTo(new[] { "Db:Password" }));
+    }
+
+    private string DevelopmentEnv => Path.Combine(_app, ".dev.env");
+
+    /// <summary>The setting is in the development file, and in the settings file too or not.</summary>
+    private SupprocomSecretsOptions RemovingInDevelopment(bool inBoth)
+    {
+        Write(Pointer + (inBoth ? "Db__Password=old\n" : ""));
+        File.WriteAllText(DevelopmentEnv, "# Mine\nDb__Password=dev\n");
+        _store.Values["Db:Password"] = "stored";
+        return RemovingOptionsForDevelopment();
+    }
+
+    private SupprocomSecretsOptions RemovingOptionsForDevelopment()
+    {
+        SupprocomSecretsOptions options = Removing();
+        options.EnvironmentName = "Development";
+        return options;
+    }
+
     // What would win over the saved value.
 
     [Test]

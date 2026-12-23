@@ -314,7 +314,9 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
                 $"'{name}' was saved in '{store}', but its old line is still in '{runtime.SettingsFile}': {why}");
         }
 
-        _options.OverriddenKeys = [.. _options.OverriddenKeys.Where(item => !item.Equals(name, StringComparison.OrdinalIgnoreCase))];
+        // A line in the development file is overridden as before, as the next start says.
+        if (route.DevelopmentFile is null)
+            _options.OverriddenKeys = [.. _options.OverriddenKeys.Where(item => !item.Equals(name, StringComparison.OrdinalIgnoreCase))];
         _options.NotifyAgain(new SupprocomSecretsNotice(
             "OverriddenLineRemoved",
             $"The old line of '{name}' was removed from '{runtime.SettingsFile}', because the value is saved in '{store}'.") { Keys = [name] });
