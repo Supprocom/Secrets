@@ -1,8 +1,12 @@
 using System.Diagnostics;
+using System.Text;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
 using NUnit.Framework;
+
+#pragma warning disable CA1416 // The Unix file modes are used only on Unix.
 
 namespace Supprocom.Secrets.Tests;
 
@@ -143,6 +147,225 @@ public sealed class SaveSecretTests
         Assert.That(_store.Values, Is.Empty);
         Assert.That(Start()["Db:Password"], Is.Null);
         Assert.That(Start()["Port"], Is.EqualTo("1"));
+    }
+
+    // Removing the old line, when the app or the installation wants that.
+
+    private const string Choice = "SUPPROCOM_REMOVE_OVERRIDDEN_LINE_ON_SAVE";
+
+    [Test]
+    public async Task TheLineIsRemovedAfterAConfirmedSaveAndEveryOtherByteStays()
+    {
+        // Encrypted neighbours come from a first start; a plain line that was typed later stays plain.
+        Write("Keep__Me=kept\n");
+        Start();
+        string sealedLine = File.ReadAllText(Env).Split('\n')[0];
+        Assert.That(sealedLine, Does.Contain("encrypted:v1:"));
+        const string head = "\uFEFF# Mail\r\nSUPPROCOM_SECRET_SOURCE=made-up-store://vault\r\n\r\n#Db__Password=commented\r\n";
+        const string tail = "Typed=plain\nPort=1 # a comment\r\n";
+        Write(Pointer + "Db__Password=old\n");
+        _store.Values["Db:Password"] = "stored";
+        SupprocomSecretsOptions options = Removing();
+        IConfiguration app = Start(options);
+        Write(head + sealedLine + "\r\n  export Db__Password=\"first\r\nsecond\" # why\r\n" + tail);
+        Assert.That(options.OverriddenKeys, Is.EqualTo(new[] { "Db:Password" }));
+        _store.BeforeWrite = () => Assert.That(File.ReadAllText(Env), Does.Contain("first"));
+
+        await app.SaveSecretAsync("db:password", Secret);
+
+        Assert.That(Bytes(), Is.EqualTo(Encoding.UTF8.GetBytes(head + sealedLine + "\r\n# why\r\n" + tail)));
+        Assert.That(options.OverriddenKeys, Is.Empty);
+        SupprocomSecretsNotice notice = options.Notices.Single(item => item.Code == "OverriddenLineRemoved");
+        Assert.That(notice.Message, Does.Contain("db:password").IgnoreCase.And.Contain(Env).And.Not.Contain(Secret));
+        Assert.That(Start()["Db:Password"], Is.EqualTo(Secret));
+        Assert.That(app["Db:Password"], Is.EqualTo(Secret));
+    }
+
+    [Test]
+    public async Task TheNoticeComesEachTimeAndWithoutALineNothingHappens()
+    {
+        Write(Pointer + "Db__Password=old\n");
+        SupprocomSecretsOptions options = Removing();
+        var seen = new List<string>();
+        options.OnNotice = notice => seen.Add(notice.Code);
+        IConfiguration app = Start(options);
+        await app.SaveSecretAsync("Db:Password", Secret);
+        Write(Pointer + "Db__Password=old\n");
+        await app.SaveSecretAsync("Db:Password", Secret);
+        byte[] before = Bytes();
+        await app.SaveSecretAsync("Db:Password", Secret);
+        Assert.That(seen.Count(code => code == "OverriddenLineRemoved"), Is.EqualTo(2));
+        Assert.That(Bytes(), Is.EqualTo(before));
+
+        File.Delete(Env);
+        Variable("SUPPROCOM_SECRET_SOURCE", "made-up-store://vault");
+        await app.SaveSecretAsync("Db:Password", Secret);
+        Assert.That(File.Exists(Env), Is.False);
+    }
+
+    [TestCase("Rejected", "ProviderRejected")]
+    [TestCase("other", "ProviderSaveFailed")]
+    [TestCase("hangs", "ProviderTimeout")]
+    public void AfterASaveThatIsNotConfirmedTheLineStays(string failure, string code)
+    {
+        Write(Pointer + "Db__Password=old\n");
+        SupprocomSecretsOptions options = Removing();
+        options.ProviderLoadTimeout = TimeSpan.FromSeconds(2);
+        IConfiguration app = Start(options);
+        byte[] before = Bytes();
+        _store.Failure = failure;
+        Refused(code, () => app.SaveSecretAsync("Db:Password", Secret));
+        Assert.That(Bytes(), Is.EqualTo(before));
+    }
+
+    [Test]
+    public void AfterACancelledSaveTheLineStays()
+    {
+        Write(Pointer + "Db__Password=old\n");
+        IConfiguration app = Start(Removing());
+        byte[] before = Bytes();
+        using var cancel = new CancellationTokenSource();
+        _store.Failure = "hangs";
+        _store.BeforeWrite = cancel.Cancel;
+        Assert.CatchAsync<OperationCanceledException>(() => app.SaveSecretAsync("Db:Password", Secret, cancel.Token));
+        Assert.That(Bytes(), Is.EqualTo(before));
+    }
+
+    [Test]
+    public async Task ACancellationAfterTheStoreConfirmedDoesNotCount()
+    {
+        Write(Pointer + "Db__Password=old\n");
+        IConfiguration app = Start(Removing());
+        using var cancel = new CancellationTokenSource();
+        // The app's own reaction to the new value comes after the store's answer.
+        using IDisposable reaction = ChangeToken.OnChange(app.GetReloadToken, cancel.Cancel);
+        await app.SaveSecretAsync("Db:Password", Secret, cancel.Token);
+        Assert.That(cancel.IsCancellationRequested, Is.True);
+        Assert.That(File.ReadAllText(Env), Does.Not.Contain("Db__Password"));
+    }
+
+    [TestCase("locked")]
+    [TestCase("read-only folder")]
+    public void ALineThatCannotBeRemovedIsReportedAfterTheSave(string why)
+    {
+        if (why == "read-only folder" && (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess))
+            Assert.Ignore("Closes a folder to this account, so it needs Unix file modes and an ordinary account.");
+        Write(Pointer + "Db__Password=old\n");
+        SupprocomSecretsOptions options = Removing();
+        options.File.LockTimeout = TimeSpan.FromMilliseconds(100);
+        IConfiguration app = Start(options);
+        byte[] before = Bytes();
+        // It goes wrong from the moment the store saves.
+        SecretFolder? folder = null;
+        IDisposable? held = null;
+        _store.BeforeWrite = () =>
+        {
+            if (why == "locked")
+            {
+                folder = SecretFolder.Open(_app);
+                held = folder.OpenLock(FileLock.Name, UnixFileMode.UserRead | UnixFileMode.UserWrite, out _, out _);
+            }
+            else
+            {
+                File.SetUnixFileMode(_app, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            }
+        };
+        try
+        {
+            SupprocomSecretsException refused = Refused("OverriddenLineNotRemoved", () => app.SaveSecretAsync("Db:Password", Secret));
+            Assert.That(refused.Message, Does.StartWith($"'Db:Password' was saved in 'vault', but its old line is still in '{Env}': ")
+                .And.Not.Contain("Nothing was saved"));
+        }
+        finally
+        {
+            held?.Dispose();
+            folder?.Dispose();
+            if (why == "read-only folder")
+                File.SetUnixFileMode(_app, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        Assert.That(Bytes(), Is.EqualTo(before));
+        Assert.That(app["Db:Password"], Is.EqualTo(Secret));
+        Assert.That(Start()["Db:Password"], Is.EqualTo(Secret));
+    }
+
+    [Test]
+    public async Task AFolderThatCannotBeWrittenDoesNotStopASaveIntoTheStore([Values] bool remove)
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            Assert.Ignore("Closes a folder to this account, so it needs Unix file modes and an ordinary account.");
+        Write(Pointer + "Db__Password=old\n");
+        Start();
+        byte[] before = Bytes();
+        File.SetUnixFileMode(_app, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            IConfiguration app = Start(remove ? Removing() : Options());
+            if (remove)
+            {
+                SupprocomSecretsException refused = Refused("OverriddenLineNotRemoved", () => app.SaveSecretAsync("Db:Password", Secret));
+                Assert.That(refused.Message, Does.StartWith($"'Db:Password' was saved in 'vault', but its old line is still in '{Env}': "));
+            }
+            else
+            {
+                await app.SaveSecretAsync("Db:Password", Secret);
+            }
+
+            Assert.That(app["Db:Password"], Is.EqualTo(Secret));
+            Assert.That(Start()["Db:Password"], Is.EqualTo(Secret));
+            Assert.That(Bytes(), Is.EqualTo(before));
+        }
+        finally
+        {
+            File.SetUnixFileMode(_app, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [TestCase("\uFEFFDb__Password=old\n" + Pointer, "\uFEFF" + Pointer)]
+    [TestCase(Pointer + "Port=1\r\nDb__Password=old", Pointer + "Port=1\r\n")]
+    public async Task RemovingTheLineKeepsAByteOrderMarkAndTheLineEndBefore(string text, string left)
+    {
+        Write(Pointer + "Db__Password=old\n");
+        IConfiguration app = Start(Removing());
+        // Written after the start, which would encrypt the plain values.
+        Write(text);
+        await app.SaveSecretAsync("Db:Password", Secret);
+        Assert.That(Bytes(), Is.EqualTo(Encoding.UTF8.GetBytes(left)));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void AWrongChoiceSavesNothing(bool inTheFile)
+    {
+        Write(Pointer + "Db__Password=old\n" + (inTheFile ? Choice + "=yes-please\n" : ""));
+        if (!inTheFile)
+            Variable(Choice, "yes-please");
+        IConfiguration app = Start();
+        byte[] before = Bytes();
+        SupprocomSecretsException refused = Refused("InvalidRemoveOverriddenLine", () => app.SaveSecretAsync("Db:Password", Secret));
+        Assert.That(refused.Message, Does.StartWith(NothingSaved).And.Contain(Choice).And.Not.Contain("yes-please"));
+        Assert.That(_store.Writes, Is.Zero);
+        Assert.That(Bytes(), Is.EqualTo(before));
+    }
+
+    [Test]
+    public async Task TheInstallationsChoiceGoesBeforeTheApps([Values] bool remove, [Values("file", "variable")] string where)
+    {
+        string choice = remove ? "true" : "False";
+        Write(Pointer + "Db__Password=old\n" + (where == "file" ? $"{Choice}={choice}\n" : ""));
+        if (where == "variable")
+            Variable(Choice, choice);
+        SupprocomSecretsOptions options = Options();
+        options.RemoveOverriddenLineOnSave = !remove;
+        await Start(options).SaveSecretAsync("Db:Password", Secret);
+        Assert.That(File.ReadAllText(Env), remove ? Does.Not.Contain("Db__Password") : Does.Contain("Db__Password"));
+    }
+
+    private SupprocomSecretsOptions Removing()
+    {
+        SupprocomSecretsOptions options = Options();
+        options.RemoveOverriddenLineOnSave = true;
+        return options;
     }
 
     // What would win over the saved value.

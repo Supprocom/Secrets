@@ -487,6 +487,32 @@ internal sealed class SecretFileRuntime
         return true;
     }
 
+    /// <summary>
+    /// Removes the line that a store's value overrides, and leaves every other byte of the file as it is: nothing is
+    /// encrypted or converted. <see langword="false"/> when there is no file or no such line.
+    /// </summary>
+    public async Task<bool> RemoveOverriddenLineAsync(string name, CancellationToken cancellationToken)
+    {
+        if (!SecretFolder.HasFile(ActivePath))
+            return false;
+        using HeldFiles held = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        byte[] content;
+        FilePermissionSnapshot rights;
+        using (SecretFile? file = OpenToRead(held.Folder, held.Name, "EnvFileReadFailed"))
+        {
+            if (file is null)
+                return false;
+            (content, rights) = await ReadWithRightsAsync(file, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
+        }
+
+        if (SecretDocumentEditor.Remove(DecodeText(content, ActivePath, "InvalidDocumentEncoding"), ActivePath, name) is not { } changed)
+            return false;
+        await InstallAsync(held.Folder, held.Name, Encoding.UTF8.GetBytes(changed), rights, keep: null, beforeInstall: null, "EnvFileWriteFailed", cancellationToken)
+            .ConfigureAwait(false);
+        WarnIfSavedWithoutLock(held, ActivePath);
+        return true;
+    }
+
     /// <summary>The full path of the settings file, for a message.</summary>
     public string SettingsFile => ActivePath;
 

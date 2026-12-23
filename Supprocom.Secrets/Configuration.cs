@@ -249,17 +249,23 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
     {
         string name = SecretDocumentParser.NormalizeConfigurationKey(key.Trim());
         var runtime = new SecretFileRuntime(_options);
+        StoreRoute? route;
+        bool removeLine = false;
         await _oneSave.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             RefuseWithoutEffect(runtime, name, value, later);
-            StoreRoute? route = await runtime.ChangeUnlessStoredAsync(name, value, inPlace, cancellationToken).ConfigureAwait(false);
+            route = await runtime.ChangeUnlessStoredAsync(name, value, inPlace, cancellationToken).ConfigureAwait(false);
             if (route is null)
                 Show(name, value);
             else if (value is null)
                 await DeleteFromStoreAsync(runtime, route, name, inPlace, cancellationToken).ConfigureAwait(false);
             else
+            {
+                // Looked at before anything is saved, so that a wrong setting saves nothing.
+                removeLine = RemovesOverriddenLine(configuration);
                 await SaveIntoStoreAsync(route, name, value, inPlace, cancellationToken).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -268,6 +274,50 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
 
         // Outside the lock, so that a change callback may save too.
         OnReload();
+        if (route is not null && value is not null)
+            await AfterSaveIntoStoreAsync(runtime, route, name, removeLine).ConfigureAwait(false);
+    }
+
+    private bool RemovesOverriddenLine(IConfiguration configuration)
+    {
+        const string setting = "SUPPROCOM_REMOVE_OVERRIDDEN_LINE_ON_SAVE";
+        // The variable counts also in an app that doesn't put the variables into its configuration.
+        string? chosen = configuration[setting] ?? Environment.GetEnvironmentVariable(setting);
+        if (chosen is null)
+            return _options.RemoveOverriddenLineOnSave;
+        return bool.TryParse(chosen, out bool remove)
+            ? remove
+            : throw new SupprocomSecretsException("InvalidRemoveOverriddenLine", $"Set {setting} to true or false.");
+    }
+
+    /// <summary>
+    /// What happens to a setting's old line in the file once the store has the new value. A person may have written it, and
+    /// it is what the app goes back to without the store, so it stays, and the start names it with
+    /// KeysOverriddenByProvider, unless the app or the installation chose to have it removed.
+    /// </summary>
+    private async Task AfterSaveIntoStoreAsync(SecretFileRuntime runtime, StoreRoute route, string name, bool removeLine)
+    {
+        if (!removeLine)
+            return;
+        string store = ProviderResolver.SafeLabel(route.Source);
+        try
+        {
+            // The value is saved, so the caller's token no longer counts: a cancelled call would look as if it weren't.
+            if (!await runtime.RemoveOverriddenLineAsync(name, CancellationToken.None).ConfigureAwait(false))
+                return;
+        }
+        catch (Exception exception)
+        {
+            string why = exception is SupprocomSecretsException ? exception.Message : $"{exception.GetType().Name}.";
+            throw new SupprocomSecretsException(
+                "OverriddenLineNotRemoved",
+                $"'{name}' was saved in '{store}', but its old line is still in '{runtime.SettingsFile}': {why}");
+        }
+
+        _options.OverriddenKeys = [.. _options.OverriddenKeys.Where(item => !item.Equals(name, StringComparison.OrdinalIgnoreCase))];
+        _options.NotifyAgain(new SupprocomSecretsNotice(
+            "OverriddenLineRemoved",
+            $"The old line of '{name}' was removed from '{runtime.SettingsFile}', because the value is saved in '{store}'.") { Keys = [name] });
     }
 
     /// <summary>Refuses a change that something with a higher place would hide.</summary>
