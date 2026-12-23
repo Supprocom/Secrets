@@ -291,8 +291,8 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
         {
             if (!provider.TryGet(name, out string? there) || (value is not null && there == value))
                 continue;
-            // Only a file is named by more than its type: what another provider says about itself could hold anything.
-            string source = provider is FileConfigurationProvider { Source.Path: { } path } ? path : provider.GetType().Name;
+            // Named by its type only: what a provider says about itself could hold anything.
+            string source = provider.GetType().Name;
             throw new SupprocomSecretsException(
                 "KeyComesFromLaterSource",
                 value is null

@@ -177,7 +177,7 @@ public sealed class SaveSecretTests
     }
 
     [TestCase("memory", "MemoryConfigurationProvider")]
-    [TestCase("json", "later.json")]
+    [TestCase("json", "JsonConfigurationProvider")]
     [TestCase("command line", "CommandLineConfigurationProvider")]
     public async Task ALaterSourceIsRefusedUnlessItHasTheSameValue(string kind, string named)
     {
@@ -342,14 +342,14 @@ public sealed class SaveSecretTests
         string go = Path.Combine(_root, "go");
         Process[] processes = [.. new[] { "One", "Two" }.Select(name => SecondProcess.Start(_app, values, go, name, Secret))];
         File.WriteAllText(go, "");
+        Task<string>[] errors = [.. processes.Select(process => process.StandardError.ReadToEndAsync())];
+        // Both end before the first assertion, so that none is left behind.
         foreach (Process process in processes)
+            await process.WaitForExitAsync();
+        for (int index = 0; index < processes.Length; index++)
         {
-            using (process)
-            {
-                string errors = await process.StandardError.ReadToEndAsync();
-                await process.WaitForExitAsync();
-                Assert.That(process.ExitCode, Is.Zero, errors);
-            }
+            using Process process = processes[index];
+            Assert.That(process.ExitCode, Is.Zero, await errors[index]);
         }
 
         SupprocomSecretsOptions options = Options();
@@ -403,6 +403,13 @@ public sealed class SaveSecretTests
 
         SupprocomSecretsException save = Refused(saveCode, () => app.SaveSecretAsync("Db:Password", Secret));
         SupprocomSecretsException delete = Refused(deleteCode, () => app.DeleteSecretAsync("Db:Password"));
+        // When the store says why, the message names the step, and doesn't say that the store can't be used.
+        if (Enum.TryParse<SecretStoreFailure>(failure, out _))
+        {
+            Assert.That(save.Message, Does.Contain("Saving in 'vault' failed: the vault ").And.Not.Contain("can't be used"));
+            Assert.That(delete.Message, Does.Contain("Deleting from 'vault' failed: the vault ").And.Not.Contain("can't be used"));
+        }
+
         if (unchanged)
         {
             Assert.That(save.Message, Does.StartWith(NothingSaved).And.Not.Contain("isn't known"));

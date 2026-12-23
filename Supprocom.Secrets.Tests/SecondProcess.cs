@@ -45,7 +45,9 @@ namespace Supprocom.Secrets.Tests
             options.File.Directory = app;
             options.ProviderAdapters.Add(new FolderStore(values));
             IConfigurationRoot configuration = new ConfigurationBuilder().AddSupprocomSecrets(options).Build();
-            while (!File.Exists(go))
+            // A limit, so that no process stays behind when the test ends without the file.
+            var waited = Stopwatch.StartNew();
+            while (!File.Exists(go) && waited.Elapsed < TimeSpan.FromMinutes(1))
                 await Task.Delay(5);
             for (int index = 0; index < Saves; index++)
                 await configuration.SaveSecretAsync($"{name}:{index}", $"{secret}-{name}-{index}");

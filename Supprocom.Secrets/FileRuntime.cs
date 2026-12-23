@@ -388,7 +388,6 @@ internal sealed class SecretFileRuntime
             cancellationToken));
     }
 
-    /// <summary>Opens the active file, changes its text and saves it once, so a failure leaves the file untouched.</summary>
     /// <summary>
     /// Saves or deletes a setting in the file, when the next start reads from the files. When it reads from a store,
     /// nothing is changed, and the store is returned.
@@ -404,6 +403,7 @@ internal sealed class SecretFileRuntime
             stopAtStore: true);
     }
 
+    /// <summary>Opens the active file, changes its text and saves it once, so a failure leaves the file untouched.</summary>
     private async Task<StoreRoute?> ChangeAsync(
         Func<ParsedSecretDocument, string> change, string? named, Action inPlace, CancellationToken cancellationToken,
         bool stopAtStore = false)

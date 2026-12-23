@@ -59,10 +59,10 @@ internal sealed class ProviderSession : IDisposable
     }
 
     public Task SetAsync(string key, string value) =>
-        WriteAsync("ProviderSaveFailed", store => store.SetAsync(key, value, _timeout.Token));
+        WriteAsync("ProviderSaveFailed", $"Saving in '{Label}' failed", store => store.SetAsync(key, value, _timeout.Token));
 
     public Task DeleteAsync(string key) =>
-        WriteAsync("ProviderDeleteFailed", store => store.DeleteAsync(key, _timeout.Token));
+        WriteAsync("ProviderDeleteFailed", $"Deleting from '{Label}' failed", store => store.DeleteAsync(key, _timeout.Token));
 
     /// <summary>
     /// Whether an error of a save or a delete leaves no doubt that the store is as it was. After any other one, such as
@@ -74,7 +74,7 @@ internal sealed class ProviderSession : IDisposable
 
     public void Dispose() => _timeout.Dispose();
 
-    private Task<bool> WriteAsync(string failureCode, Func<ISecretStore, Task> write)
+    private Task<bool> WriteAsync(string failureCode, string failed, Func<ISecretStore, Task> write)
     {
         ISecretStore store = _store ?? throw new InvalidOperationException("The store wasn't loaded.");
         // The adapter is started even with a token that was cancelled already, so it is looked at here.
@@ -93,10 +93,14 @@ internal sealed class ProviderSession : IDisposable
                 }
 
                 return true;
-            });
+            },
+            failed);
     }
 
-    private async Task<T> RunAsync<T>(string failureCode, Func<Task<T>> action)
+    /// <param name="failureCode">The error code when the adapter fails without saying why.</param>
+    /// <param name="action">The call of the adapter.</param>
+    /// <param name="failed">How a message begins when the store says why; without it, that the store can't be used.</param>
+    private async Task<T> RunAsync<T>(string failureCode, Func<Task<T>> action, string? failed = null)
     {
         try
         {
@@ -113,7 +117,7 @@ internal sealed class ProviderSession : IDisposable
         }
         catch (SecretStoreException exception)
         {
-            throw new SupprocomSecretsException(ProviderRuntime.CodeOf(exception.Failure), $"'{Label}' can't be used: {exception.Message}");
+            throw new SupprocomSecretsException(ProviderRuntime.CodeOf(exception.Failure), $"{failed ?? $"'{Label}' can't be used"}: {exception.Message}");
         }
         catch (AdapterCannotSaveException)
         {
