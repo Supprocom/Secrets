@@ -200,6 +200,39 @@ public sealed class AzureKeyVaultTests
         Assert.That(exception.ToString(), Does.Contain("AADSTS7000215").And.Not.Contain("made-up"));
     }
 
+    [TestCase(400, SecretStoreFailure.Rejected)]
+    [TestCase(409, SecretStoreFailure.Rejected)]
+    [TestCase(429, SecretStoreFailure.Rejected)]
+    [TestCase(408, SecretStoreFailure.RequestFailed)]
+    [TestCase(503, SecretStoreFailure.RequestFailed)]
+    [TestCase(401, SecretStoreFailure.SignInFailed)]
+    [TestCase(403, SecretStoreFailure.AccessDenied)]
+    [TestCase(404, SecretStoreFailure.SecretNotFound)]
+    public async Task AnErrorAnswerToASaveOrDeleteSaysWhetherTheVaultRefused(int status, SecretStoreFailure failure)
+    {
+        var vault = new Vault { Answer = _ => Error(status) };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var errors = new List<SecretStoreException> { Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-value"))! };
+        if (status != 404)
+            errors.Add(Assert.ThrowsAsync<SecretStoreException>(() => store.DeleteAsync("A"))!);
+        foreach (SecretStoreException error in errors)
+        {
+            Assert.That(error.Failure, Is.EqualTo(failure));
+            if (status != 404)
+                Assert.That(error.Message, Does.Contain($"{status} SomeCode"));
+            Assert.That(error.Message, Does.Not.Contain("made-up").And.Not.Contain("text from the service"));
+        }
+    }
+
+    [Test]
+    public async Task ASaveWithoutAnAnswerIsNotCalledARefusal()
+    {
+        var vault = new Vault { Answer = _ => throw new HttpRequestException("network", new SocketException((int)SocketError.ConnectionReset)) };
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-value"))!;
+        Assert.That(error.Failure, Is.EqualTo(SecretStoreFailure.Unreachable));
+    }
+
     private static SupprocomSecretsException StartFails(Vault vault, Credential? credential = null, string inFile = "")
     {
         SupprocomSecretsException? exception = null;
@@ -281,6 +314,9 @@ public sealed class AzureKeyVaultTests
 
         public Func<HttpResponseMessage>? Failure { get; init; }
 
+        /// <summary>Answers a signed-in request in place of the vault, when it returns something.</summary>
+        public Func<HttpRequestMessage, HttpResponseMessage?>? Answer { get; set; }
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Requests++;
@@ -298,6 +334,8 @@ public sealed class AzureKeyVaultTests
                 return Failure();
             lock (Hosts)
                 Hosts.Add(uri.Host);
+            if (Answer?.Invoke(request) is { } answer)
+                return answer;
             string body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
             string name = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).ElementAtOrDefault(1) ?? "";
             lock (Secrets)

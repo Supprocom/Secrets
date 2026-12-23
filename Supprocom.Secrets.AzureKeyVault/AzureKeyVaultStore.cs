@@ -41,17 +41,22 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
     public Task SetAsync(string key, string value, CancellationToken cancellationToken = default)
     {
         string name = VaultNames.ToVault(key);
-        return RunAsync(name, () => client.SetSecretAsync(name, value, cancellationToken));
+        return ChangeAsync(name, () => client.SetSecretAsync(name, value, cancellationToken));
     }
 
     public Task DeleteAsync(string key, CancellationToken cancellationToken = default)
     {
         string name = VaultNames.ToVault(key);
-        return RunAsync(name, () => client.StartDeleteSecretAsync(name, cancellationToken));
+        return ChangeAsync(name, () => client.StartDeleteSecretAsync(name, cancellationToken));
     }
 
+    private static Task RunAsync(string? secret, Func<Task> request) => RunAsync(secret, false, request);
+
+    // A save or delete also says whether the vault refused it, so that nothing was changed.
+    private static Task ChangeAsync(string secret, Func<Task> request) => RunAsync(secret, true, request);
+
     /// <summary>Runs one request and names the cause when it fails. The service's own text isn't passed on.</summary>
-    private static async Task RunAsync(string? secret, Func<Task> request)
+    private static async Task RunAsync(string? secret, bool change, Func<Task> request)
     {
         string what = secret is null ? "listing the secrets" : $"the secret '{secret}'";
         try
@@ -66,15 +71,15 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
         }
         catch (RequestFailedException exception)
         {
-            throw Explain(exception, secret, what);
+            throw Explain(exception, secret, what, change);
         }
         catch (AggregateException exception) when (exception.InnerExceptions.OfType<RequestFailedException>().FirstOrDefault() is { } last)
         {
-            throw Explain(last, secret, what); // The client gave up after its retries.
+            throw Explain(last, secret, what, change); // The client gave up after its retries.
         }
     }
 
-    private static SecretStoreException Explain(RequestFailedException exception, string? secret, string what)
+    private static SecretStoreException Explain(RequestFailedException exception, string? secret, string what, bool change)
     {
         string answer = $"{exception.Status}{(exception.ErrorCode is { } code ? $" {code}" : "")}";
         return (HttpStatusCode)exception.Status switch
@@ -86,6 +91,9 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
             HttpStatusCode.Forbidden => new(SecretStoreFailure.AccessDenied, $"the signed-in account has no access to {what} ({answer}).", exception),
             HttpStatusCode.NotFound when secret is not null => new(SecretStoreFailure.SecretNotFound, $"there is no secret '{secret}' in the vault.", exception),
             HttpStatusCode.NotFound => new(SecretStoreFailure.NotFound, $"there is no vault at this address ({answer}).", exception),
+            // A request that the vault gave up waiting for may still have reached it.
+            >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError and not HttpStatusCode.RequestTimeout when change =>
+                new(SecretStoreFailure.Rejected, $"the vault refused to change {what} ({answer}).", exception),
             _ => new(SecretStoreFailure.RequestFailed, $"{what} failed ({answer}).", exception)
         };
     }
