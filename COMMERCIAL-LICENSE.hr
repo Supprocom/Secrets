@@ -1,4 +1,4 @@
-KOMERCIJALNA LICENCA SUPPROCOM, VERZIJA 4.0 (prijevod na hrvatski jezik)
+KOMERCIJALNA LICENCA SUPPROCOM, VERZIJA 4.1 (prijevod na hrvatski jezik)
 
 Ovo je prijevod engleskog teksta iz datoteke COMMERCIAL-LICENSE. Ako se tekstovi razlikuju, mjerodavan je
 engleski tekst (odjeljak 17).
@@ -38,17 +38,14 @@ engleski tekst (odjeljak 17).
   sljedećih, kada djeluje u svrhe svoje trgovačke, poslovne, obrtničke ili profesionalne djelatnosti:
   - osoba ili organizacija s manje od 10 Zaposlenika i Godišnjim prihodom ispod 250.000 EUR;
   - neprofitna organizacija, bilo koje veličine.
-- "Veliko poduzeće" ("Enterprise") (razina "Veliko poduzeće" ("Enterprise")): svaka osoba ili
-  organizacija koja djeluje u takve svrhe, osim neprofitne organizacije, s 250 ili više Zaposlenika ili Godišnjim
-  prihodom od 50.000.000 EUR ili više.
 - "Poduzeće" ("Business") (razina "Poduzeće" ("Business")): svaka osoba ili organizacija koja djeluje u takve
-  svrhe, a nije ni Mali stjecatelj licencije ni Veliko poduzeće.
+  svrhe, osim neprofitne organizacije, s 10 ili više Zaposlenika ili Godišnjim prihodom od 250.000 EUR ili više.
 - "Neprofitna organizacija" ("Non-profit organisation"): organizacija kojoj zakon ili njezin statut ne dopušta
   raspodjelu dobiti njezinim vlasnicima, članovima ili osnivačima. Tijela javne vlasti, poput ministarstava,
   agencija i općina, te javne ustanove, poput javnih sveučilišta i istraživačkih instituta, neprofitne su
   organizacije. Za potrebe ove licence vlastite djelatnosti neprofitne organizacije smatraju se njezinom
   trgovačkom, poslovnom, obrtničkom ili profesionalnom djelatnošću.
-- "Stjecatelj licencije" ("Licensee"): Mali stjecatelj licencije, Poduzeće ili Veliko poduzeće za koje postoji
+- "Stjecatelj licencije" ("Licensee"): Mali stjecatelj licencije ili Poduzeće za koje postoji
   Pretplata, zajedno sa svima koji za njega rade (zaposlenicima i ugovornim suradnicima) dok djeluju za njega.
   Svaka pravna osoba je zaseban Stjecatelj licencije: matično, ovisno ili sestrinsko društvo treba vlastitu
   Pretplatu, osim ako Proizvod stjecatelja licencije samo koristi kao krajnji korisnik (odjeljak 6A.1). Jedna
@@ -59,17 +56,17 @@ engleski tekst (odjeljak 17).
   ili netko drugi za njega i na njegov pravni naziv, na razini čija je cijena najmanje:
   - 12 EUR godišnje, uz godišnju naplatu, za Malog stjecatelja licencije;
   - 100 EUR mjesečno ili 1.000 EUR godišnje za Poduzeće;
-  - 1.000 EUR mjesečno ili 10.000 EUR godišnje za Veliko poduzeće;
   bez poreza koje Polar eventualno doda. Prelaskom na drugu razinu, drugi ciklus naplate ili drugog platitelja,
   ako između dotadašnjeg i novog stanja nema prekida, nastavlja se ista Pretplata, a njezini Plaćeni mjeseci
   ostaju uzastopni. Isto vrijedi ako nova Pretplata počne u roku od 30 dana nakon isteka Klijentske pretplate.
   Pretplata, uključujući Klijentsku pretplatu, to ostaje i kada je njezina razina preniska za kategoriju
   Stjecatelja licencije; na nju se primjenjuju odjeljci 8 i 10.
 - "Klijentska pretplata" ("Client Subscription"): Pretplata koju za jednog klijenta kupi sam klijent ili netko
-  drugi za njega, jednokratnom kupnjom na klijentov pravni naziv, po godišnjoj cijeni za klijentovu vlastitu
-  kategoriju. Ona je jedno plaćeno godišnje obračunsko razdoblje od 365 dana, pri čemu je dan kupnje prvi dan, i
-  ne obnavlja se. Ako klijent na taj dan već ima Pretplatu, 365 dana počinje teći prvog dana nakon isteka
-  posljednjeg plaćenog obračunskog razdoblja te Pretplate, uključujući kasnije plaćene obnove.
+  drugi za njega, jednokratnom kupnjom na klijentov pravni naziv, po cijeni od najmanje 12 EUR za Malog
+  stjecatelja licencije ili 1.200 EUR za Poduzeće, bez poreza koje Polar eventualno doda. Ona je jedno plaćeno
+  godišnje obračunsko razdoblje od 365 dana, pri čemu je dan kupnje prvi dan, i ne obnavlja se. Ako klijent na
+  taj dan već ima Pretplatu, 365 dana počinje teći prvog dana nakon isteka posljednjeg plaćenog obračunskog
+  razdoblja te Pretplate, uključujući kasnije plaćene obnove.
 - "Razdoblje pretplate" ("Subscription Period"): vrijeme od prve uplate za Pretplatu do kraja posljednjeg
   plaćenog obračunskog razdoblja, kako ga bilježi Polar.
 - "Plaćeni mjesec" ("Paid Month"): jedan plaćeni mjesec Razdoblja pretplate, kako ga bilježi Polar. Svaki mjesec
@@ -235,10 +232,9 @@ odjeljku 7.
 2. Stjecatelj licencije ne smije imati Pretplatu na razini nižoj od one koju zahtijeva njegova kategorija.
    Stjecatelju licencije čija kategorija postane viša potrebna je viša razina počevši od njegova sljedećeg
    obračunskog razdoblja.
-3. Osoba koja radi za Poduzeće ili Veliko poduzeće pokrivena je za taj rad samo Pretplatom ili trajnom licencom
-   tog Stjecatelja licencije. To se ne primjenjuje na Proizvod stjecatelja licencije koji to Poduzeće ili Veliko
-   poduzeće koristi kao krajnji korisnik (odjeljak 6.3) ni na rad na Proizvodu stjecatelja licencije za njega
-   prije prve Isporuke.
+3. Osoba koja radi za Poduzeće pokrivena je za taj rad samo Pretplatom ili trajnom licencom tog Stjecatelja
+   licencije. To se ne primjenjuje na Proizvod stjecatelja licencije koji to Poduzeće koristi kao krajnji
+   korisnik (odjeljak 6.3) ni na rad na Proizvodu stjecatelja licencije za njega prije prve Isporuke.
 
 ## 11. Prava koja vam zakon ionako daje
 
