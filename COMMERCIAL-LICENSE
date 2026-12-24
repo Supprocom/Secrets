@@ -1,4 +1,4 @@
-SUPPROCOM COMMERCIAL LICENSE, VERSION 4.0
+SUPPROCOM COMMERCIAL LICENSE, VERSION 4.1
 
 > **This license is for businesses only. It begins when your Polar subscription begins and ends when that
 > subscription ends, except for versions you have earned by 12 months in a row (section 5). Your subscription
@@ -33,15 +33,13 @@ SUPPROCOM COMMERCIAL LICENSE, VERSION 4.0
   craft or profession:
   - a person or organisation with fewer than 10 Employees and Annual Revenue below EUR 250,000;
   - a non-profit organisation, of any size.
-- "Enterprise" (the "Enterprise" tier): any person or organisation acting for such purposes, other than
-  a non-profit organisation, with 250 or more Employees or Annual Revenue of EUR 50,000,000 or more.
-- "Business" (the "Business" tier): any person or organisation acting for such purposes that is neither a
-  Small Licensee nor an Enterprise.
+- "Business" (the "Business" tier): any person or organisation acting for such purposes, other than a
+  non-profit organisation, with 10 or more Employees or Annual Revenue of EUR 250,000 or more.
 - "Non-profit organisation": an organisation that by law or its statutes may not distribute profit to its
   owners, members or founders. Public authorities, such as ministries, agencies and municipalities, and public
   institutions, such as public universities and research institutes, are non-profit organisations. For this
   license, a non-profit organisation's own activities count as its trade, business, craft or profession.
-- "Licensee": the Small Licensee, Business or Enterprise for which a Subscription is held, together with
+- "Licensee": the Small Licensee or Business for which a Subscription is held, together with
   everyone who works for it (employees and contractors) while acting for it. Each legal entity is a separate
   Licensee: a parent, subsidiary or sister company needs its own Subscription, unless it only uses a Licensee
   Product as an end user (section 6A.1). One Subscription licenses one Licensee. Its own Employees and Annual
@@ -51,16 +49,15 @@ SUPPROCOM COMMERCIAL LICENSE, VERSION 4.0
   legal name, at a tier priced at least:
   - EUR 12 per year, billed yearly, for a Small Licensee;
   - EUR 100 per month, or EUR 1,000 per year, for a Business;
-  - EUR 1,000 per month, or EUR 10,000 per year, for an Enterprise;
   before any tax Polar adds. Moving to another tier, billing cycle or payer with no gap between the two
   continues the same Subscription, and its Paid Months stay consecutive. So does starting one within 30 days
   after a Client Subscription ends. A Subscription, including a Client Subscription, stays one even if its tier
   is too low for the Licensee's category; sections 8 and 10 apply to it.
 - "Client Subscription": a Subscription bought for one client, by the client or by someone else for it, as a
-  one-time purchase in the client's legal name, at the yearly price for the client's own category. It is one
-  paid yearly billing period of 365 days, counting the day of purchase as the first day, and does not renew. If
-  the client already has a Subscription on that day, the 365 days start on the day after that Subscription's
-  last paid billing period ends, including renewals paid later.
+  one-time purchase in the client's legal name, priced at least EUR 12 for a Small Licensee, or EUR 1,200 for a
+  Business, before any tax Polar adds. It is one paid yearly billing period of 365 days, counting the day of
+  purchase as the first day, and does not renew. If the client already has a Subscription on that day, the 365
+  days start on the day after that Subscription's last paid billing period ends, including renewals paid later.
 - "Subscription Period": the time from the first payment of a Subscription to the end of the last billing
   period that has been paid, as Polar records it.
 - "Paid Month": one month of the Subscription Period that has been paid, as Polar records it. Each month of a
@@ -213,8 +210,8 @@ are not Paid Months, and the license ends as under section 7.
    on the day of purchase.
 2. A Licensee may not license at a tier below the one its category needs. A Licensee whose category rises needs
    the higher tier from its next billing period.
-3. A person who works for a Business or an Enterprise is covered for that work only by that Licensee's
-   Subscription or perpetual license. This does not apply to a Licensee Product that the Business or Enterprise
+3. A person who works for a Business is covered for that work only by that Licensee's
+   Subscription or perpetual license. This does not apply to a Licensee Product that the Business
    uses as an end user (section 6.3), or to work on a Licensee Product for it before the first Delivery.
 
 ## 11. Rights the law gives you anyway
