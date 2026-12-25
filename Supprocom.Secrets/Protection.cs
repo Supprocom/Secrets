@@ -431,9 +431,7 @@ internal static class SecretFileProtectionCodec
     // UGG override: UGG7001
     // Why: The format of saved values fixes this size; with another one, existing files couldn't be opened.
     private const int TagSize = 16;
-    // UGG override: UGG7001
-    // Why: The format of saved values fixes this size; with another one, existing files couldn't be opened.
-    private const int MinimumEnvelopeSize = 1 + NonceSize + TagSize;
+    private const int MinimumEnvelopeSize = sizeof(byte) + NonceSize + TagSize; // The version byte comes first.
 
     public static bool IsEnvelope(ReadOnlySpan<byte> bytes) =>
         bytes.Length >= MinimumEnvelopeSize && bytes[0] == Version;
