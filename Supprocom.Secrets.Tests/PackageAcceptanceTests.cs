@@ -63,7 +63,12 @@ public sealed class PackageAcceptanceTests
         {
             string project = Path.Combine(root.Path, package, $"Older.{package}.csproj");
             WriteProject(project, package);
-            Write(project, File.ReadAllText(project).Replace("<TargetFramework>net10.0<", "<TargetFramework>net8.0<"));
+            // Restore is all that runs here, so the app needs none of .NET 8's own packs, which only nuget.org has.
+            Write(project, File.ReadAllText(project).Replace(
+                "<TargetFramework>net10.0<",
+                "<DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>" +
+                "<DisableTransitiveFrameworkReferenceDownloads>true</DisableTransitiveFrameworkReferenceDownloads>" +
+                "<UseAppHost>false</UseAppHost><TargetFramework>net8.0<"));
         }
 
         WriteSolution(Path.Combine(root.Path, "Older.slnx"), [.. packages.Select(package => $"{package}/Older.{package}.csproj")]);
@@ -427,7 +432,6 @@ public sealed class PackageAcceptanceTests
               <packageSources>
                 <clear />
                 <add key="verification" value="{Feed.Value}" />
-                <add key="nuget.org" value="https://api.nuget.org/v3/index.json" protocolVersion="3" />
               </packageSources>
             </configuration>
             """);
