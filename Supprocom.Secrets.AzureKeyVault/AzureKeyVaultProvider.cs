@@ -51,6 +51,6 @@ public sealed class AzureKeyVaultProvider : ISecretStoreProvider
 
         string host = source.Host.Contains('.') ? source.Authority : $"{source.Host}.vault.azure.net";
         var client = new SecretClient(new Uri($"https://{host}"), _credential, _clientOptions);
-        return Task.FromResult<ISecretStore>(new AzureKeyVaultStore(client, ParallelRequests));
+        return Task.FromResult<ISecretStore>(new AzureKeyVaultStore(client, ParallelRequests, _clientOptions.Retry.Delay));
     }
 }

@@ -629,6 +629,66 @@ public sealed class AzureKeyVaultTests
                 },
                 DateTimeOffset.UnixEpoch);
 
+    // The vault may still refuse a save although the wait for the restore has ended.
+
+    [Test]
+    public async Task ASaveThatTheVaultRefusesWhileItStillRestoresIsSentAgain()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
+        int saves = 0;
+        vault.Answer = request => request.Method == HttpMethod.Put && ++saves is 2 or 3 ? StillRestoring() : null;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        await store.SetAsync("A", "made-up-new");
+        Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-new"));
+        Assert.That(saves, Is.EqualTo(4));
+    }
+
+    [Test]
+    public async Task TheCallersTokenEndsTheSavingAgain()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
+        int saves = 0;
+        vault.Answer = request => request.Method == HttpMethod.Put && ++saves > 1 ? StillRestoring() : null;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        Assert.CatchAsync<OperationCanceledException>(() => store.SetAsync("A", "made-up-new", limit.Token).WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.That(limit.IsCancellationRequested);
+        Assert.That(saves, Is.GreaterThan(3));
+    }
+
+    [Test]
+    public async Task ALostAnswerBeforeARefusalWhileRestoringDoesNotStopTheSavingAgain()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
+        int saves = 0;
+        vault.Answer = request => request.Method == HttpMethod.Put && ++saves == 3 ? StillRestoring() : null;
+        vault.Loses = request => request.Method == HttpMethod.Put && saves == 2;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        await store.SetAsync("A", "made-up-new");
+        Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-new"));
+        Assert.That(saves, Is.EqualTo(4));
+    }
+
+    // A lost answer in one of the tries still counts when a later one is refused.
+    [Test]
+    public async Task ALostAnswerInAnEarlierTryOfTheSaveAfterARestoreStillCounts()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
+        int saves = 0;
+        vault.Answer = request => request.Method != HttpMethod.Put ? null : ++saves switch
+        {
+            3 => StillRestoring(),
+            4 => Error(403),
+            _ => null
+        };
+        vault.Loses = request => request.Method == HttpMethod.Put && saves == 2;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
+        AssertUnknown(error, "403");
+    }
+
+    private static HttpResponseMessage StillRestoring() => Error(409, "Conflict", "ObjectIsBeingRecovered");
+
     private static SupprocomSecretsException StartFails(Vault vault, Credential? credential = null, string inFile = "")
     {
         SupprocomSecretsException? exception = null;

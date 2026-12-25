@@ -10,7 +10,7 @@ using Azure.Security.KeyVault.Secrets;
 namespace Supprocom.Secrets.AzureKeyVault;
 
 /// <summary>The secrets of one vault, under the names the app uses.</summary>
-internal sealed partial class AzureKeyVaultStore(SecretClient client, int parallelRequests) : ISecretStore
+internal sealed partial class AzureKeyVaultStore(SecretClient client, int parallelRequests, TimeSpan pause) : ISecretStore
 {
     public IReadOnlyDictionary<string, string> DisabledSecrets { get; private set; } = new Dictionary<string, string>();
 
@@ -98,7 +98,25 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
             name,
             failure => failure,
             $"'{name}' was restored with its old value, and saving the new value failed",
-            () => client.SetSecretAsync(name, value, cancellationToken)).ConfigureAwait(false);
+            () => SaveWhenRestoredAsync(name, value, cancellationToken)).ConfigureAwait(false);
+    }
+
+    // The vault can still answer that it is restoring, although the wait for that has ended: the client also takes a
+    // refusal to read the secret as the end. The caller's token ends the tries, and the app's own retry delay sets the pause.
+    private async Task SaveWhenRestoredAsync(string name, string value, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            try
+            {
+                await client.SetSecretAsync(name, value, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (RequestFailedException exception) when (ConflictOf(exception) == "ObjectIsBeingRecovered")
+            {
+                await Task.Delay(pause, cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     // A request that follows one that the vault has accepted. What its failure means depends on the step before it.
