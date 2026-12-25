@@ -811,8 +811,6 @@ internal sealed class SecretFileRuntime
         }
         catch (SupprocomSecretsException exception)
         {
-            if (OperatingSystem.IsWindows())
-                return;
             _options.Notify(new SupprocomSecretsNotice(
                 "KeptCopiesNotChecked",
                 $"'{DirectoryPath}' can't be searched for old copies with settings in plain text ({exception.InnerException?.GetType().Name})."));
