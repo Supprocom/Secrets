@@ -325,7 +325,7 @@ internal sealed class SecretFolder : IDisposable
         }
 
         // .NET creates a lock file through a link, wherever it leads. Its own lock is this flock, so the two wait for each other.
-        int file = OpenAt(name, NoLink | NonBlocking | CloseOnExec | Create, (int)mode);
+        int file = CreateAt(name, NoLink | NonBlocking | CloseOnExec, (int)mode);
         if (file < 0)
         {
             failure = Failure(path, _handle is null ? _openError : Marshal.GetLastPInvokeError());
@@ -355,7 +355,7 @@ internal sealed class SecretFolder : IDisposable
         {
             // UGG override: UGG7001
             // Why: a new file is for its owner alone.
-            int file = OpenAt(name, WriteOnly | Create | OnlyNew | NoLink | CloseOnExec, (int)OwnerOnly);
+            int file = CreateAt(name, WriteOnly | OnlyNew | NoLink | CloseOnExec, (int)OwnerOnly);
             if (file < 0)
                 throw Failure(path, _handle is null ? _openError : Marshal.GetLastPInvokeError(), inFolder: true);
             stream = new FileStream(new SafeFileHandle(file, ownsHandle: true), FileAccess.Write);
@@ -396,7 +396,7 @@ internal sealed class SecretFolder : IDisposable
         {
             // UGG override: UGG7001
             // Why: a new file is for its owner alone.
-            int file = OpenAt(name, WriteOnly | Create | OnlyNew | NoLink | CloseOnExec, (int)OwnerOnly);
+            int file = CreateAt(name, WriteOnly | OnlyNew | NoLink | CloseOnExec, (int)OwnerOnly);
             if (file < 0)
                 return false;
             _ = SysClose(file);
@@ -783,10 +783,11 @@ internal sealed class SecretFolder : IDisposable
     private SafeFileHandle Held(string path) => _handle ?? throw Failure(path, _openError, inFolder: true);
 
     /// <summary>A handle, or -1 with the error number; a folder that isn't held has none to give.</summary>
-    // UGG override: UGG7002
-    // Why: openat reads the mode only when it creates a file.
-    private int OpenAt(string name, int flags, int mode = 0) =>
-        _handle is null ? -1 : Repeat(() => SysOpenAt(_handle, name, flags, mode));
+    private int OpenAt(string name, int flags) =>
+        _handle is null ? -1 : Repeat(() => SysOpenAt(_handle, name, flags));
+
+    private int CreateAt(string name, int flags, int mode) =>
+        _handle is null ? -1 : Repeat(() => SysOpenAt(_handle, name, flags | Create, mode));
 
     private static void Check(string path, int result)
     {
@@ -872,6 +873,10 @@ internal sealed class SecretFolder : IDisposable
 
     [DllImport("libc", EntryPoint = "openat", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern int SysOpenAt(SafeFileHandle folder, string name, int flags, int mode);
+
+    // openat reads a mode only when it creates a file, so opening one that exists passes none.
+    [DllImport("libc", EntryPoint = "openat", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int SysOpenAt(SafeFileHandle folder, string name, int flags);
 
     [DllImport("libc", EntryPoint = "readlinkat", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern nint ReadLinkAt(SafeFileHandle folder, string name, byte[] target, nint size);
