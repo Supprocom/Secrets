@@ -629,6 +629,122 @@ public sealed class AzureKeyVaultTests
                 },
                 DateTimeOffset.UnixEpoch);
 
+    // The vault may still refuse a save although the wait for the restore has ended.
+
+    [Test]
+    public async Task ASaveThatTheVaultRefusesWhileItStillRestoresIsSentAgain()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
+        int saves = 0;
+        vault.Answer = request => request.Method == HttpMethod.Put && ++saves is 2 or 3 ? StillRestoring() : null;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        await store.SetAsync("A", "made-up-new");
+        Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-new"));
+        Assert.That(saves, Is.EqualTo(4));
+    }
+
+    [Test]
+    public async Task TheCallersTokenEndsTheSavingAgain()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
+        int saves = 0;
+        vault.Answer = request => request.Method == HttpMethod.Put && ++saves > 1 ? StillRestoring() : null;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        Assert.CatchAsync<OperationCanceledException>(() => store.SetAsync("A", "made-up-new", limit.Token).WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.That(limit.IsCancellationRequested);
+        Assert.That(saves, Is.GreaterThan(3));
+    }
+
+    [Test]
+    public async Task ALostAnswerBeforeARefusalWhileRestoringDoesNotStopTheSavingAgain()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
+        int saves = 0;
+        vault.Answer = request => request.Method == HttpMethod.Put && ++saves == 3 ? StillRestoring() : null;
+        vault.Loses = request => request.Method == HttpMethod.Put && saves == 2;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        await store.SetAsync("A", "made-up-new");
+        Assert.That(vault.Secrets["A"], Is.EqualTo("made-up-new"));
+        Assert.That(saves, Is.EqualTo(4));
+    }
+
+    // A lost answer in one of the tries still counts when a later one is refused.
+    [Test]
+    public async Task ALostAnswerInAnEarlierTryOfTheSaveAfterARestoreStillCounts()
+    {
+        var vault = new Vault { Deleted = { ["A"] = "made-up-old" } };
+        int saves = 0;
+        vault.Answer = request => request.Method != HttpMethod.Put ? null : ++saves switch
+        {
+            3 => StillRestoring(),
+            4 => Error(403),
+            _ => null
+        };
+        vault.Loses = request => request.Method == HttpMethod.Put && saves == 2;
+        ISecretStore store = await OpenAsync(vault, "azure-keyvault://my-vault");
+        var error = Assert.ThrowsAsync<SecretStoreException>(() => store.SetAsync("A", "made-up-new"))!;
+        AssertUnknown(error, "403");
+    }
+
+    private static HttpResponseMessage StillRestoring() => Error(409, "Conflict", "ObjectIsBeingRecovered");
+
+    /// <summary>
+    /// The answers that the adapter acts on, as the answers that Microsoft's library tests recorded from vaults and Key
+    /// Vault's documentation have them.
+    /// </summary>
+    [TestCase("GET secrets/A", "absent", "404 SecretNotFound")]
+    [TestCase("DELETE secrets/A", "absent", "404 SecretNotFound")]
+    [TestCase("GET deletedsecrets/A", "absent", "404 SecretNotFound")]
+    [TestCase("POST deletedsecrets/A/recover", "absent", "404 SecretNotFound")]
+    [TestCase("GET secrets/A", "disabled", "403 Forbidden SecretDisabled")]
+    [TestCase("GET deletedsecrets/A", "deleted disabled", "403 Forbidden SecretDisabled")]
+    [TestCase("PUT secrets/A", "reader", "403 Forbidden ForbiddenByRbac")]
+    [TestCase("PUT secrets/A", "deleted", "409 Conflict ObjectIsDeletedButRecoverable")]
+    [TestCase("PUT secrets/A", "being deleted", "409 Conflict ObjectIsBeingDeleted")]
+    [TestCase("PUT secrets/A", "being restored", "409 Conflict ObjectIsBeingRecovered")]
+    [TestCase("PUT secrets/long name", "absent", "400 BadParameter")]
+    [TestCase("PUT secrets/A", "large value", "400 BadParameter")]
+    [TestCase("POST deletedsecrets/A/recover", "deleted", "200 enabled")]
+    [TestCase("POST deletedsecrets/A/recover", "deleted disabled", "200 disabled")]
+    public async Task TheStandInAnswersAsTheVaultDoes(string request, string state, string answer)
+    {
+        var vault = new Vault { StepsToDelete = 2, StepsToRestore = 1 };
+        using var client = new HttpClient(vault);
+        if (state is "disabled" or "being deleted" or "large value" or "reader")
+            vault.Secrets["A"] = "made-up-a";
+        if (state is "deleted" or "deleted disabled" or "being restored")
+            vault.Deleted["A"] = "made-up-a";
+        if (state.EndsWith("disabled", StringComparison.Ordinal))
+            vault.Disabled.Add("A");
+        if (state == "being deleted")
+            await SendAsync("DELETE secrets/A");
+        if (state == "being restored")
+            await SendAsync("POST deletedsecrets/A/recover");
+
+        Assert.That(await SendAsync(request), Is.EqualTo(answer));
+
+        async Task<string> SendAsync(string line)
+        {
+            string[] parts = line.Split(' ', 2);
+            string path = parts[1].Replace("long name", new string('n', 128), StringComparison.Ordinal);
+            using var message = new HttpRequestMessage(new HttpMethod(parts[0]), $"https://my-vault.vault.azure.net/{path}");
+            message.Headers.Authorization = new("Bearer", state == "reader" ? ReadersToken : "made-up");
+            if (message.Method == HttpMethod.Put)
+                message.Content = new StringContent(JsonSerializer.Serialize(new { value = new string('v', state == "large value" ? 25 * 1024 + 1 : 25 * 1024) }));
+            using HttpResponseMessage response = await client.SendAsync(message);
+            using JsonDocument body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            JsonElement root = body.RootElement;
+            if (root.TryGetProperty("error", out JsonElement error))
+            {
+                return $"{(int)response.StatusCode} {error.GetProperty("code").GetString()}" +
+                    (error.GetProperty("innererror") is { ValueKind: JsonValueKind.Object } inner ? $" {inner.GetProperty("code").GetString()}" : "");
+            }
+
+            return $"{(int)response.StatusCode} {(root.GetProperty("attributes").GetProperty("enabled").GetBoolean() ? "enabled" : "disabled")}";
+        }
+    }
+
     private static SupprocomSecretsException StartFails(Vault vault, Credential? credential = null, string inFile = "")
     {
         SupprocomSecretsException? exception = null;
@@ -679,6 +795,8 @@ public sealed class AzureKeyVaultTests
     private static HttpResponseMessage Json(object content, HttpStatusCode status = HttpStatusCode.OK) =>
         new(status) { Content = new StringContent(JsonSerializer.Serialize(content), Encoding.UTF8, "application/json") };
 
+    private const string ReadersToken = "made-up-reader";
+
     private sealed class Credential(Action check, DateTimeOffset? expires = null) : TokenCredential
     {
         public override AccessToken GetToken(TokenRequestContext context, CancellationToken cancellationToken)
@@ -701,6 +819,10 @@ public sealed class AzureKeyVaultTests
     private sealed class Vault : HttpMessageHandler
     {
         private const int PageSize = 25;
+
+        // Key Vault's own limits for a secret's name and value.
+        private const int LongestName = 127;
+        private const int LargestValue = 25 * 1024;
 
         public SortedDictionary<string, string> Secrets { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -778,6 +900,9 @@ public sealed class AzureKeyVaultTests
             string body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
             string[] path = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
             string name = path.ElementAtOrDefault(1) ?? "";
+            // The reader's account may only list and read secrets.
+            if (request.Headers.Authorization!.Parameter == ReadersToken && request.Method != HttpMethod.Get)
+                return Error(403, "Forbidden", "ForbiddenByRbac");
             lock (Secrets)
             {
                 if (path[0] == "deletedsecrets")
@@ -797,33 +922,44 @@ public sealed class AzureKeyVaultTests
 
                 if (request.Method == HttpMethod.Put && _deleting.ContainsKey(name))
                     return Error(409, "Conflict", "ObjectIsBeingDeleted");
+                if (request.Method == HttpMethod.Get && _deleting.ContainsKey(name))
+                    return Error(404, "SecretNotFound");
                 if (request.Method == HttpMethod.Put && Deleted.ContainsKey(name))
                     return Error(409, "Conflict", "ObjectIsDeletedButRecoverable");
-                if (request.Method == HttpMethod.Get && Disabled.Contains(name))
+                if (request.Method == HttpMethod.Get && Disabled.Contains(name) && Secrets.ContainsKey(name))
                     return Error(403, "Forbidden", "SecretDisabled");
                 if (name.Length == 0)
                 {
                     int from = int.Parse(Regex.Match(uri.Query, "from=([0-9]+)") is { Success: true } match ? match.Groups[1].Value : "0");
                     return Json(new
                     {
-                        value = Secrets.Keys.Skip(from).Take(PageSize).Select(item => new { id = Id(item), attributes = Attributes(item) }),
+                        // A list names each secret without a version.
+                        value = Secrets.Keys.Skip(from).Take(PageSize)
+                            .Select(item => new { id = $"https://{uri.Host}/secrets/{item}", attributes = Attributes(item) }),
                         nextLink = from + PageSize < Secrets.Count ? $"https://{uri.Host}/secrets?api-version=7.6&from={from + PageSize}" : null
                     });
                 }
 
                 if (DeletedAfterListing.Contains(name))
-                    return Error(404);
+                    return Error(404, "SecretNotFound");
                 if (name == Refused)
-                    return Error(403);
+                    return Error(403, "Forbidden", "ForbiddenByRbac");
                 if (request.Method == HttpMethod.Put)
-                    Secrets[name] = JsonDocument.Parse(body).RootElement.GetProperty("value").GetString()!;
+                {
+                    string sent = JsonDocument.Parse(body).RootElement.GetProperty("value").GetString()!;
+                    if (name.Length > LongestName || Encoding.UTF8.GetByteCount(sent) > LargestValue)
+                        return Error(400, "BadParameter");
+                    Secrets[name] = sent;
+                    Disabled.Remove(name); // A new version is enabled.
+                }
+
                 if (!Secrets.TryGetValue(name, out string? value))
                     return Error(404, "SecretNotFound");
                 if (request.Method == HttpMethod.Delete)
                 {
                     _deleting[name] = StepsToDelete;
                     FinishDelete(name);
-                    return Json(new { id = Id(name), recoveryId = $"https://{uri.Host}/deletedsecrets/{name}", attributes = Attributes(name) });
+                    return Json(DeletedItem(name));
                 }
 
                 return Json(new { id = Id(name), value, attributes = new { enabled = true } });
@@ -853,7 +989,7 @@ public sealed class AzureKeyVaultTests
             HttpResponseMessage ForDeleted(string item, bool recover)
             {
                 if (Forbidden.Contains(recover ? "recover" : "getdeleted"))
-                    return Error(403, "Forbidden");
+                    return Error(403, "Forbidden", "ForbiddenByRbac");
                 if (!recover && _deleting.TryGetValue(item, out int left))
                 {
                     if (left > 0)
@@ -870,8 +1006,19 @@ public sealed class AzureKeyVaultTests
                     _restoring[item] = StepsToRestore;
                 }
 
-                return Json(new { id = Id(item), attributes = Attributes(item) });
+                if (recover)
+                    return Json(new { id = Id(item), attributes = Attributes(item) });
+                return Disabled.Contains(item) ? Error(403, "Forbidden", "SecretDisabled") : Json(DeletedItem(item));
             }
+
+            object DeletedItem(string item) => new
+            {
+                id = Id(item),
+                recoveryId = $"https://{uri.Host}/deletedsecrets/{item}",
+                deletedDate = 1793043054,
+                scheduledPurgeDate = 1793647854,
+                attributes = Attributes(item)
+            };
         }
     }
 }
