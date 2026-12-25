@@ -69,9 +69,10 @@ public sealed class HeadlineTests
             """);
         Run("dotnet", $"pack adapter/Test.Store.csproj -c Release --nologo -o \"{feed}\"");
 
+        _app = Path.Combine(_root, "published");
         Write("app/App.csproj", $"""
             <Project Sdk="Microsoft.NET.Sdk.Web">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><PublishDir>{_app}/</PublishDir></PropertyGroup>
               <ItemGroup>
                 <PackageReference Include="Supprocom.Secrets.AzureKeyVault" Version="{version}" />
                 <PackageReference Include="Test.Store" Version="1.0.0" />
@@ -88,14 +89,11 @@ public sealed class HeadlineTests
             Console.WriteLine($"password={app.Configuration["Db:Password"]} port={app.Configuration["Mail:Port"]} typed={app.Configuration["Typed"]}");
             """);
         Write("app/Environment/.env.template", "# Settings of a new installation\nMail__Port=25\n");
-        _app = Path.Combine(_root, "published");
-        Run("dotnet", $"publish app/App.csproj -c Release --nologo -p:UseAppHost=false -o \"{_app}\"");
-        _hash = Hash();
 
         // A second app, built without any adapter, and the folder that adds one to it.
-        Write("plain/App.csproj", $"""
+        Write("plain/Plain.csproj", $"""
             <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+              <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><AssemblyName>App</AssemblyName><PublishDir>{Plain}/</PublishDir></PropertyGroup>
               <ItemGroup><PackageReference Include="Supprocom.Secrets" Version="{version}" /></ItemGroup>
             </Project>
             """);
@@ -109,13 +107,15 @@ public sealed class HeadlineTests
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <TargetFramework>net10.0</TargetFramework>
+                <PublishDir>{Path.Combine(_root, "adapter-folder")}/</PublishDir>
                 <SupprocomWriteInstalledProviders>true</SupprocomWriteInstalledProviders>
               </PropertyGroup>
               <ItemGroup><PackageReference Include="Test.Store" Version="1.0.0" /></ItemGroup>
             </Project>
             """);
-        Run("dotnet", $"publish plain/App.csproj -c Release --nologo -p:UseAppHost=false -o \"{Plain}\"");
-        Run("dotnet", $"publish folder/Folder.csproj -c Release --nologo -o \"{Path.Combine(_root, "adapter-folder")}\"");
+        PackageAcceptanceTests.WriteSolution(Path.Combine(_root, "Apps.slnx"), ["app/App.csproj", "plain/Plain.csproj", "folder/Folder.csproj"]);
+        Run("dotnet", "publish Apps.slnx -c Release --nologo -p:UseAppHost=false");
+        _hash = Hash();
     }
 
     [OneTimeTearDown]

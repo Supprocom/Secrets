@@ -32,13 +32,18 @@ public sealed class AzureKeyVaultTests
     public void EveryNameComesBackUnchangedAndNoTwoShareOne()
     {
         var random = new Random(1);
+        var allowed = new Regex("^[0-9A-Za-z-]+$", RegexOptions.Compiled);
         const string characters = "aZ2Ex-:_.-:x5F č";
-        var seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var seen = new Dictionary<string, string>(500_000, StringComparer.OrdinalIgnoreCase);
+        var buffer = new char[8];
         for (int run = 0; run < 500_000; run++)
         {
-            string key = string.Concat(Enumerable.Range(0, random.Next(1, 9)).Select(_ => characters[random.Next(characters.Length)]));
+            int length = random.Next(1, 9);
+            for (int index = 0; index < length; index++)
+                buffer[index] = characters[random.Next(characters.Length)];
+            string key = new(buffer, 0, length);
             string name = VaultNames.ToVault(key);
-            if (VaultNames.ToKey(name) != key || !Regex.IsMatch(name, "^[0-9A-Za-z-]+$") ||
+            if (VaultNames.ToKey(name) != key || !allowed.IsMatch(name) ||
                 (seen.TryGetValue(name, out string? other) && !other.Equals(key, StringComparison.OrdinalIgnoreCase)))
             {
                 Assert.Fail($"'{key}' became '{name}'.");
