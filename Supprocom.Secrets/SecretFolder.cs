@@ -841,13 +841,11 @@ internal sealed class SecretFolder : IDisposable
         Disk.FlushedHook?.Invoke(Disk.FolderOf(target));
     }
 
-    // .NET does the same for its own calls: Windows takes a path of 260 characters or more only in this form.
+    // A full path in this form has no length limit on Windows. Device paths and paths already in it stay as they are.
     private static string LongPath(string path)
     {
         path = System.IO.Path.GetFullPath(path);
-        // UGG override: UGG7001
-        // Why: Windows takes a longer path only in this form.
-        return path.Length < 260 || path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path
+        return path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal) ? path
             : path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..]
             : @"\\?\" + path;
     }
