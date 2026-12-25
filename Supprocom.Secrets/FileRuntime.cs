@@ -653,7 +653,7 @@ internal sealed class SecretFileRuntime
         bool HoldsTheSameSettings(string path)
         {
             // UGG override: UGG3106
-            // Why: another file in the folder that this package cannot read is not one that holds these settings.
+            // Why: this notice names only copies that can be read as a .env file, so a file that isn't one, or that this account can't open, isn't named.
             try
             {
                 using var reader = new StreamReader(new MemoryStream(ReadThrough(path))); // Skips a byte order mark.
