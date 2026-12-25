@@ -80,6 +80,16 @@ public sealed class PackageAcceptanceTests
     }
 
     [Test]
+    public void AProgramThatLeavesItsOutputOpenFailsTheTestInTime()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Needs a shell that leaves a program behind.");
+        var exception = Assert.Throws<TimeoutException>(() =>
+            RunProcess("sh", "-c \"sleep 20 & echo started\"", Path.GetTempPath(), limit: TimeSpan.FromSeconds(5)));
+        Assert.That(exception!.Message, Does.Contain("its output is still open"));
+    }
+
+    [Test]
     public void PackedArtifactIsSourceMappedAndContainsOnlyPortableBuildAssets()
     {
         string repository = FindRepositoryRoot();
@@ -470,8 +480,10 @@ public sealed class PackageAcceptanceTests
         string arguments,
         string workingDirectory,
         int? expectedExitCode = null,
-        IReadOnlyDictionary<string, string>? environment = null)
+        IReadOnlyDictionary<string, string>? environment = null,
+        TimeSpan? limit = null)
     {
+        TimeSpan allowed = limit ?? ProcessLimit;
         var startInfo = new ProcessStartInfo
         {
             FileName = fileName,
@@ -482,6 +494,9 @@ public sealed class PackageAcceptanceTests
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        // A build's helper processes must end with it: what stays behind keeps the redirected output open.
+        startInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+        startInfo.Environment["UseSharedCompilation"] = "false";
         if (environment is not null)
         {
             foreach (KeyValuePair<string, string> item in environment)
@@ -492,7 +507,7 @@ public sealed class PackageAcceptanceTests
         Assert.That(process.Start(), Is.True, $"Unable to start {fileName}.");
         Task<string> output = process.StandardOutput.ReadToEndAsync();
         Task<string> error = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit(ProcessLimit))
+        if (!process.WaitForExit(allowed))
         {
             try
             {
@@ -502,10 +517,15 @@ public sealed class PackageAcceptanceTests
             {
             }
 
-            Assert.Fail($"Process '{fileName} {arguments}' didn't finish within {ProcessLimit.TotalMinutes} minutes.");
+            Assert.Fail($"Process '{fileName} {arguments}' didn't finish within {allowed.TotalMinutes} minutes.");
         }
 
-        Task.WaitAll(output, error);
+        if (!Task.WaitAll([output, error], allowed))
+        {
+            throw new TimeoutException(
+                $"'{fileName} {arguments}' ended, but its output is still open after {allowed.TotalMinutes} minutes: a program that it started holds it.");
+        }
+
         var result = new ProcessResult(process.ExitCode, output.Result, error.Result);
         if (expectedExitCode.HasValue)
             Assert.That(result.ExitCode, Is.EqualTo(expectedExitCode.Value), result.CombinedOutput);
