@@ -2040,16 +2040,61 @@ public sealed class PromiseTests
         Assert.That(options.Notices.Select(item => item.Code), Does.Contain("EnvFileReadableByAll"));
     }
 
-    [Test]
-    public void ASwitchedOffValueOfAnotherAccountStaysAsItIs()
+    [TestCase("another account")]
+    [TestCase("no file at InstallationKeyPath")]
+    [TestCase("no file in the app's file store")]
+    public void ASwitchedOffValueWhoseKeyIsNotHereStaysAsItIs(string where)
     {
-        Write("Password=" + Secret + "\n");
-        Start();
-        string switchedOff = "#" + File.ReadAllText(Env);
-        Write(switchedOff);
+        string switchedOff = SwitchOffTwoValues();
+        var options = Options();
+        string missing = Path.Combine(_root, "missing.key");
         Variable("XDG_DATA_HOME", Path.Combine(_root, "another-account"));
-        Assert.That(Start()["Password"], Is.Null);
+        if (where == "no file at InstallationKeyPath")
+            options.File.InstallationKeyPath = missing;
+        else if (where == "no file in the app's file store")
+            options.File.InstallationKeyStore = new FileInstallationKeyStore(missing);
+
+        Assert.That(Start(options)["Password"], Is.Null);
         Assert.That(File.ReadAllText(Env), Is.EqualTo(switchedOff));
+        Assert.That(options.Notices.Select(item => item.Code), Does.Not.Contain("SwitchedOffValueNotRead"));
+    }
+
+    [TestCase("damaged key file")]
+    [TestCase("failing key store")]
+    public void ASwitchedOffValueWhoseKeyCannotBeReadIsNamedOnce(string why)
+    {
+        string switchedOff = SwitchOffTwoValues();
+        var options = Options();
+        if (why == "damaged key file")
+            File.WriteAllText(Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single(), "damaged");
+        else
+        {
+            options.File.InstallationKeyStore = new UnreachableKeyStore();
+            Variable("XDG_DATA_HOME", Path.Combine(_root, "another-account"));
+        }
+
+        Assert.That(Start(options)["Password"], Is.Null);
+        Assert.That(File.ReadAllText(Env), Is.EqualTo(switchedOff));
+        SupprocomSecretsNotice notice = options.Notices.Single(item => item.Code == "SwitchedOffValueNotRead");
+        Assert.That(notice.Message, Does.StartWith($"'Password' in a comment of '{Env}' stays as it is, because its key couldn't be read: ")
+            .And.Not.Contain(Secret));
+    }
+
+    private string SwitchOffTwoValues()
+    {
+        Write("Password=" + Secret + "\nToken=" + Secret + "\n");
+        Start();
+        string switchedOff = string.Concat(File.ReadAllLines(Env).Select(line => "#" + line + "\n"));
+        Write(switchedOff);
+        return switchedOff;
+    }
+
+    private sealed class UnreachableKeyStore : IInstallationKeyStore
+    {
+        public Task<byte[]> GetOrCreateKeyAsync(CancellationToken cancellationToken = default) => ReadExistingKeyAsync(cancellationToken);
+
+        public Task<byte[]> ReadExistingKeyAsync(CancellationToken cancellationToken = default) =>
+            throw new SupprocomSecretsException("InstallationKeyUnavailable", "The store doesn't answer.", new IOException("The connection was refused."));
     }
 
     [Test]

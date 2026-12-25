@@ -653,7 +653,7 @@ internal sealed class SecretFileRuntime
         bool HoldsTheSameSettings(string path)
         {
             // UGG override: UGG3106
-            // Why: another file in the folder that this package cannot read is not one that holds these settings.
+            // Why: this notice names only copies that can be read as a .env file, so a file that isn't one, or that this account can't open, isn't named.
             try
             {
                 using var reader = new StreamReader(new MemoryStream(ReadThrough(path))); // Skips a byte order mark.
@@ -811,8 +811,6 @@ internal sealed class SecretFileRuntime
         }
         catch (SupprocomSecretsException exception)
         {
-            if (OperatingSystem.IsWindows())
-                return;
             _options.Notify(new SupprocomSecretsNotice(
                 "KeptCopiesNotChecked",
                 $"'{DirectoryPath}' can't be searched for old copies with settings in plain text ({exception.InnerException?.GetType().Name})."));
@@ -1097,7 +1095,7 @@ internal sealed class SecretFileRuntime
         ParsedSecretDocument document = stored;
         byte[]? key = keyId is not null
             ? await _keys.ReadAsync(keyId, cancellationToken).ConfigureAwait(false)
-            : await ReadCommentKeyAsync(stored, cancellationToken).ConfigureAwait(false);
+            : await ReadCommentKeyAsync(stored, path, cancellationToken).ConfigureAwait(false);
         if (key is not null)
         {
             try
@@ -1145,23 +1143,40 @@ internal sealed class SecretFileRuntime
     }
 
     /// <summary>The key of the switched-off values when no active value names one, if this account has it.</summary>
-    private async Task<byte[]?> ReadCommentKeyAsync(ParsedSecretDocument document, CancellationToken cancellationToken)
+    private async Task<byte[]?> ReadCommentKeyAsync(ParsedSecretDocument document, string path, CancellationToken cancellationToken)
     {
+        var unread = new HashSet<string>(); // Keys that have had their notice.
         foreach ((string name, EnvValue value) in document.Comments.Where(item => EnvValueCipher.IsEncrypted(item.Value.Text)))
         {
+            string? id = null;
             // UGG override: UGG3106
-            // Why: a switched-off value whose key is not here has no effect and stays as it is.
+            // Why: a switched-off value whose key isn't on this machine or in the app's key store has no effect and stays as it is.
             try
             {
-                return await _keys.ReadAsync(EnvValueCipher.KeyIdOf(name, value.Text), cancellationToken).ConfigureAwait(false);
+                id = EnvValueCipher.KeyIdOf(name, value.Text);
+                return await _keys.ReadAsync(id, cancellationToken).ConfigureAwait(false);
             }
-            catch (SupprocomSecretsException)
+            catch (SupprocomSecretsException exception) when (IsNotHere(exception))
             {
                 // Another account's value stays as it is.
+            }
+            catch (SupprocomSecretsException exception)
+            {
+                if (unread.Add(id ?? name))
+                {
+                    _options.Notify(new SupprocomSecretsNotice(
+                        "SwitchedOffValueNotRead",
+                        $"'{name}' in a comment of '{path}' stays as it is, because its key couldn't be read: {exception.Message}") { Keys = [name] });
+                }
             }
         }
 
         return null;
+
+        // A key store that fails says why in an inner exception; one that only has no such key has no cause to name.
+        static bool IsNotHere(SupprocomSecretsException exception) =>
+            exception.Code == "InstallationKeyUnavailable" &&
+            exception.InnerException is null or SupprocomSecretsException { InnerException: null };
     }
 
     /// <summary>Encrypts what has to be encrypted and swaps the new file in. Unchanged values keep their encrypted text.</summary>
