@@ -28,7 +28,6 @@ public sealed class HeadlineTests
         Write("NuGet.config", $"""
             <configuration><packageSources><clear />
               <add key="built" value="{feed}" />
-              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" protocolVersion="3" />
             </packageSources></configuration>
             """);
 
