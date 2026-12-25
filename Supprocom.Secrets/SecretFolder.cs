@@ -86,8 +86,7 @@ internal sealed class SecretFolder : IDisposable
                     continue;
                 if (part != ".." && folder.LinkTarget(part) is { } target)
                 {
-                    // UGG override: UGG7001
-                    // Why: Linux gives up after 40 links too.
+                    // Linux gives up after 40 links too.
                     if (++links > 40)
                         throw new IOException("Too many links.");
                     string link = System.IO.Path.Combine(folder.Path, part);
@@ -326,7 +325,7 @@ internal sealed class SecretFolder : IDisposable
         }
 
         // .NET creates a lock file through a link, wherever it leads. Its own lock is this flock, so the two wait for each other.
-        int file = OpenAt(name, NoLink | NonBlocking | CloseOnExec | Create, (int)mode);
+        int file = CreateAt(name, NoLink | NonBlocking | CloseOnExec, (int)mode);
         if (file < 0)
         {
             failure = Failure(path, _handle is null ? _openError : Marshal.GetLastPInvokeError());
@@ -356,7 +355,7 @@ internal sealed class SecretFolder : IDisposable
         {
             // UGG override: UGG7001
             // Why: a new file is for its owner alone.
-            int file = OpenAt(name, WriteOnly | Create | OnlyNew | NoLink | CloseOnExec, (int)OwnerOnly);
+            int file = CreateAt(name, WriteOnly | OnlyNew | NoLink | CloseOnExec, (int)OwnerOnly);
             if (file < 0)
                 throw Failure(path, _handle is null ? _openError : Marshal.GetLastPInvokeError(), inFolder: true);
             stream = new FileStream(new SafeFileHandle(file, ownsHandle: true), FileAccess.Write);
@@ -375,8 +374,6 @@ internal sealed class SecretFolder : IDisposable
             stream = new FileStream(path, options);
         }
 
-        // UGG override: UGG7001
-        // Why: a new file is temporary until it has been put in place.
         var temporary = new SecretFile(this, name, path, stream, status: null) { IsTemporary = true };
         try
         {
@@ -399,7 +396,7 @@ internal sealed class SecretFolder : IDisposable
         {
             // UGG override: UGG7001
             // Why: a new file is for its owner alone.
-            int file = OpenAt(name, WriteOnly | Create | OnlyNew | NoLink | CloseOnExec, (int)OwnerOnly);
+            int file = CreateAt(name, WriteOnly | OnlyNew | NoLink | CloseOnExec, (int)OwnerOnly);
             if (file < 0)
                 return false;
             _ = SysClose(file);
@@ -583,8 +580,6 @@ internal sealed class SecretFolder : IDisposable
     private void ThrowIfTheDiskFailed(int error)
     {
         const int ioError = 5; // The one number that means the disk reported an error.
-        // UGG override: UGG7001
-        // Why: Linux and macOS define this number for a disk error.
         if (error == ioError)
             throw new IOException($"The disk reported an error for '{Path}'.");
     }
@@ -788,10 +783,11 @@ internal sealed class SecretFolder : IDisposable
     private SafeFileHandle Held(string path) => _handle ?? throw Failure(path, _openError, inFolder: true);
 
     /// <summary>A handle, or -1 with the error number; a folder that isn't held has none to give.</summary>
-    // UGG override: UGG7002
-    // Why: openat reads the mode only when it creates a file.
-    private int OpenAt(string name, int flags, int mode = 0) =>
-        _handle is null ? -1 : Repeat(() => SysOpenAt(_handle, name, flags, mode));
+    private int OpenAt(string name, int flags) =>
+        _handle is null ? -1 : Repeat(() => SysOpenAt(_handle, name, flags));
+
+    private int CreateAt(string name, int flags, int mode) =>
+        _handle is null ? -1 : Repeat(() => SysOpenAt(_handle, name, flags | Create, mode));
 
     private static void Check(string path, int result)
     {
@@ -845,13 +841,11 @@ internal sealed class SecretFolder : IDisposable
         Disk.FlushedHook?.Invoke(Disk.FolderOf(target));
     }
 
-    // .NET does the same for its own calls: Windows takes a path of 260 characters or more only in this form.
+    // A full path in this form has no length limit on Windows. Device paths and paths already in it stay as they are.
     private static string LongPath(string path)
     {
         path = System.IO.Path.GetFullPath(path);
-        // UGG override: UGG7001
-        // Why: Windows takes a longer path only in this form.
-        return path.Length < 260 || path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path
+        return path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal) ? path
             : path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..]
             : @"\\?\" + path;
     }
@@ -877,6 +871,10 @@ internal sealed class SecretFolder : IDisposable
 
     [DllImport("libc", EntryPoint = "openat", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern int SysOpenAt(SafeFileHandle folder, string name, int flags, int mode);
+
+    // openat reads a mode only when it creates a file, so opening one that exists passes none.
+    [DllImport("libc", EntryPoint = "openat", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern int SysOpenAt(SafeFileHandle folder, string name, int flags);
 
     [DllImport("libc", EntryPoint = "readlinkat", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern nint ReadLinkAt(SafeFileHandle folder, string name, byte[] target, nint size);

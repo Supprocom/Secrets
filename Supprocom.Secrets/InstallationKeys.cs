@@ -381,8 +381,7 @@ internal sealed class InstallationKeys(
 
                     if (EncryptAgain(path, content, old, key, stillNeeding) is { } changed)
                     {
-                        // UGG override: UGG1001
-                        // Why: the check of the links sets it while the path is resolved.
+                        // The check of the links sets it while the path is resolved.
                         if (refused is not null)
                             throw refused;
                         await replace(folder, file, changed, rights).ConfigureAwait(false);

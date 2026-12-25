@@ -69,9 +69,10 @@ public sealed class HeadlineTests
             """);
         Run("dotnet", $"pack adapter/Test.Store.csproj -c Release --nologo -o \"{feed}\"");
 
+        _app = Path.Combine(_root, "published");
         Write("app/App.csproj", $"""
             <Project Sdk="Microsoft.NET.Sdk.Web">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><PublishDir>{_app}/</PublishDir></PropertyGroup>
               <ItemGroup>
                 <PackageReference Include="Supprocom.Secrets.AzureKeyVault" Version="{version}" />
                 <PackageReference Include="Test.Store" Version="1.0.0" />
@@ -88,14 +89,11 @@ public sealed class HeadlineTests
             Console.WriteLine($"password={app.Configuration["Db:Password"]} port={app.Configuration["Mail:Port"]} typed={app.Configuration["Typed"]}");
             """);
         Write("app/Environment/.env.template", "# Settings of a new installation\nMail__Port=25\n");
-        _app = Path.Combine(_root, "published");
-        Run("dotnet", $"publish app/App.csproj -c Release --nologo -p:UseAppHost=false -o \"{_app}\"");
-        _hash = Hash();
 
         // A second app, built without any adapter, and the folder that adds one to it.
-        Write("plain/App.csproj", $"""
+        Write("plain/Plain.csproj", $"""
             <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+              <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><AssemblyName>App</AssemblyName><PublishDir>{Plain}/</PublishDir></PropertyGroup>
               <ItemGroup><PackageReference Include="Supprocom.Secrets" Version="{version}" /></ItemGroup>
             </Project>
             """);
@@ -109,13 +107,15 @@ public sealed class HeadlineTests
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <TargetFramework>net10.0</TargetFramework>
+                <PublishDir>{Path.Combine(_root, "adapter-folder")}/</PublishDir>
                 <SupprocomWriteInstalledProviders>true</SupprocomWriteInstalledProviders>
               </PropertyGroup>
               <ItemGroup><PackageReference Include="Test.Store" Version="1.0.0" /></ItemGroup>
             </Project>
             """);
-        Run("dotnet", $"publish plain/App.csproj -c Release --nologo -p:UseAppHost=false -o \"{Plain}\"");
-        Run("dotnet", $"publish folder/Folder.csproj -c Release --nologo -o \"{Path.Combine(_root, "adapter-folder")}\"");
+        PackageAcceptanceTests.WriteSolution(Path.Combine(_root, "Apps.slnx"), ["app/App.csproj", "plain/Plain.csproj", "folder/Folder.csproj"]);
+        Run("dotnet", "publish Apps.slnx -c Release --nologo -p:UseAppHost=false");
+        _hash = Hash();
     }
 
     [OneTimeTearDown]
@@ -271,12 +271,43 @@ public sealed class HeadlineTests
     [Test]
     public void AnAdapterThatBelongsToAnotherAccountIsRefused()
     {
-        if (!OperatingSystem.IsLinux() || Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true")
-            Assert.Ignore("Gives a file to another account, so it runs only on GitHub's Linux machine.");
+        if (!OperatingSystem.IsLinux())
+            Assert.Ignore("Needs a file of another account, which this test makes on Linux only.");
         CopyAdapter("SecretProviders/test-store");
         string file = Path.Combine(Plain, "SecretProviders", "test-store", "Test.Store.dll");
-        PackageAcceptanceTests.RunProcess("sudo", $"-n chown nobody \"{file}\"", _root, expectedExitCode: 0);
-        AssertRefused("SecretProviders", "it belongs to another account");
+        // GitHub's machine has sudo, and its Ubuntu restricts user namespaces.
+        if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+        {
+            PackageAcceptanceTests.RunProcess("sudo", $"-n chown nobody \"{file}\"", _root, expectedExitCode: 0);
+            AssertRefused("SecretProviders", "it belongs to another account");
+            return;
+        }
+
+        AssertRefused(StartPlainOverFileOfRoot("SecretProviders", file), "it belongs to another account");
+    }
+
+    /// <summary>
+    /// Starts the app where a file of root's lies over one of its files. In a user namespace root isn't known, so the app
+    /// sees a file of another account, while its own files stay its own. Outside, nothing changes, and no sudo is needed.
+    /// </summary>
+    private PackageAcceptanceTests.ProcessResult StartPlainOverFileOfRoot(string adapters, string file)
+    {
+        // A library of the installed .NET runtime: any file of root's would do.
+        string rootsFile = typeof(object).Assembly.Location;
+        Write("namespace.sh", """
+            set -e
+            mount --bind "$1" "$2"
+            user=$3 group=$4
+            shift 4
+            exec unshare -U --map-user="$user" --map-group="$group" "$@"
+            """);
+        string user = PackageAcceptanceTests.RunProcess("id", "-u", _root, expectedExitCode: 0).StandardOutput.Trim();
+        string group = PackageAcceptanceTests.RunProcess("id", "-g", _root, expectedExitCode: 0).StandardOutput.Trim();
+        return PackageAcceptanceTests.RunProcess(
+            "unshare",
+            $"-U -m --map-root-user sh \"{Path.Combine(_root, "namespace.sh")}\" \"{rootsFile}\" \"{file}\" {user} {group} dotnet App.dll",
+            Plain,
+            environment: PlainVariables(adapters, "test-store://vault"));
     }
 
     private string Plain => Path.Combine(_root, "plain-published");
@@ -304,21 +335,24 @@ public sealed class HeadlineTests
             File.SetUnixFileMode(path, File.GetUnixFileMode(path) | UnixFileMode.GroupWrite);
     }
 
-    private void AssertRefused(string folder, string reason)
+    private void AssertRefused(string folder, string reason) => AssertRefused(StartPlain(folder), reason);
+
+    private static void AssertRefused(PackageAcceptanceTests.ProcessResult result, string reason)
     {
-        PackageAcceptanceTests.ProcessResult result = StartPlain(folder);
         Assert.That(result.ExitCode, Is.Not.Zero);
         Assert.That(result.CombinedOutput, Does.Contain(reason).And.Not.Contain("password="));
     }
 
     private PackageAcceptanceTests.ProcessResult StartPlain(string adapters, string source = "test-store://vault") =>
-        PackageAcceptanceTests.RunProcess("dotnet", "App.dll", Plain, environment: new Dictionary<string, string>
-        {
-            ["XDG_DATA_HOME"] = Path.Combine(_root, "home"),
-            ["TEST_STORE"] = Path.Combine(_root, "stores"),
-            ["SUPPROCOM_SECRET_SOURCE"] = source,
-            ["ADAPTERS"] = adapters
-        });
+        PackageAcceptanceTests.RunProcess("dotnet", "App.dll", Plain, environment: PlainVariables(adapters, source));
+
+    private Dictionary<string, string> PlainVariables(string adapters, string source) => new()
+    {
+        ["XDG_DATA_HOME"] = Path.Combine(_root, "home"),
+        ["TEST_STORE"] = Path.Combine(_root, "stores"),
+        ["SUPPROCOM_SECRET_SOURCE"] = source,
+        ["ADAPTERS"] = adapters
+    };
 
     private PackageAcceptanceTests.ProcessResult StartOnAnotherMachine()
     {

@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace Supprocom.Secrets;
 
 /// <summary>Changes single values and leaves every other character, comments and order included, as it is.</summary>
@@ -6,6 +8,24 @@ internal static class SecretDocumentEditor
     /// <summary>Sets one value; <see langword="null"/> removes its assignment.</summary>
     public static string Set(string document, string path, string name, string? value) =>
         Apply(document, path, [new(name, value)]);
+
+    /// <summary>
+    /// The text without the assignment of one setting, every other character as it was, or <see langword="null"/> when
+    /// it has none. A comment behind the value stays.
+    /// </summary>
+    public static string? Remove(string document, string path, string name)
+    {
+        if (!SecretDocumentParser.Parse(document, path).Spans.TryGetValue(name, out EnvValue span))
+            return null;
+        string text = document.TrimStart('\uFEFF');
+        // Each line with its own line end, numbered as the parser numbers them.
+        List<string> lines = [.. Regex.Split(text, "(?<=\n)|(?<=\r)(?!\n)")];
+        string behind = lines[span.LastLine][span.End..].TrimStart(' ', '\t');
+        lines.RemoveRange(span.FirstLine, span.LastLine - span.FirstLine + 1);
+        if (behind.StartsWith('#'))
+            lines.Insert(span.FirstLine, behind);
+        return document[..^text.Length] + string.Concat(lines);
+    }
 
     /// <summary>Sets or removes several values in one pass. New names go to the end, in the order given.</summary>
     public static string Apply(
