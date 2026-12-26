@@ -1,0 +1,138 @@
+#nullable enable
+Microsoft.Extensions.Configuration.SupprocomSecretsConfigurationExtensions
+Supprocom.Secrets.FileInstallationKeyStore
+Supprocom.Secrets.FileInstallationKeyStore.FileInstallationKeyStore(string! path) -> void
+Supprocom.Secrets.FileInstallationKeyStore.GetOrCreateKeyAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<byte[]!>!
+Supprocom.Secrets.FileInstallationKeyStore.ReadExistingKeyAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<byte[]!>!
+Supprocom.Secrets.IInstallationKeyStore
+Supprocom.Secrets.IInstallationKeyStore.GetOrCreateKeyAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<byte[]!>!
+Supprocom.Secrets.IInstallationKeyStore.ReadExistingKeyAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<byte[]!>!
+Supprocom.Secrets.ISecretStore
+Supprocom.Secrets.ISecretStore.DeleteAsync(string! key, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Supprocom.Secrets.ISecretStore.DisabledSecrets.get -> System.Collections.Generic.IReadOnlyDictionary<string!, string!>!
+Supprocom.Secrets.ISecretStore.LoadAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyDictionary<string!, string!>!>!
+Supprocom.Secrets.ISecretStore.SetAsync(string! key, string! value, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Supprocom.Secrets.ISecretStoreProvider
+Supprocom.Secrets.ISecretStoreProvider.OpenAsync(System.Uri! source, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Supprocom.Secrets.ISecretStore!>!
+Supprocom.Secrets.ISecretStoreProvider.Scheme.get -> string!
+Supprocom.Secrets.SecretFileComposition
+Supprocom.Secrets.SecretFileComposition.Overlay = 1 -> Supprocom.Secrets.SecretFileComposition
+Supprocom.Secrets.SecretFileComposition.Replace = 0 -> Supprocom.Secrets.SecretFileComposition
+Supprocom.Secrets.SecretFileImport
+Supprocom.Secrets.SecretFileImport.JsonWithCommentsOnce = 1 -> Supprocom.Secrets.SecretFileImport
+Supprocom.Secrets.SecretFileImport.None = 0 -> Supprocom.Secrets.SecretFileImport
+Supprocom.Secrets.SecretFileProtection
+Supprocom.Secrets.SecretFileProtection.InstallationBoundAesGcm = 1 -> Supprocom.Secrets.SecretFileProtection
+Supprocom.Secrets.SecretFileProtection.None = 0 -> Supprocom.Secrets.SecretFileProtection
+Supprocom.Secrets.SecretFileProtectionState
+Supprocom.Secrets.SecretFileProtectionState.Missing = 0 -> Supprocom.Secrets.SecretFileProtectionState
+Supprocom.Secrets.SecretFileProtectionState.Plaintext = 1 -> Supprocom.Secrets.SecretFileProtectionState
+Supprocom.Secrets.SecretFileProtectionState.Protected = 2 -> Supprocom.Secrets.SecretFileProtectionState
+Supprocom.Secrets.SecretFileRecovery
+Supprocom.Secrets.SecretFileRecovery.None = 0 -> Supprocom.Secrets.SecretFileRecovery
+Supprocom.Secrets.SecretFileRecovery.QuarantineAndRestoreTemplate = 1 -> Supprocom.Secrets.SecretFileRecovery
+Supprocom.Secrets.SecretStoreException
+Supprocom.Secrets.SecretStoreException.Failure.get -> Supprocom.Secrets.SecretStoreFailure
+Supprocom.Secrets.SecretStoreException.SecretStoreException(Supprocom.Secrets.SecretStoreFailure failure, string! message, System.Exception? innerException = null) -> void
+Supprocom.Secrets.SecretStoreFailure
+Supprocom.Secrets.SecretStoreFailure.AccessDenied = 1 -> Supprocom.Secrets.SecretStoreFailure
+Supprocom.Secrets.SecretStoreFailure.NotFound = 2 -> Supprocom.Secrets.SecretStoreFailure
+Supprocom.Secrets.SecretStoreFailure.Rejected = 6 -> Supprocom.Secrets.SecretStoreFailure
+Supprocom.Secrets.SecretStoreFailure.RequestFailed = 4 -> Supprocom.Secrets.SecretStoreFailure
+Supprocom.Secrets.SecretStoreFailure.SecretNotFound = 5 -> Supprocom.Secrets.SecretStoreFailure
+Supprocom.Secrets.SecretStoreFailure.SignInFailed = 0 -> Supprocom.Secrets.SecretStoreFailure
+Supprocom.Secrets.SecretStoreFailure.Unreachable = 3 -> Supprocom.Secrets.SecretStoreFailure
+Supprocom.Secrets.SupprocomSecretFileOptions
+Supprocom.Secrets.SupprocomSecretFileOptions.ActiveName.get -> string!
+Supprocom.Secrets.SupprocomSecretFileOptions.ActiveName.set -> void
+Supprocom.Secrets.SupprocomSecretFileOptions.DevelopmentComposition.get -> Supprocom.Secrets.SecretFileComposition
+Supprocom.Secrets.SupprocomSecretFileOptions.DevelopmentComposition.set -> void
+Supprocom.Secrets.SupprocomSecretFileOptions.DevelopmentName.get -> string?
+Supprocom.Secrets.SupprocomSecretFileOptions.DevelopmentName.set -> void
+Supprocom.Secrets.SupprocomSecretFileOptions.DevelopmentTemplateName.get -> string!
+Supprocom.Secrets.SupprocomSecretFileOptions.DevelopmentTemplateName.set -> void
+Supprocom.Secrets.SupprocomSecretFileOptions.Directory.get -> string?
+Supprocom.Secrets.SupprocomSecretFileOptions.Directory.set -> void
+Supprocom.Secrets.SupprocomSecretFileOptions.Import.get -> Supprocom.Secrets.SecretFileImport
+Supprocom.Secrets.SupprocomSecretFileOptions.Import.set -> void
+Supprocom.Secrets.SupprocomSecretFileOptions.InstallationKeyPath.get -> string?
+Supprocom.Secrets.SupprocomSecretFileOptions.InstallationKeyPath.set -> void
+Supprocom.Secrets.SupprocomSecretFileOptions.InstallationKeyStore.get -> Supprocom.Secrets.IInstallationKeyStore?
+Supprocom.Secrets.SupprocomSecretFileOptions.InstallationKeyStore.set -> void
+Supprocom.Secrets.SupprocomSecretFileOptions.LockTimeout.get -> System.TimeSpan
+Supprocom.Secrets.SupprocomSecretFileOptions.LockTimeout.set -> void
+Supprocom.Secrets.SupprocomSecretFileOptions.Optional.get -> bool
+Supprocom.Secrets.SupprocomSecretFileOptions.Optional.set -> void
+Supprocom.Secrets.SupprocomSecretFileOptions.Protection.get -> Supprocom.Secrets.SecretFileProtection?
+Supprocom.Secrets.SupprocomSecretFileOptions.Protection.set -> void
+Supprocom.Secrets.SupprocomSecretFileOptions.Recovery.get -> Supprocom.Secrets.SecretFileRecovery
+Supprocom.Secrets.SupprocomSecretFileOptions.Recovery.set -> void
+Supprocom.Secrets.SupprocomSecretFileOptions.TemplateName.get -> string!
+Supprocom.Secrets.SupprocomSecretFileOptions.TemplateName.set -> void
+Supprocom.Secrets.SupprocomSecretFileStore
+Supprocom.Secrets.SupprocomSecretFileStore.DeleteAsync(string! key, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Supprocom.Secrets.SupprocomSecretFileStore.GetStateAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Supprocom.Secrets.SecretFileProtectionState>!
+Supprocom.Secrets.SupprocomSecretFileStore.LoadAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyDictionary<string!, string!>!>!
+Supprocom.Secrets.SupprocomSecretFileStore.ReadDocumentAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<string!>!
+Supprocom.Secrets.SupprocomSecretFileStore.ReadKeptCopyAsync(string! fileName, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<string!>!
+Supprocom.Secrets.SupprocomSecretFileStore.ReplaceDocumentAsync(string! document, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Supprocom.Secrets.SupprocomSecretFileStore.SetAsync(string! key, string! value, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Supprocom.Secrets.SupprocomSecretFileStore.SupprocomSecretFileStore(Supprocom.Secrets.SupprocomSecretsOptions! options) -> void
+Supprocom.Secrets.SupprocomSecretFileStore.UnprotectAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Supprocom.Secrets.SupprocomSecretFileStore.UpdateDocumentAsync(System.Func<System.Collections.Generic.IReadOnlyList<Supprocom.Secrets.SupprocomSecretSetting!>!, System.Collections.Generic.IReadOnlyList<Supprocom.Secrets.SupprocomSecretSetting!>!>! update, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Supprocom.Secrets.SupprocomSecretSetting
+Supprocom.Secrets.SupprocomSecretSetting.<Clone>$() -> Supprocom.Secrets.SupprocomSecretSetting!
+Supprocom.Secrets.SupprocomSecretSetting.Deconstruct(out string! Key, out string! Value) -> void
+Supprocom.Secrets.SupprocomSecretSetting.Equals(Supprocom.Secrets.SupprocomSecretSetting? other) -> bool
+Supprocom.Secrets.SupprocomSecretSetting.Key.get -> string!
+Supprocom.Secrets.SupprocomSecretSetting.Key.init -> void
+Supprocom.Secrets.SupprocomSecretSetting.SupprocomSecretSetting(string! Key, string! Value) -> void
+Supprocom.Secrets.SupprocomSecretSetting.Value.get -> string!
+Supprocom.Secrets.SupprocomSecretSetting.Value.init -> void
+Supprocom.Secrets.SupprocomSecretsException
+Supprocom.Secrets.SupprocomSecretsException.Code.get -> string!
+Supprocom.Secrets.SupprocomSecretsException.SupprocomSecretsException(string! code, string! message) -> void
+Supprocom.Secrets.SupprocomSecretsException.SupprocomSecretsException(string! code, string! message, System.Exception! innerException) -> void
+Supprocom.Secrets.SupprocomSecretsNotice
+Supprocom.Secrets.SupprocomSecretsNotice.<Clone>$() -> Supprocom.Secrets.SupprocomSecretsNotice!
+Supprocom.Secrets.SupprocomSecretsNotice.Code.get -> string!
+Supprocom.Secrets.SupprocomSecretsNotice.Code.init -> void
+Supprocom.Secrets.SupprocomSecretsNotice.Deconstruct(out string! Code, out string! Message) -> void
+Supprocom.Secrets.SupprocomSecretsNotice.Equals(Supprocom.Secrets.SupprocomSecretsNotice? other) -> bool
+Supprocom.Secrets.SupprocomSecretsNotice.Keys.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Supprocom.Secrets.SupprocomSecretsNotice.Keys.init -> void
+Supprocom.Secrets.SupprocomSecretsNotice.Message.get -> string!
+Supprocom.Secrets.SupprocomSecretsNotice.Message.init -> void
+Supprocom.Secrets.SupprocomSecretsNotice.SupprocomSecretsNotice(string! Code, string! Message) -> void
+Supprocom.Secrets.SupprocomSecretsOptions
+Supprocom.Secrets.SupprocomSecretsOptions.AllowDisabledProviderSecrets.get -> bool
+Supprocom.Secrets.SupprocomSecretsOptions.AllowDisabledProviderSecrets.set -> void
+Supprocom.Secrets.SupprocomSecretsOptions.EnvironmentName.get -> string?
+Supprocom.Secrets.SupprocomSecretsOptions.EnvironmentName.set -> void
+Supprocom.Secrets.SupprocomSecretsOptions.File.get -> Supprocom.Secrets.SupprocomSecretFileOptions!
+Supprocom.Secrets.SupprocomSecretsOptions.FileOverridesProcessEnvironment.get -> bool
+Supprocom.Secrets.SupprocomSecretsOptions.FileOverridesProcessEnvironment.set -> void
+Supprocom.Secrets.SupprocomSecretsOptions.InstalledProvidersDirectory.get -> string?
+Supprocom.Secrets.SupprocomSecretsOptions.InstalledProvidersDirectory.set -> void
+Supprocom.Secrets.SupprocomSecretsOptions.Notices.get -> System.Collections.Generic.IReadOnlyList<Supprocom.Secrets.SupprocomSecretsNotice!>!
+Supprocom.Secrets.SupprocomSecretsOptions.OnNotice.get -> System.Action<Supprocom.Secrets.SupprocomSecretsNotice!>!
+Supprocom.Secrets.SupprocomSecretsOptions.OnNotice.set -> void
+Supprocom.Secrets.SupprocomSecretsOptions.ProviderLoadTimeout.get -> System.TimeSpan
+Supprocom.Secrets.SupprocomSecretsOptions.ProviderLoadTimeout.set -> void
+Supprocom.Secrets.SupprocomSecretsOptions.RemoveOverriddenLineOnSave.get -> bool
+Supprocom.Secrets.SupprocomSecretsOptions.RemoveOverriddenLineOnSave.set -> void
+Supprocom.Secrets.SupprocomSecretsOptions.SupprocomSecretsOptions() -> void
+override Supprocom.Secrets.SupprocomSecretSetting.Equals(object? obj) -> bool
+override Supprocom.Secrets.SupprocomSecretSetting.GetHashCode() -> int
+override Supprocom.Secrets.SupprocomSecretSetting.ToString() -> string!
+override Supprocom.Secrets.SupprocomSecretsNotice.Equals(object? obj) -> bool
+override Supprocom.Secrets.SupprocomSecretsNotice.GetHashCode() -> int
+override Supprocom.Secrets.SupprocomSecretsNotice.ToString() -> string!
+static Microsoft.Extensions.Configuration.SupprocomSecretsConfigurationExtensions.AddSupprocomSecrets(this Microsoft.Extensions.Configuration.IConfigurationBuilder! configuration, Supprocom.Secrets.SupprocomSecretsOptions? options = null) -> Microsoft.Extensions.Configuration.IConfigurationBuilder!
+static Microsoft.Extensions.Configuration.SupprocomSecretsConfigurationExtensions.AddSupprocomSecretsProvider(this Microsoft.Extensions.Configuration.IConfigurationBuilder! configuration, Supprocom.Secrets.ISecretStoreProvider! provider) -> Microsoft.Extensions.Configuration.IConfigurationBuilder!
+static Microsoft.Extensions.Configuration.SupprocomSecretsConfigurationExtensions.DeleteSecretAsync(this Microsoft.Extensions.Configuration.IConfiguration! configuration, string! key, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+static Microsoft.Extensions.Configuration.SupprocomSecretsConfigurationExtensions.SaveSecretAsync(this Microsoft.Extensions.Configuration.IConfiguration! configuration, string! key, string! value, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+static Supprocom.Secrets.SupprocomSecretSetting.operator !=(Supprocom.Secrets.SupprocomSecretSetting? left, Supprocom.Secrets.SupprocomSecretSetting? right) -> bool
+static Supprocom.Secrets.SupprocomSecretSetting.operator ==(Supprocom.Secrets.SupprocomSecretSetting? left, Supprocom.Secrets.SupprocomSecretSetting? right) -> bool
+static Supprocom.Secrets.SupprocomSecretsNotice.operator !=(Supprocom.Secrets.SupprocomSecretsNotice? left, Supprocom.Secrets.SupprocomSecretsNotice? right) -> bool
+static Supprocom.Secrets.SupprocomSecretsNotice.operator ==(Supprocom.Secrets.SupprocomSecretsNotice? left, Supprocom.Secrets.SupprocomSecretsNotice? right) -> bool

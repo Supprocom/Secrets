@@ -8,11 +8,7 @@ using Microsoft.Extensions.Configuration;
 
 namespace Supprocom.Secrets;
 
-public sealed class SupprocomSecretFileStore :
-    ISecretStore,
-    ISecretDocumentStore,
-    ISecretDocumentUpdater,
-    ISecretFileProtectionManager
+public sealed class SupprocomSecretFileStore : ISecretStore
 {
     private readonly SecretFileRuntime _runtime;
     private readonly SupprocomSecretsOptions _options;
@@ -23,21 +19,6 @@ public sealed class SupprocomSecretFileStore :
         _options = options;
         _runtime = new SecretFileRuntime(options);
     }
-
-    public SupprocomSecretFileStore(SupprocomSecretFileOptions options, string? environmentName = null)
-    {
-        ArgumentNullException.ThrowIfNull(options);
-        var root = new SupprocomSecretsOptions
-        {
-            EnvironmentName = environmentName
-        };
-        CopyFileOptions(options, root.File);
-        _options = root;
-        _runtime = new SecretFileRuntime(root);
-    }
-
-    /// <summary>What happened to the files so far, such as an import or a reset.</summary>
-    public IReadOnlyList<SupprocomSecretsNotice> Notices => _options.Notices;
 
     /// <summary>
     /// Reads a copy that was kept when a file was imported, upgraded or reset, such as <c>.pre-supprocom-import-…</c>.
@@ -94,32 +75,14 @@ public sealed class SupprocomSecretFileStore :
 
     public Task UnprotectAsync(CancellationToken cancellationToken = default) =>
         _runtime.UnprotectAsync(cancellationToken);
-
-    private static void CopyFileOptions(
-        SupprocomSecretFileOptions source,
-        SupprocomSecretFileOptions target)
-    {
-        target.Directory = source.Directory;
-        target.ActiveName = source.ActiveName;
-        target.DevelopmentName = source.DevelopmentName;
-        target.TemplateName = source.TemplateName;
-        target.DevelopmentTemplateName = source.DevelopmentTemplateName;
-        target.DevelopmentReplacementTemplateName = source.DevelopmentReplacementTemplateName;
-        target.Import = source.Import;
-        target.DevelopmentComposition = source.DevelopmentComposition;
-        target.Recovery = source.Recovery;
-        target.Protection = source.Protection;
-        target.Optional = source.Optional;
-        target.LockTimeout = source.LockTimeout;
-        target.LockRetryDelay = source.LockRetryDelay;
-        target.InstallationKeyPath = source.InstallationKeyPath;
-        target.InstallationKeyStore = source.InstallationKeyStore;
-    }
 }
 
 /// <summary>Reads and changes the files of one environment folder.</summary>
 internal sealed class SecretFileRuntime
 {
+    /// <summary>The template of <c>.env.development</c>, as the build targets of the package name it.</summary>
+    private const string DevelopmentReplacementTemplateName = ".env.development.template";
+
     internal static Func<CancellationToken, Task>? ImportPreservationBeforeInstallHook { get; set; }
 
     internal static Func<CancellationToken, Task>? UnprotectBeforeInstallHook { get; set; }
@@ -624,7 +587,7 @@ internal sealed class SecretFileRuntime
         if (!Protects(alreadyEncrypted: false))
             return;
 
-        string[] templates = [_fileOptions.TemplateName, _fileOptions.DevelopmentTemplateName, _fileOptions.DevelopmentReplacementTemplateName];
+        string[] templates = [_fileOptions.TemplateName, _fileOptions.DevelopmentTemplateName, DevelopmentReplacementTemplateName];
         // An encrypted value is longer than its plain text, so a copy under any other name isn't larger than the file.
         long largestCopy = LengthOfSettings();
         string[] readable =
@@ -972,7 +935,9 @@ internal sealed class SecretFileRuntime
             throw;
         }
 
-        FileLock held = await FileLock.EnterAsync(folder, name, mode, _fileOptions.LockTimeout, _fileOptions.LockRetryDelay, cancellationToken)
+        // UGG override: UGG7001
+        // Why: this is the pause between two tries, not a limit; the limit is LockTimeout, from the options.
+        FileLock held = await FileLock.EnterAsync(folder, name, mode, _fileOptions.LockTimeout, TimeSpan.FromMilliseconds(20), cancellationToken)
             .ConfigureAwait(false);
         return new HeldFiles(held, folder.Path == Disk.FolderOf(file) ? folder : SecretFolder.Open(Disk.FolderOf(file)));
     }
@@ -1592,7 +1557,7 @@ internal sealed class SecretFileRuntime
             return null;
 
         string overlayTemplate = Path.Combine(DirectoryPath, _fileOptions.DevelopmentTemplateName);
-        string replacementTemplate = Path.Combine(DirectoryPath, _fileOptions.DevelopmentReplacementTemplateName);
+        string replacementTemplate = Path.Combine(DirectoryPath, DevelopmentReplacementTemplateName);
         string overlayPath = Path.Combine(DirectoryPath, ".dev.env");
         string replacementPath = Path.Combine(DirectoryPath, ".env.development");
 
@@ -1609,7 +1574,7 @@ internal sealed class SecretFileRuntime
         {
             string name = _fileOptions.DevelopmentName;
             string template = name.Equals(".env.development", StringComparison.OrdinalIgnoreCase)
-                ? _fileOptions.DevelopmentReplacementTemplateName
+                ? DevelopmentReplacementTemplateName
                 : _fileOptions.DevelopmentTemplateName;
             return new DevelopmentSelection(name, template, _fileOptions.DevelopmentComposition);
         }
@@ -1617,7 +1582,7 @@ internal sealed class SecretFileRuntime
         if (hasReplacement)
             return new DevelopmentSelection(
                 ".env.development",
-                _fileOptions.DevelopmentReplacementTemplateName,
+                DevelopmentReplacementTemplateName,
                 SecretFileComposition.Replace);
         if (hasOverlay)
             return new DevelopmentSelection(
@@ -1638,9 +1603,6 @@ internal sealed class SecretFileRuntime
         ValidateFileName(_fileOptions.ActiveName, nameof(_fileOptions.ActiveName));
         ValidateFileName(_fileOptions.TemplateName, nameof(_fileOptions.TemplateName));
         ValidateFileName(_fileOptions.DevelopmentTemplateName, nameof(_fileOptions.DevelopmentTemplateName));
-        ValidateFileName(
-            _fileOptions.DevelopmentReplacementTemplateName,
-            nameof(_fileOptions.DevelopmentReplacementTemplateName));
         if (_fileOptions.DevelopmentName is not null)
             ValidateFileName(_fileOptions.DevelopmentName, nameof(_fileOptions.DevelopmentName));
         if (SecretFolder.HasFile(DirectoryPath))
