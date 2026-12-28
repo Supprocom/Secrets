@@ -2890,6 +2890,62 @@ public sealed class PromiseTests
     }
 
     [Test]
+    public void ReplaceDocumentReportsMissingKeyLocationWhenKeyFolderIsNotWritableAndKeyCannotBeRead()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Uses Unix file modes to simulate File.Exists succeeding when the key file cannot be read.");
+        if (Environment.IsPrivilegedProcess)
+            Assert.Ignore("Uses Unix file modes that don't stop root.");
+
+        Write("A=" + Secret + "\n");
+        Start();
+        string key = Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single();
+        string keyFolder = Path.GetDirectoryName(key)!;
+        var store = new SupprocomSecretFileStore(Options());
+
+        // Case 1: File.Exists succeeds (key folder has execute), key cannot be read, key folder is not writable -> KeyLocationUnavailable.
+        SetMode(key, UnixFileMode.None);
+        SetMode(keyFolder, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            SupprocomSecretsException exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.ReplaceDocumentAsync("A=2\n"))!;
+            Assert.That(exception.Code, Is.EqualTo("KeyLocationUnavailable"));
+        }
+        finally
+        {
+            SetMode(keyFolder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            SetMode(key, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+
+        // Case 2: key cannot be read, key folder IS writable -> InstallationKeyReadDenied.
+        SetMode(key, UnixFileMode.None);
+        try
+        {
+            SupprocomSecretsException exception = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.ReplaceDocumentAsync("A=2\n"))!;
+            Assert.That(exception.Code, Is.EqualTo("InstallationKeyReadDenied"));
+        }
+        finally
+        {
+            SetMode(key, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+
+        // Case 3: key IS readable, key folder is not writable -> succeeds and reuses the existing key.
+        SetMode(key, UnixFileMode.UserRead);
+        SetMode(keyFolder, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            Assert.DoesNotThrowAsync(() => store.ReplaceDocumentAsync("A=2\n"));
+        }
+        finally
+        {
+            SetMode(keyFolder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            SetMode(key, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+
+        Assert.That(Start()["A"], Is.EqualTo("2"));
+    }
+
+    [Test]
     public async Task NoSavingMethodResetsADamagedFile()
     {
         const string damaged = "Password=" + Secret + "\nthis is not a setting\n";
