@@ -45,8 +45,10 @@ namespace Supprocom.Secrets.Tests
         {
             var options = new SupprocomSecretsOptions { OnNotice = _ => { }, EnvironmentName = "Production" };
             options.File.Directory = app;
-            options.ProviderAdapters.Add(new FolderStore(values));
-            IConfigurationRoot configuration = new ConfigurationBuilder().AddSupprocomSecrets(options).Build();
+            IConfigurationRoot configuration = new ConfigurationBuilder()
+                .AddSupprocomSecretsProvider(new FolderStore(values))
+                .AddSupprocomSecrets(options)
+                .Build();
             // A limit, so that no process stays behind when the test ends without the file.
             var waited = Stopwatch.StartNew();
             while (!File.Exists(go) && waited.Elapsed < TimeSpan.FromMinutes(1))

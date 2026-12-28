@@ -54,11 +54,14 @@ public sealed class UpgradeTests
 
     private static Dictionary<string, string> Read(string directory)
     {
-        var configuration = new ConfigurationBuilder().AddSupprocomSecrets(options =>
+        var configuration = new ConfigurationBuilder().AddSupprocomSecrets(new()
         {
-            options.File.Directory = directory;
-            options.FileOverridesProcessEnvironment = true; // The files have a key named Path.
-            options.File.Protection = SecretFileProtection.InstallationBoundAesGcm;
+            File =
+            {
+                Directory = directory,
+                Protection = SecretFileProtection.InstallationBoundAesGcm
+            },
+            FileOverridesProcessEnvironment = true // The files have a key named Path.
         }).Build();
         return configuration.AsEnumerable().Where(item => item.Value is not null).ToDictionary(item => item.Key, item => item.Value!);
     }

@@ -771,15 +771,15 @@ public sealed class AzureKeyVaultTests
         }
     }
 
-    private static IConfiguration Start(Vault vault, Credential? credential, string directory, Action<SupprocomSecretsOptions>? configure = null) =>
-        new ConfigurationBuilder()
+    private static IConfiguration Start(Vault vault, Credential? credential, string directory, Action<SupprocomSecretsOptions>? configure = null)
+    {
+        var options = new SupprocomSecretsOptions { File = { Directory = directory } };
+        configure?.Invoke(options);
+        return new ConfigurationBuilder()
             .AddSupprocomSecretsProvider(Provider(vault, credential))
-            .AddSupprocomSecrets(options =>
-            {
-                options.File.Directory = directory;
-                configure?.Invoke(options);
-            })
+            .AddSupprocomSecrets(options)
             .Build();
+    }
 
     private static AzureKeyVaultProvider Provider(Vault vault, Credential? credential = null)
     {
