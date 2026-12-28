@@ -70,6 +70,7 @@ Supprocom.Secrets.SupprocomSecretFileOptions.Recovery.set -> void
 Supprocom.Secrets.SupprocomSecretFileOptions.TemplateName.get -> string!
 Supprocom.Secrets.SupprocomSecretFileOptions.TemplateName.set -> void
 Supprocom.Secrets.SupprocomSecretFileStore
+Supprocom.Secrets.SupprocomSecretFileStore.ChangeKeyAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Supprocom.Secrets.SupprocomSecretFileStore.DeleteAsync(string! key, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Supprocom.Secrets.SupprocomSecretFileStore.GetStateAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Supprocom.Secrets.SecretFileProtectionState>!
 Supprocom.Secrets.SupprocomSecretFileStore.LoadAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyDictionary<string!, string!>!>!

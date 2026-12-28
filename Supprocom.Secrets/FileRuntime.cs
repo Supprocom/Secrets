@@ -75,6 +75,9 @@ public sealed class SupprocomSecretFileStore : ISecretStore
 
     public Task UnprotectAsync(CancellationToken cancellationToken = default) =>
         _runtime.UnprotectAsync(cancellationToken);
+
+    public Task ChangeKeyAsync(CancellationToken cancellationToken = default) =>
+        _runtime.ChangeKeyAsync(cancellationToken);
 }
 
 /// <summary>Reads and changes the files of one environment folder.</summary>
@@ -86,6 +89,8 @@ internal sealed class SecretFileRuntime
     internal static Func<CancellationToken, Task>? ImportPreservationBeforeInstallHook { get; set; }
 
     internal static Func<CancellationToken, Task>? UnprotectBeforeInstallHook { get; set; }
+
+    internal static Action<string>? BeforeChangeKeyStepHook { get; set; }
 
     /// <summary>The adapters that were registered with the call that loaded a settings folder.</summary>
     private static readonly ConcurrentDictionary<string, IReadOnlyList<ISecretStoreProvider>> Registered =
@@ -130,6 +135,7 @@ internal sealed class SecretFileRuntime
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidatePaths();
+        InstallationKeys.ValidateOtherKeyVariable();
         DevelopmentSelection? development = SelectDevelopment();
 
         var names = new List<(string Name, string Template)>();
@@ -140,11 +146,16 @@ internal sealed class SecretFileRuntime
 
         string? source = null;
         bool anyFile = false;
+        bool anySaved = false;
+        bool anyProtected = false;
+        bool anySkippedReadOnly = false;
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach ((string name, string template) in names)
         {
-            OpenedFile file = await LoadFileAsync(name, template, recover: true, cancellationToken).ConfigureAwait(false);
+            (OpenedFile file, bool saved) = await LoadFileAsync(name, template, recover: true, cancellationToken).ConfigureAwait(false);
             anyFile |= file.Exists;
+            anySaved |= saved;
+            anyProtected |= file.IsProtected && file.Exists;
             if (file.Document.SourceDirective is { } directive)
             {
                 if (source is not null)
@@ -161,6 +172,20 @@ internal sealed class SecretFileRuntime
                 values[key] = value;
         }
 
+        if (anyFile && _keys.HasConfiguredPrimaryKey && Protects(anyProtected))
+        {
+            (bool rotatedOnStart, bool skippedReadOnly) = await ReencryptForConfiguredKeyOnStartAsync(cancellationToken).ConfigureAwait(false);
+            anySaved |= rotatedOnStart;
+            anySkippedReadOnly |= skippedReadOnly;
+        }
+
+        if (InstallationKeys.HasOtherKeyVariable && anyFile && !anySaved && !anySkippedReadOnly && anyProtected)
+        {
+            _options.Notify(new SupprocomSecretsNotice(
+                "OtherKeyNotNeeded",
+                "No file needs the key in SUPPROCOM_SECRETS_OTHER_KEY. If you're about to swap the two variables, leave it. Otherwise it can go once every instance has the key in SUPPROCOM_SECRETS_KEY."));
+        }
+
         return new FileLoadResult(values, source, anyFile);
     }
 
@@ -168,7 +193,7 @@ internal sealed class SecretFileRuntime
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidatePaths();
-        OpenedFile file = await LoadFileAsync(_fileOptions.ActiveName, _fileOptions.TemplateName, recover: false, cancellationToken)
+        (OpenedFile file, _) = await LoadFileAsync(_fileOptions.ActiveName, _fileOptions.TemplateName, recover: false, cancellationToken)
             .ConfigureAwait(false);
         return file.Document.RawText;
     }
@@ -263,7 +288,7 @@ internal sealed class SecretFileRuntime
         }
 
         string text = SecretFileProtectionCodec.IsEnvelope(content)
-            ? await OpenOldTextAsync(content, cancellationToken).ConfigureAwait(false)
+            ? await OpenOldTextAsync(content, ActivePath, cancellationToken).ConfigureAwait(false)
             : (await OpenAsync(content, ActivePath, cancellationToken).ConfigureAwait(false)).Document.RawText;
         await InstallAsync(
                 held.Folder,
@@ -278,13 +303,630 @@ internal sealed class SecretFileRuntime
         WarnIfSavedWithoutLock(held, ActivePath);
     }
 
-    /// <summary>The settings of a file from 0.1.x, or its exact text when it isn't a .env, such as JSON.</summary>
-    private async Task<string> OpenOldTextAsync(byte[] content, CancellationToken cancellationToken)
+    public async Task ChangeKeyAsync(CancellationToken cancellationToken)
     {
-        string text = await _keys.OpenOldFileAsync(content, ActivePath, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidatePaths();
+        InstallationKeys.ValidateOtherKeyVariable();
+        if (!SecretFolder.HasFile(ActivePath))
+            throw new SupprocomSecretsException("EnvFileMissing", $"There is no '{ActivePath}'.");
+
+        using HeldFiles held = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        byte[] activeContent;
+        FilePermissionSnapshot activeRights;
+        using (SecretFile? activeFile = OpenToRead(held.Folder, held.Name, "EnvFileReadFailed"))
+        {
+            if (activeFile is null)
+                throw new SupprocomSecretsException("EnvFileMissing", $"There is no '{ActivePath}'.");
+            (activeContent, activeRights) = await ReadWithRightsAsync(activeFile, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
+        }
+
+        bool isProtected = Protects(KeyIdOf(activeContent) is not null || SecretFileProtectionCodec.IsEnvelope(activeContent));
+        if (!isProtected)
+            return;
+
+        if (_fileOptions.InstallationKeyStore is not null)
+        {
+            throw new SupprocomSecretsException(
+                "KeyManagedByApp",
+                "This app keeps its key in a key store of its own, so the app has to change it there.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(InstallationKeys.Variable)))
+        {
+            throw new SupprocomSecretsException(
+                "KeyComesFromVariable",
+                "The key comes from SUPPROCOM_SECRETS_KEY, which the app can't change. Set SUPPROCOM_SECRETS_OTHER_KEY to the new key and restart. Then swap the two variables and restart again.");
+        }
+
+        var keysById = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        var documents = new List<RotationDocument>();
+        var copies = new List<RotationCopy>();
+        var unopenedCopies = new List<string>();
+        byte[]? newKey = null;
         try
         {
-            return SecretDocumentEditor.Modernize(text, ActivePath, legacy: true);
+            string? currentOldId = null;
+            string? firstCommentId = null;
+
+            string activeText = await OpenDocumentTextForRotationAsync(activeContent, ActivePath, cancellationToken).ConfigureAwait(false);
+            (currentOldId, firstCommentId) = await CollectAndVerifyRotationKeysAsync(
+                activeText, ActivePath, keysById, currentOldId, firstCommentId, cancellationToken).ConfigureAwait(false);
+            documents.Add(new RotationDocument(_fileOptions.ActiveName, ActivePath, activeText, activeRights, IsActive: true));
+
+            foreach (string devName in ExistingDevelopmentFileNames(held.Settings))
+            {
+                string devPath = Path.Combine(DirectoryPath, devName);
+                (SecretFolder devFolder, string targetName) = Locate(devPath);
+                using (devFolder)
+                {
+                    if (devFolder.Path == held.Folder.Path && targetName == held.Name)
+                        continue;
+                    byte[] devBytes;
+                    FilePermissionSnapshot devRights;
+                    using (SecretFile? devFile = OpenToRead(devFolder, targetName, "EnvFileReadFailed"))
+                    {
+                        if (devFile is null)
+                            continue;
+                        (devBytes, devRights) = await ReadWithRightsAsync(devFile, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
+                    }
+
+                    if (devBytes.Length == 0)
+                        continue;
+                    string devText = await OpenDocumentTextForRotationAsync(devBytes, devPath, cancellationToken).ConfigureAwait(false);
+                    (currentOldId, firstCommentId) = await CollectAndVerifyRotationKeysAsync(
+                        devText, devPath, keysById, currentOldId, firstCommentId, cancellationToken).ConfigureAwait(false);
+                    documents.Add(new RotationDocument(devName, devPath, devText, devRights, IsActive: false));
+                }
+            }
+
+            foreach (string copyName in KeptCopies(held.Settings))
+            {
+                if (held.Settings.LinkTarget(copyName) is not null)
+                    continue;
+                string copyPath = Path.Combine(DirectoryPath, copyName);
+                byte[] copyBytes;
+                FilePermissionSnapshot copyRights;
+                using (SecretFile? copyFile = OpenToRead(held.Settings, copyName, "KeptCopyReadFailed"))
+                {
+                    if (copyFile is null)
+                        continue;
+                    (copyBytes, copyRights) = await ReadWithRightsAsync(copyFile, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
+                }
+
+                if (copyBytes.Length == 0)
+                    continue;
+                if (SecretFileProtectionCodec.IsEnvelope(copyBytes))
+                {
+                    string plainText;
+                    try
+                    {
+                        plainText = await _keys.OpenOldFileAsync(copyBytes, copyPath, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (SupprocomSecretsException)
+                    {
+                        unopenedCopies.Add(copyPath);
+                        continue;
+                    }
+
+                    copies.Add(new RotationCopy(copyName, copyPath, Encoding.UTF8.GetBytes(plainText), copyRights, WasPlain: false));
+                }
+                else if (Utf8.IsValid(copyBytes))
+                {
+                    copies.Add(new RotationCopy(copyName, copyPath, copyBytes, copyRights, WasPlain: true));
+                }
+                else
+                {
+                    unopenedCopies.Add(copyPath);
+                }
+            }
+
+            string? effectiveOldId = currentOldId ?? firstCommentId;
+            byte[]? effectiveOldKey = effectiveOldId is not null ? keysById.GetValueOrDefault(effectiveOldId) : null;
+            (byte[] createdKey, string newPath, string? oldPath) = await _keys
+                .CreateRotatedKeyAsync(effectiveOldId, effectiveOldKey, BeforeChangeKeyStepHook, cancellationToken)
+                .ConfigureAwait(false);
+            newKey = createdKey;
+
+            foreach (RotationDocument doc in documents)
+            {
+                string updatedText = InstallationKeys.ReencryptDocumentText(doc.Text, doc.Path, keysById, createdKey, encryptPlainValues: true);
+                BeforeChangeKeyStepHook?.Invoke($"write-file:{doc.FileName}");
+                byte[] updatedBytes = Encoding.UTF8.GetBytes(updatedText);
+                if (doc.IsActive)
+                {
+                    await InstallAsync(held.Folder, held.Name, updatedBytes, doc.Rights, keep: null, beforeInstall: null, "EnvFileWriteFailed", cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    (SecretFolder devFolder, string targetName) = Locate(doc.Path);
+                    using (devFolder)
+                    {
+                        await InstallAsync(devFolder, targetName, updatedBytes, doc.Rights, keep: null, beforeInstall: null, "EnvFileWriteFailed", cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                }
+            }
+
+            foreach (RotationCopy copy in copies)
+            {
+                if (copy.WasPlain)
+                    copy.Rights.CloseToOthers();
+                BeforeChangeKeyStepHook?.Invoke($"write-file:{copy.FileName}");
+                byte[] encrypted = SecretFileProtectionCodec.Encrypt(copy.PlainBytes, createdKey);
+                await InstallAsync(held.Settings, copy.FileName, encrypted, copy.Rights, keep: null, beforeInstall: null, "EnvFileWriteFailed", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            foreach (RotationDocument doc in documents)
+                await VerifyRotatedDocumentAsync(held, doc, createdKey, cancellationToken).ConfigureAwait(false);
+            foreach (RotationCopy copy in copies)
+                await VerifyRotatedCopyAsync(held.Settings, copy, createdKey, cancellationToken).ConfigureAwait(false);
+
+            WarnIfSavedWithoutLock(held, ActivePath);
+
+            string message = oldPath is not null
+                ? $"The key is now '{newPath}'. The old one, '{oldPath}', still opens old copies of the settings, so keep it as long as a backup needs it. If it has leaked, change the passwords too."
+                : $"The key is now '{newPath}'. If an old key has leaked, change the passwords too.";
+            if (unopenedCopies.Count != 0)
+                message += " " + string.Join(" ", unopenedCopies.Select(copy => $"'{copy}' couldn't be opened and is unchanged."));
+            _options.Notify(new SupprocomSecretsNotice("KeyChanged", message));
+        }
+        finally
+        {
+            if (newKey is not null)
+                CryptographicOperations.ZeroMemory(newKey);
+            foreach (byte[] key in keysById.Values)
+                CryptographicOperations.ZeroMemory(key);
+            foreach (RotationCopy copy in copies)
+                CryptographicOperations.ZeroMemory(copy.PlainBytes);
+        }
+    }
+
+    private async Task<string> OpenDocumentTextForRotationAsync(byte[] content, string path, CancellationToken cancellationToken)
+    {
+        if (SecretFileProtectionCodec.IsEnvelope(content))
+            return await OpenOldTextAsync(content, path, cancellationToken).ConfigureAwait(false);
+
+        string text = DecodeText(content, path, "InvalidDocumentEncoding");
+        ParsedSecretDocument parsed = SecretDocumentParser.Parse(text, path);
+        ValidateDocumentSemantics(parsed);
+        return text;
+    }
+
+    private async Task<(string? CurrentOldId, string? FirstCommentId)> CollectAndVerifyRotationKeysAsync(
+        string text,
+        string path,
+        Dictionary<string, byte[]> keysById,
+        string? currentOldId,
+        string? firstCommentId,
+        CancellationToken cancellationToken)
+    {
+        ParsedSecretDocument parsed = SecretDocumentParser.Parse(text, path);
+        foreach ((string name, string value) in parsed.Values)
+        {
+            if (!EnvValueCipher.IsEncrypted(value))
+                continue;
+            string id = EnvValueCipher.KeyIdOf(name, value);
+            currentOldId ??= id;
+            if (!keysById.TryGetValue(id, out byte[]? key))
+            {
+                key = await _keys.ReadAsync(id, cancellationToken).ConfigureAwait(false);
+                keysById[id] = key;
+            }
+
+            _ = EnvValueCipher.Decrypt(name, value, key);
+        }
+
+        foreach ((string name, EnvValue value) in parsed.Comments)
+        {
+            if (!EnvValueCipher.IsEncrypted(value.Text))
+                continue;
+            string id;
+            try
+            {
+                id = EnvValueCipher.KeyIdOf(name, value.Text);
+            }
+            catch (SupprocomSecretsException exception) when (exception.Code == "ValueAuthenticationFailed")
+            {
+                continue;
+            }
+
+            if (!keysById.ContainsKey(id))
+            {
+                // UGG override: UGG3106
+                // Why: a switched-off value whose key isn't on this machine stays as it is.
+                try
+                {
+                    keysById[id] = await _keys.ReadAsync(id, cancellationToken).ConfigureAwait(false);
+                }
+                catch (SupprocomSecretsException exception) when (IsKeyNotHere(exception))
+                {
+                    continue;
+                }
+            }
+
+            firstCommentId ??= id;
+        }
+
+        return (currentOldId, firstCommentId);
+    }
+
+    private static async Task VerifyRotatedDocumentAsync(
+        HeldFiles held, RotationDocument doc, byte[] newKey, CancellationToken cancellationToken)
+    {
+        byte[] verifyBytes;
+        try
+        {
+            if (doc.IsActive)
+            {
+                using SecretFile? file = OpenToRead(held.Folder, held.Name, "EnvFileWriteFailed")
+                    ?? throw new SupprocomSecretsException("EnvFileWriteFailed", $"'{doc.Path}' couldn't be verified after changing the key.");
+                verifyBytes = await file.ReadAllAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                (SecretFolder devFolder, string targetName) = Locate(doc.Path);
+                using (devFolder)
+                {
+                    using SecretFile? file = OpenToRead(devFolder, targetName, "EnvFileWriteFailed")
+                        ?? throw new SupprocomSecretsException("EnvFileWriteFailed", $"'{doc.Path}' couldn't be verified after changing the key.");
+                    verifyBytes = await file.ReadAllAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SupprocomSecretsException("EnvFileWriteFailed", $"'{doc.Path}' couldn't be verified after changing the key ({exception.GetType().Name}).", exception);
+        }
+
+        try
+        {
+            string verifyText = DecodeText(verifyBytes, doc.Path, "EnvFileWriteFailed");
+            ParsedSecretDocument verified = SecretDocumentParser.Parse(verifyText, doc.Path);
+            foreach ((string name, string value) in verified.Values)
+            {
+                if (value.Length == 0)
+                    continue;
+                if (!EnvValueCipher.IsEncrypted(value))
+                    throw new SupprocomSecretsException("EnvFileWriteFailed", $"'{doc.Path}' still holds a plain value for '{name}' after changing the key.");
+                _ = EnvValueCipher.Decrypt(name, value, newKey);
+            }
+        }
+        catch (SupprocomSecretsException exception) when (exception.Code != "EnvFileWriteFailed")
+        {
+            throw new SupprocomSecretsException("EnvFileWriteFailed", $"'{doc.Path}' couldn't be verified with the new key ({exception.Code}).", exception);
+        }
+    }
+
+    private static async Task VerifyRotatedCopyAsync(
+        SecretFolder settings, RotationCopy copy, byte[] newKey, CancellationToken cancellationToken)
+    {
+        byte[] verifyBytes;
+        try
+        {
+            using SecretFile? file = OpenToRead(settings, copy.FileName, "EnvFileWriteFailed")
+                ?? throw new SupprocomSecretsException("EnvFileWriteFailed", $"'{copy.Path}' couldn't be verified after changing the key.");
+            verifyBytes = await file.ReadAllAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SupprocomSecretsException("EnvFileWriteFailed", $"'{copy.Path}' couldn't be verified after changing the key ({exception.GetType().Name}).", exception);
+        }
+
+        try
+        {
+            _ = SecretFileProtectionCodec.Decrypt(verifyBytes, newKey, copy.Path);
+        }
+        catch (SupprocomSecretsException exception)
+        {
+            throw new SupprocomSecretsException("EnvFileWriteFailed", $"'{copy.Path}' couldn't be verified with the new key ({exception.Code}).", exception);
+        }
+    }
+
+    private List<string> ExistingDevelopmentFileNames(SecretFolder settings)
+    {
+        if (!settings.Exists)
+            return [];
+        if (_fileOptions.DevelopmentName is { } devName && !devName.Equals(_fileOptions.ActiveName, StringComparison.Ordinal))
+            return settings.Has(devName) ? [devName] : [];
+        return
+        [
+            .. new[] { ".dev.env", ".env.development" }
+                .Where(name => !name.Equals(_fileOptions.ActiveName, StringComparison.Ordinal) && settings.Has(name))
+        ];
+    }
+
+    private async Task<(bool Rotated, bool SkippedReadOnly)> ReencryptForConfiguredKeyOnStartAsync(CancellationToken cancellationToken)
+    {
+        if (!Directory.Exists(DirectoryPath))
+            return (false, false);
+
+        byte[]? primaryKey = await _keys.ReadConfiguredPrimaryKeyAsync(cancellationToken).ConfigureAwait(false);
+        if (primaryKey is null)
+            return (false, false);
+
+        var keysById = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        bool rotated = false;
+        bool skippedReadOnly = false;
+        bool warnedReadOnly = false;
+        try
+        {
+            string primaryId = EnvValueCipher.KeyId(primaryKey);
+            using HeldFiles held = await EnterAsync(cancellationToken).ConfigureAwait(false);
+
+            var targets = new List<(string Path, bool IsActive)>();
+            if (held.Settings.Has(_fileOptions.ActiveName))
+                targets.Add((ActivePath, true));
+            foreach (string devName in ExistingDevelopmentFileNames(held.Settings))
+                targets.Add((Path.Combine(DirectoryPath, devName), false));
+
+            foreach ((string targetPath, bool isActive) in targets)
+            {
+                (bool fileRotated, bool fileSkipped) = await ReencryptFileOnStartAsync(
+                    held, targetPath, isActive, primaryKey, primaryId, keysById, cancellationToken).ConfigureAwait(false);
+                rotated |= fileRotated;
+                if (fileSkipped)
+                {
+                    skippedReadOnly = true;
+                    NotifyReadOnlyOnce(targetPath);
+                }
+            }
+
+            foreach (string copyName in KeptCopies(held.Settings))
+            {
+                if (held.Settings.LinkTarget(copyName) is not null)
+                    continue;
+                string copyPath = Path.Combine(DirectoryPath, copyName);
+                byte[] copyBytes;
+                FilePermissionSnapshot copyRights;
+                try
+                {
+                    using SecretFile? copyFile = OpenToRead(held.Settings, copyName, "KeptCopyReadFailed");
+                    if (copyFile is null)
+                        continue;
+                    (copyBytes, copyRights) = await ReadWithRightsAsync(copyFile, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
+                }
+                catch (SupprocomSecretsException exception) when (exception.Code is "KeptCopyReadDenied" or "KeptCopyReadFailed")
+                {
+                    continue;
+                }
+
+                if (copyBytes.Length == 0 || !SecretFileProtectionCodec.IsEnvelope(copyBytes))
+                    continue;
+                string? plainText = await TryOpenWithOtherKeyAsync(copyBytes, primaryKey, copyPath, cancellationToken).ConfigureAwait(false);
+                if (plainText is null)
+                    continue;
+
+                if (!held.Settings.CanCreateFile())
+                {
+                    skippedReadOnly = true;
+                    NotifyReadOnlyOnce(copyPath);
+                    continue;
+                }
+
+                byte[] plainBytes = Encoding.UTF8.GetBytes(plainText);
+                try
+                {
+                    byte[] encrypted = SecretFileProtectionCodec.Encrypt(plainBytes, primaryKey);
+                    await InstallAsync(held.Settings, copyName, encrypted, copyRights, keep: null, beforeInstall: null, "EnvFileWriteFailed", cancellationToken)
+                        .ConfigureAwait(false);
+                    rotated = true;
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(plainBytes);
+                }
+            }
+
+            if (rotated)
+                WarnIfSavedWithoutLock(held, ActivePath);
+            return (rotated, skippedReadOnly);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(primaryKey);
+            foreach (byte[] key in keysById.Values)
+                CryptographicOperations.ZeroMemory(key);
+        }
+
+        void NotifyReadOnlyOnce(string path)
+        {
+            if (warnedReadOnly)
+                return;
+            warnedReadOnly = true;
+            _options.Notify(new SupprocomSecretsNotice(
+                "FolderNotWritable", $"'{path}' and the copies beside it weren't updated, because this account can't write to their folder."));
+        }
+    }
+
+    private async Task<(bool Rotated, bool SkippedReadOnly)> ReencryptFileOnStartAsync(
+        HeldFiles held,
+        string targetPath,
+        bool isActive,
+        byte[] primaryKey,
+        string primaryId,
+        Dictionary<string, byte[]> keysById,
+        CancellationToken cancellationToken)
+    {
+        SecretFolder folder;
+        string name;
+        bool disposeFolder = false;
+        if (isActive)
+        {
+            folder = held.Folder;
+            name = held.Name;
+        }
+        else
+        {
+            try
+            {
+                (folder, name) = Locate(targetPath);
+            }
+            catch (SupprocomSecretsException exception) when (exception.Code is "LinkOfAnotherAccount" or "EnvFileReadDenied" or "EnvFileReadFailed" or "EnvFileIsFolder")
+            {
+                return (false, false);
+            }
+
+            disposeFolder = true;
+            if (folder.Path == held.Folder.Path && name == held.Name)
+            {
+                folder.Dispose();
+                return (false, false);
+            }
+        }
+
+        try
+        {
+            byte[] content;
+            FilePermissionSnapshot rights;
+            try
+            {
+                using SecretFile? file = OpenToRead(folder, name, "EnvFileReadFailed");
+                if (file is null)
+                    return (false, false);
+                (content, rights) = await ReadWithRightsAsync(file, "EnvFileReadFailed", cancellationToken).ConfigureAwait(false);
+            }
+            catch (SupprocomSecretsException exception) when (!isActive && exception.Code is "EnvFileReadDenied" or "EnvFileReadFailed")
+            {
+                return (false, false);
+            }
+
+            if (content.Length == 0)
+                return (false, false);
+
+            if (SecretFileProtectionCodec.IsEnvelope(content))
+            {
+                string? plainText = await TryOpenWithOtherKeyAsync(content, primaryKey, targetPath, cancellationToken).ConfigureAwait(false);
+                if (plainText is null)
+                    return (false, false);
+                if (!folder.CanCreateFile())
+                    return (false, true);
+                byte[] plainBytes = Encoding.UTF8.GetBytes(plainText);
+                try
+                {
+                    byte[] encrypted = SecretFileProtectionCodec.Encrypt(plainBytes, primaryKey);
+                    await InstallAsync(folder, name, encrypted, rights, keep: null, beforeInstall: null, "EnvFileWriteFailed", cancellationToken)
+                        .ConfigureAwait(false);
+                    return (true, false);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(plainBytes);
+                }
+            }
+
+            if (content.AsSpan().IndexOf("encrypted:v1:"u8) < 0 || !Utf8.IsValid(content))
+                return (false, false);
+
+            string text = DecodeText(content, targetPath, "InvalidDocumentEncoding");
+            ParsedSecretDocument parsed;
+            try
+            {
+                parsed = SecretDocumentParser.Parse(text, targetPath);
+            }
+            catch (SupprocomSecretsException) when (!isActive)
+            {
+                return (false, false);
+            }
+
+            bool foundKeyToConvert = false;
+            foreach ((string keyName, string value) in parsed.Values)
+            {
+                if (!EnvValueCipher.IsEncrypted(value))
+                    continue;
+                string id = EnvValueCipher.KeyIdOf(keyName, value);
+                if (id == primaryId)
+                    continue;
+                if (await TryEnsureKeyLoadedAsync(id, keysById, cancellationToken).ConfigureAwait(false))
+                    foundKeyToConvert = true;
+            }
+
+            foreach ((string keyName, EnvValue value) in parsed.Comments)
+            {
+                if (!EnvValueCipher.IsEncrypted(value.Text))
+                    continue;
+                string id;
+                try
+                {
+                    id = EnvValueCipher.KeyIdOf(keyName, value.Text);
+                }
+                catch (SupprocomSecretsException exception) when (exception.Code == "ValueAuthenticationFailed")
+                {
+                    continue;
+                }
+
+                if (id == primaryId)
+                    continue;
+                if (await TryEnsureKeyLoadedAsync(id, keysById, cancellationToken).ConfigureAwait(false))
+                    foundKeyToConvert = true;
+            }
+
+            if (!foundKeyToConvert)
+                return (false, false);
+
+            string updatedText = InstallationKeys.ReencryptDocumentText(text, targetPath, keysById, primaryKey, encryptPlainValues: false);
+            if (updatedText == text)
+                return (false, false);
+            if (!folder.CanCreateFile())
+                return (false, true);
+
+            await InstallAsync(folder, name, Encoding.UTF8.GetBytes(updatedText), rights, keep: null, beforeInstall: null, "EnvFileWriteFailed", cancellationToken)
+                .ConfigureAwait(false);
+            return (true, false);
+        }
+        finally
+        {
+            if (disposeFolder)
+                folder.Dispose();
+        }
+    }
+
+    private async Task<bool> TryEnsureKeyLoadedAsync(string id, Dictionary<string, byte[]> keysById, CancellationToken cancellationToken)
+    {
+        if (keysById.ContainsKey(id))
+            return true;
+        try
+        {
+            keysById[id] = await _keys.ReadAsync(id, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (SupprocomSecretsException exception) when (IsKeyNotHere(exception))
+        {
+            return false;
+        }
+    }
+
+    private async Task<string?> TryOpenWithOtherKeyAsync(byte[] content, byte[] primaryKey, string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            _ = SecretFileProtectionCodec.Decrypt(content, primaryKey, path);
+            return null;
+        }
+        catch (SupprocomSecretsException)
+        {
+            // Try any other available key.
+        }
+
+        try
+        {
+            return await _keys.OpenOldFileAsync(content, path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SupprocomSecretsException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The settings of a file from 0.1.x, or its exact text when it isn't a .env, such as JSON.</summary>
+    private async Task<string> OpenOldTextAsync(byte[] content, string path, CancellationToken cancellationToken)
+    {
+        string text = await _keys.OpenOldFileAsync(content, path, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return SecretDocumentEditor.Modernize(text, path, legacy: true);
         }
         catch (SupprocomSecretsException)
         {
@@ -511,12 +1153,13 @@ internal sealed class SecretFileRuntime
         }
     }
 
-    private async Task<OpenedFile> LoadFileAsync(string name, string templateName, bool recover, CancellationToken cancellationToken)
+    private async Task<(OpenedFile File, bool Saved)> LoadFileAsync(string name, string templateName, bool recover, CancellationToken cancellationToken)
     {
         string path = Path.Combine(DirectoryPath, name);
         using HeldFiles held = await EnterAsync(cancellationToken, path).ConfigureAwait(false);
         OpenedFile file = await OpenOrTemplateAsync(held.Folder, held.Name, held.Settings, path, templateName, recover, cancellationToken)
             .ConfigureAwait(false);
+        bool saved = false;
         if (file.NeedsSaving || (file.IsProtected && file.Exists && (_keys.MustRetireOldKey || HasPlainKeptCopy(held.Settings))))
         {
             // Asked first, so that a folder that can't be written doesn't get a new key on every start.
@@ -536,6 +1179,7 @@ internal sealed class SecretFileRuntime
             else
             {
                 await SaveOnLoadAsync(held, path, file, cancellationToken).ConfigureAwait(false);
+                saved = true;
                 WarnIfSavedWithoutLock(held, path);
             }
         }
@@ -549,7 +1193,7 @@ internal sealed class SecretFileRuntime
         if (file.Exists)
             WarnIfEveryoneCanRead(path, HoldsPlainValue);
         CheckKeptCopies(held.Settings, file.IsProtected);
-        return file;
+        return (file, saved);
     }
 
     private void WarnIfSavedWithoutLock(HeldFiles held, string path)
@@ -1096,14 +1740,31 @@ internal sealed class SecretFileRuntime
             .Count(value => value.Length != 0 && !EnvValueCipher.IsEncrypted(value));
         bool encrypted = legacy || keyId is not null;
         bool protect = Protects(encrypted);
-        bool everyValueIsRight = protect ? plainValues == 0 : keyId is null;
+        bool wrongPrimaryKey = false;
+        if (!legacy && protect && keyId is not null && _keys.HasConfiguredPrimaryKey)
+        {
+            byte[]? primaryKey = await _keys.ReadConfiguredPrimaryKeyAsync(cancellationToken).ConfigureAwait(false);
+            if (primaryKey is not null)
+            {
+                try
+                {
+                    wrongPrimaryKey = keyId != EnvValueCipher.KeyId(primaryKey);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(primaryKey);
+                }
+            }
+        }
+
+        bool everyValueIsRight = protect ? plainValues == 0 && !wrongPrimaryKey : keyId is null;
         return new OpenedFile(document, protect, true, keep is not null || modern != text || !everyValueIsRight)
         {
             SealedValues = sealedValues,
             KeyId = keyId,
             Keep = keep,
             WasPlain = !encrypted && keep is null && plainValues != 0,
-            CanStayAsItIs = legacy || (keep is null && (!protect || everyValueIsRight))
+            CanStayAsItIs = legacy || (keep is null && (!protect || plainValues == 0))
         };
     }
 
@@ -1121,7 +1782,7 @@ internal sealed class SecretFileRuntime
                 id = EnvValueCipher.KeyIdOf(name, value.Text);
                 return await _keys.ReadAsync(id, cancellationToken).ConfigureAwait(false);
             }
-            catch (SupprocomSecretsException exception) when (IsNotHere(exception))
+            catch (SupprocomSecretsException exception) when (IsKeyNotHere(exception))
             {
                 // Another account's value stays as it is.
             }
@@ -1137,12 +1798,12 @@ internal sealed class SecretFileRuntime
         }
 
         return null;
-
-        // A key store that fails says why in an inner exception; one that only has no such key has no cause to name.
-        static bool IsNotHere(SupprocomSecretsException exception) =>
-            exception.Code == "InstallationKeyUnavailable" &&
-            exception.InnerException is null or SupprocomSecretsException { InnerException: null };
     }
+
+    // A key store that fails says why in an inner exception; one that only has no such key has no cause to name.
+    private static bool IsKeyNotHere(SupprocomSecretsException exception) =>
+        exception.Code == "InstallationKeyUnavailable" &&
+        exception.InnerException is null or SupprocomSecretsException { InnerException: null };
 
     /// <summary>Encrypts what has to be encrypted and swaps the new file in. Unchanged values keep their encrypted text.</summary>
     private async Task SaveAsync(
@@ -1687,6 +2348,20 @@ internal sealed class SecretFileRuntime
         string Name,
         string TemplateName,
         SecretFileComposition Composition);
+
+    private sealed record RotationDocument(
+        string FileName,
+        string Path,
+        string Text,
+        FilePermissionSnapshot Rights,
+        bool IsActive);
+
+    private sealed record RotationCopy(
+        string FileName,
+        string Path,
+        byte[] PlainBytes,
+        FilePermissionSnapshot Rights,
+        bool WasPlain);
 
     /// <summary>The bytes of a file that is about to be replaced and must stay recoverable.</summary>
     /// <param name="Content">Its bytes. They are encrypted when the file is protected.</param>
