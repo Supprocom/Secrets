@@ -107,11 +107,14 @@ public sealed class WindowsKeyTests
     {
         Directory.CreateDirectory(directory);
         File.WriteAllText(Path.Combine(directory, ".env"), "Password=made-up\n");
-        new ConfigurationBuilder().AddSupprocomSecrets(options =>
+        new ConfigurationBuilder().AddSupprocomSecrets(new()
         {
-            options.File.Directory = directory;
-            options.File.InstallationKeyPath = keyPath;
-            options.File.Protection = SecretFileProtection.InstallationBoundAesGcm;
+            File =
+            {
+                Directory = directory,
+                InstallationKeyPath = keyPath,
+                Protection = SecretFileProtection.InstallationBoundAesGcm
+            }
         }).Build();
     }
 
