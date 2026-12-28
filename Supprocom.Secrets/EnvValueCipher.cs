@@ -26,9 +26,15 @@ internal static class EnvValueCipher
 
     public static bool IsEncrypted(string value) => value.StartsWith(Prefix, StringComparison.Ordinal);
 
+    /// <summary>The ID of the key that opens a value, or null when the text isn't a valid encrypted value.</summary>
+    public static string? TryKeyIdOf(string value) =>
+        IsEncrypted(value) && value[Prefix.Length..].Split(':') is [{ Length: KeyIdLength } id, _] && id.All(char.IsAsciiHexDigitLower)
+            ? id
+            : null;
+
     /// <summary>The ID of the key that opens a value.</summary>
     public static string KeyIdOf(string name, string value) =>
-        value[Prefix.Length..].Split(':') is [{ Length: KeyIdLength } id, _] && id.All(char.IsAsciiHexDigitLower) ? id : throw Damaged(name);
+        TryKeyIdOf(value) ?? throw Damaged(name);
 
     /// <summary>
     /// The value's own name is authenticated, so a ciphertext moved to another name is refused. The value is filled up

@@ -523,15 +523,8 @@ internal sealed class SecretFileRuntime
         {
             if (!EnvValueCipher.IsEncrypted(value.Text))
                 continue;
-            string id;
-            try
-            {
-                id = EnvValueCipher.KeyIdOf(name, value.Text);
-            }
-            catch (SupprocomSecretsException exception) when (exception.Code == "ValueAuthenticationFailed")
-            {
+            if (EnvValueCipher.TryKeyIdOf(value.Text) is not { } id)
                 continue;
-            }
 
             if (!keysById.ContainsKey(id))
             {
@@ -690,6 +683,7 @@ internal sealed class SecretFileRuntime
                 }
                 catch (SupprocomSecretsException exception) when (exception.Code is "KeptCopyReadDenied" or "KeptCopyReadFailed")
                 {
+                    _options.Notify(new SupprocomSecretsNotice(exception.Code, exception.Message));
                     continue;
                 }
 
@@ -847,15 +841,8 @@ internal sealed class SecretFileRuntime
             {
                 if (!EnvValueCipher.IsEncrypted(value.Text))
                     continue;
-                string id;
-                try
-                {
-                    id = EnvValueCipher.KeyIdOf(keyName, value.Text);
-                }
-                catch (SupprocomSecretsException exception) when (exception.Code == "ValueAuthenticationFailed")
-                {
+                if (EnvValueCipher.TryKeyIdOf(value.Text) is not { } id)
                     continue;
-                }
 
                 if (id == primaryId)
                     continue;
@@ -887,6 +874,8 @@ internal sealed class SecretFileRuntime
     {
         if (keysById.ContainsKey(id))
             return true;
+        // UGG override: UGG3106
+        // Why: a key that is not on this machine cannot be converted here, so the caller leaves that value unchanged.
         try
         {
             keysById[id] = await _keys.ReadAsync(id, cancellationToken).ConfigureAwait(false);
@@ -900,6 +889,8 @@ internal sealed class SecretFileRuntime
 
     private async Task<string?> TryOpenWithOtherKeyAsync(byte[] content, byte[] primaryKey, string path, CancellationToken cancellationToken)
     {
+        // UGG override: UGG3106
+        // Why: decryption failure with the primary key means the file still uses another key, so the fallback tries available keys.
         try
         {
             _ = SecretFileProtectionCodec.Decrypt(content, primaryKey, path);
@@ -907,16 +898,16 @@ internal sealed class SecretFileRuntime
         }
         catch (SupprocomSecretsException)
         {
-            // Try any other available key.
-        }
-
-        try
-        {
-            return await _keys.OpenOldFileAsync(content, path, cancellationToken).ConfigureAwait(false);
-        }
-        catch (SupprocomSecretsException)
-        {
-            return null;
+            // UGG override: UGG3106
+            // Why: a file encrypted with a key not on this machine stays as it is when the app starts.
+            try
+            {
+                return await _keys.OpenOldFileAsync(content, path, cancellationToken).ConfigureAwait(false);
+            }
+            catch (SupprocomSecretsException)
+            {
+                return null;
+            }
         }
     }
 
