@@ -173,6 +173,7 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
 
     private async Task<IDictionary<string, string?>> LoadDataAsync(CancellationToken cancellationToken)
     {
+        ProviderResolver.RejectOldManifest();
         var runtime = new SecretFileRuntime(_options);
         runtime.Remember(_manualProviders);
         FileLoadResult local = await runtime.LoadAsync(cancellationToken).ConfigureAwait(false);
