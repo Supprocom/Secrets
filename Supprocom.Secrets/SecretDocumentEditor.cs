@@ -112,7 +112,7 @@ internal static class SecretDocumentEditor
             char c = content[i];
             if (c == '\r')
             {
-                bool crlf = i + 1 < content.Length && content[i + 1] == '\n';
+                bool crlf = content.AsSpan(i).StartsWith("\r\n", StringComparison.Ordinal);
                 lines.Add((content[start..i], crlf ? "\r\n" : "\r"));
                 if (crlf)
                     i++;
