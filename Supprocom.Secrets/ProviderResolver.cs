@@ -13,6 +13,17 @@ internal static class ProviderResolver
     /// <summary>The app's folder. The tests replace it.</summary>
     internal static Func<string> AppFolder { get; set; } = () => AppContext.BaseDirectory;
 
+    internal static void RejectOldManifest()
+    {
+        string path = Path.GetFullPath(Path.Combine(AppFolder(), OldManifestName));
+        if (File.Exists(path))
+        {
+            throw new SupprocomSecretsException(
+                "ProviderManifestUnsupported",
+                $"'{path}' is no longer read. Register the adapter in code with AddSupprocomSecretsProvider, or set InstalledProvidersDirectory if it is installed later. Then delete the file.");
+        }
+    }
+
     public static ISecretStoreProvider Resolve(
         Uri source,
         SupprocomSecretsOptions options,
