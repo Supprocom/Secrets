@@ -300,32 +300,50 @@ public sealed class PromiseTests
     {
         if (home is null && !OperatingSystem.IsLinux())
             Assert.Ignore("Uses a folder in which nobody can create anything on Linux.");
+        DirectoryInfo? readOnlyDir = null;
+        FileSystemAccessRule? readOnlyRule = null;
         if (home == "read-only")
         {
-            if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
-                Assert.Ignore("Needs a folder that this account can't write to.");
-            Directory.CreateDirectory(Path.Combine(_root, home), UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            if (!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess)
+                Assert.Ignore("Uses Unix file modes that don't stop root.");
+            if (OperatingSystem.IsWindows())
+            {
+                readOnlyDir = Directory.CreateDirectory(Path.Combine(_root, home));
+                readOnlyRule = DenyOnWindows(readOnlyDir, FileSystemRights.CreateFiles | FileSystemRights.CreateDirectories);
+            }
+            else
+            {
+                Directory.CreateDirectory(Path.Combine(_root, home), UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            }
         }
 
-        Variable("XDG_DATA_HOME", home is null ? "/proc/no-home" : home == "read-only" ? Path.Combine(_root, home) : _app + home);
-        byte[] old = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
-        File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", old));
-        File.WriteAllBytes(OldKey, old);
-        for (int start = 0; start < 2; start++)
+        try
         {
-            var options = Options();
-            Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
-            Assert.That(options.Notices.Single(item => item.Code == code).Message, Does.Contain(OldKey).And.Contain("InstallationKeyPath"), $"start {start + 1}");
-            Assert.That(File.Exists(OldKey), Is.True);
-        }
+            Variable("XDG_DATA_HOME", home is null ? "/proc/no-home" : home == "read-only" ? Path.Combine(_root, home) : _app + home);
+            byte[] old = [.. Enumerable.Range(1, 32).Select(value => (byte)value)];
+            File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", old));
+            File.WriteAllBytes(OldKey, old);
+            for (int start = 0; start < 2; start++)
+            {
+                var options = Options();
+                Assert.That(Start(options)["Password"], Is.EqualTo(Secret));
+                Assert.That(options.Notices.Single(item => item.Code == code).Message, Does.Contain(OldKey).And.Contain("InstallationKeyPath"), $"start {start + 1}");
+                Assert.That(File.Exists(OldKey), Is.True);
+            }
 
-        var moved = Options();
-        moved.File.InstallationKeyPath = Path.Combine(_root, "elsewhere", "app.key");
-        Assert.That(Start(moved)["Password"], Is.EqualTo(Secret));
-        Assert.That(File.Exists(OldKey), Is.False);
-        Assert.That(moved.Notices.Select(item => item.Code), Does.Not.Contain(code));
-        Variable("XDG_DATA_HOME", Path.Combine(_root, "this-machine"));
-        AssertCopyIsUseless();
+            var moved = Options();
+            moved.File.InstallationKeyPath = Path.Combine(_root, "elsewhere", "app.key");
+            Assert.That(Start(moved)["Password"], Is.EqualTo(Secret));
+            Assert.That(File.Exists(OldKey), Is.False);
+            Assert.That(moved.Notices.Select(item => item.Code), Does.Not.Contain(code));
+            Variable("XDG_DATA_HOME", Path.Combine(_root, "this-machine"));
+            AssertCopyIsUseless();
+        }
+        finally
+        {
+            if (readOnlyDir is not null && readOnlyRule is not null)
+                RemoveRuleOnWindows(readOnlyDir, readOnlyRule);
+        }
     }
 
     [Test]
@@ -2742,7 +2760,7 @@ public sealed class PromiseTests
     [TestCaseSource(nameof(Failures))]
     public async Task EveryFailureOfEveryPublicMethodHasACode(string situation, string method)
     {
-        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+        if (!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess)
             Assert.Ignore("Uses Unix file modes that don't stop root.");
         Write("# " + situation + "\nA=" + Secret + "\nB=kept\n");
         Start();
@@ -2761,71 +2779,100 @@ public sealed class PromiseTests
         };
         bool works = false;
         string? closed = null;
+        var deniedOnWindows = new List<(FileSystemInfo Item, FileSystemAccessRule Rule)>();
+        void Deny(FileSystemInfo item, FileSystemRights right, InheritanceFlags inheritance = InheritanceFlags.None) =>
+            deniedOnWindows.Add((item, DenyOnWindows(item, right, inheritance)));
         using FileStream? inUse = situation == "in use" ? new FileStream(Env, FileMode.Open, FileAccess.Read, FileShare.None) : null;
-        switch (situation)
-        {
-            case "folder instead of file":
-                File.Delete(Env);
-                Directory.CreateDirectory(Env);
-                break;
-            case "no read access":
-                File.SetUnixFileMode(Env, UnixFileMode.None);
-                code = method is "GetStateAsync" or "UnprotectAsync" ? "ProtectionFileReadDenied" : code;
-                break;
-            case "in use":
-                code = method is "GetStateAsync" or "UnprotectAsync" ? "ProtectionFileReadFailed" : code;
-                break;
-            case "no write access":
-                File.SetUnixFileMode(_app, UnixFileMode.UserRead | UnixFileMode.UserExecute);
-                works = method is "LoadAsync" or "ReadDocumentAsync" or "GetStateAsync" or "startup";
-                code = method == "UnprotectAsync" ? "ProtectionUnprotectWriteDenied" : code;
-                break;
-            case "file instead of folder":
-                options.File.Directory = Env;
-                break;
-            case "lost key":
-                Variable("XDG_DATA_HOME", Path.Combine(_root, "another-machine"));
-                works = method is "GetStateAsync" or "ReplaceDocumentAsync";
-                break;
-            case "replaced key":
-                File.WriteAllBytes(Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single(), [.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
-                works = method is "GetStateAsync";
-                break;
-            case "key folder without access":
-            case "old file, key folder without access":
-                string key = Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single();
-                if (situation.StartsWith("old file", StringComparison.Ordinal))
-                    File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("A=" + Secret + "\nB=kept\n", File.ReadAllBytes(key)));
-
-                works = method is "GetStateAsync";
-                // It saves without reading a value, so what it misses is a folder for the key.
-                code = method == "ReplaceDocumentAsync" ? "KeyLocationUnavailable" : code;
-
-                closed = Path.GetDirectoryName(key)!;
-                File.SetUnixFileMode(closed, UnixFileMode.None);
-                break;
-            default:
-                File.WriteAllText(Env, File.ReadAllText(Env).Replace("A=\"", "C=\""));
-                works = method is "GetStateAsync" or "ReplaceDocumentAsync";
-                break;
-        }
-
         Exception? thrown = null;
         try
         {
-            if (method == "startup")
-                Start(options);
-            else
-                await Methods.Single(item => item.Name == method).Run(new SupprocomSecretFileStore(options));
-        }
-        catch (Exception exception)
-        {
-            thrown = exception;
+            switch (situation)
+            {
+                case "folder instead of file":
+                    File.Delete(Env);
+                    Directory.CreateDirectory(Env);
+                    break;
+                case "no read access":
+                    if (OperatingSystem.IsWindows())
+                        Deny(new FileInfo(Env), FileSystemRights.ReadData);
+                    else
+                        File.SetUnixFileMode(Env, UnixFileMode.None);
+                    code = method is "GetStateAsync" or "UnprotectAsync" ? "ProtectionFileReadDenied" : code;
+                    break;
+                case "in use":
+                    code = method is "GetStateAsync" or "UnprotectAsync" ? "ProtectionFileReadFailed" : code;
+                    break;
+                case "no write access":
+                    if (OperatingSystem.IsWindows())
+                        Deny(new DirectoryInfo(_app), FileSystemRights.CreateFiles);
+                    else
+                        File.SetUnixFileMode(_app, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+                    works = method is "LoadAsync" or "ReadDocumentAsync" or "GetStateAsync" or "startup";
+                    code = method == "UnprotectAsync" ? "ProtectionUnprotectWriteDenied" : code;
+                    break;
+                case "file instead of folder":
+                    options.File.Directory = Env;
+                    break;
+                case "lost key":
+                    Variable("XDG_DATA_HOME", Path.Combine(_root, "another-machine"));
+                    works = method is "GetStateAsync" or "ReplaceDocumentAsync";
+                    break;
+                case "replaced key":
+                    File.WriteAllBytes(Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single(), [.. Enumerable.Range(1, 32).Select(value => (byte)value)]);
+                    works = method is "GetStateAsync";
+                    break;
+                case "key folder without access":
+                case "old file, key folder without access":
+                    string key = Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories).Single();
+                    if (situation.StartsWith("old file", StringComparison.Ordinal))
+                        File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("A=" + Secret + "\nB=kept\n", File.ReadAllBytes(key)));
+
+                    works = method is "GetStateAsync";
+                    // It saves without reading a value, so what it misses is a folder for the key.
+                    code = method == "ReplaceDocumentAsync" ? "KeyLocationUnavailable" : code;
+
+                    closed = Path.GetDirectoryName(key)!;
+                    if (OperatingSystem.IsWindows())
+                    {
+                        Deny(new DirectoryInfo(closed), FileSystemRights.ReadData | FileSystemRights.WriteData, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
+                        // CloseToOthers protects the key's access list, so the folder's rule doesn't reach it.
+                        Deny(new FileInfo(key), FileSystemRights.ReadData);
+                    }
+                    else
+                    {
+                        File.SetUnixFileMode(closed, UnixFileMode.None);
+                    }
+
+                    break;
+                default:
+                    File.WriteAllText(Env, File.ReadAllText(Env).Replace("A=\"", "C=\""));
+                    works = method is "GetStateAsync" or "ReplaceDocumentAsync";
+                    break;
+            }
+
+            try
+            {
+                if (method == "startup")
+                    Start(options);
+                else
+                    await Methods.Single(item => item.Name == method).Run(new SupprocomSecretFileStore(options));
+            }
+            catch (Exception exception)
+            {
+                thrown = exception;
+            }
         }
         finally
         {
-            if (closed is not null && !OperatingSystem.IsWindows())
+            if (OperatingSystem.IsWindows())
+            {
+                for (int i = deniedOnWindows.Count - 1; i >= 0; i--)
+                    RemoveRuleOnWindows(deniedOnWindows[i].Item, deniedOnWindows[i].Rule);
+            }
+            else if (closed is not null)
+            {
                 File.SetUnixFileMode(closed, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
         }
 
         if (works)
@@ -3304,6 +3351,42 @@ public sealed class PromiseTests
     {
         foreach (string file in Directory.GetFiles(_app, "*", SearchOption.AllDirectories))
             Assert.That(File.ReadAllText(file), Does.Not.Contain(Secret), file);
+    }
+
+    /// <summary>Takes a right from this account, which stops an administrator as well.</summary>
+    private static FileSystemAccessRule DenyOnWindows(FileSystemInfo item, FileSystemRights right, InheritanceFlags inheritance = InheritanceFlags.None)
+    {
+        var rule = new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, right, inheritance, PropagationFlags.None, AccessControlType.Deny);
+        if (item is DirectoryInfo folder)
+        {
+            DirectorySecurity rules = folder.GetAccessControl();
+            rules.AddAccessRule(rule);
+            folder.SetAccessControl(rules);
+        }
+        else
+        {
+            FileSecurity rules = ((FileInfo)item).GetAccessControl();
+            rules.AddAccessRule(rule);
+            ((FileInfo)item).SetAccessControl(rules);
+        }
+
+        return rule;
+    }
+
+    private static void RemoveRuleOnWindows(FileSystemInfo item, FileSystemAccessRule rule)
+    {
+        if (item is DirectoryInfo folder)
+        {
+            DirectorySecurity rules = folder.GetAccessControl();
+            rules.RemoveAccessRule(rule);
+            folder.SetAccessControl(rules);
+        }
+        else
+        {
+            FileSecurity rules = ((FileInfo)item).GetAccessControl();
+            rules.RemoveAccessRule(rule);
+            ((FileInfo)item).SetAccessControl(rules);
+        }
     }
 
     private sealed class TestStoreProvider(Func<Dictionary<string, string>> load) : ISecretStoreProvider, ISecretStore
