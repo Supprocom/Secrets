@@ -51,14 +51,7 @@ public sealed class ChangeKeyCrashTests
         Variable("DOTNET_ENVIRONMENT", "Development");
         string env = Path.Combine(_app, ".env");
         string devEnv = Path.Combine(_app, ".dev.env");
-        File.WriteAllText(env, "A=one\n");
-        File.WriteAllText(devEnv, "B=two\n");
-
-        IConfiguration first = Start(Options());
-        Assert.That(first["A"], Is.EqualTo("one"));
-        Assert.That(first["B"], Is.EqualTo("two"));
-        string oldId = SingleKeyId(env);
-        Assert.That(SingleKeyId(devEnv), Is.EqualTo(oldId));
+        string oldId = SetupSharedKeyFiles(_app, _data, keyPath: null, env, devEnv);
 
         KeyChangeProcess.ProcessOutcome outcome;
         using (Process child = KeyChangeProcess.StartKillAt(_app, _data, keyPath: null, step: "write-file:.dev.env"))
@@ -113,18 +106,18 @@ public sealed class ChangeKeyCrashTests
 
             string env = Path.Combine(app, ".env");
             string devEnv = Path.Combine(app, ".dev.env");
-            File.WriteAllText(env, "A=one\n");
+            string oldId;
             if (fileCount == 2)
-                File.WriteAllText(devEnv, "B=two\n");
-
-            IConfiguration initial = Start(Options(app, keyPath));
-            Assert.That(initial["A"], Is.EqualTo("one"), step);
-            if (fileCount == 2)
-                Assert.That(initial["B"], Is.EqualTo("two"), step);
-
-            string oldId = SingleKeyId(env);
-            if (fileCount == 2)
-                Assert.That(SingleKeyId(devEnv), Is.EqualTo(oldId), step);
+            {
+                oldId = SetupSharedKeyFiles(app, data, keyPath, env, devEnv);
+            }
+            else
+            {
+                File.WriteAllText(env, "A=one\n");
+                IConfiguration initial = Start(Options(app, keyPath));
+                Assert.That(initial["A"], Is.EqualTo("one"), step);
+                oldId = SingleKeyId(env);
+            }
 
             KeyChangeProcess.ProcessOutcome outcome;
             using (Process child = KeyChangeProcess.StartKillAt(app, data, keyPath, step))
@@ -209,14 +202,7 @@ public sealed class ChangeKeyCrashTests
         Variable("DOTNET_ENVIRONMENT", "Development");
         string env = Path.Combine(_app, ".env");
         string devEnv = Path.Combine(_app, ".dev.env");
-        File.WriteAllText(env, "A=one\n");
-        File.WriteAllText(devEnv, "B=two\n");
-
-        IConfiguration initial = Start(Options());
-        Assert.That(initial["A"], Is.EqualTo("one"));
-        Assert.That(initial["B"], Is.EqualTo("two"));
-        string oldId = SingleKeyId(env);
-        Assert.That(SingleKeyId(devEnv), Is.EqualTo(oldId));
+        string oldId = SetupSharedKeyFiles(_app, _data, keyPath: null, env, devEnv);
 
         if (!OperatingSystem.IsWindows())
         {
@@ -310,6 +296,25 @@ public sealed class ChangeKeyCrashTests
         Assert.That(keyBeforeEnv, Is.LessThan(envWithNewKey), $"Key folder must be flushed before .env is flushed with the new key. Events: [{string.Join(", ", events)}]");
         Assert.That(SingleKeyId(env), Is.Not.EqualTo(oldId));
         Assert.That(Start(Options(keyPath: keyPath))["A"], Is.EqualTo("one"));
+    }
+
+    private string SetupSharedKeyFiles(string app, string data, string? keyPath, string env, string devEnv)
+    {
+        File.WriteAllText(env, "A=one\n");
+        IConfiguration first = Start(Options(app, keyPath));
+        Assert.That(first["A"], Is.EqualTo("one"));
+        string oldId = SingleKeyId(env);
+
+        string keyFile = keyPath ?? Path.Combine(data, "Supprocom.Secrets", "keys", $"{oldId}.key");
+        byte[] oldKey = File.ReadAllBytes(keyFile);
+        File.WriteAllText(devEnv, $"B=\"{EnvValueCipher.Encrypt("B", "two", oldKey)}\"\n");
+
+        IConfiguration both = Start(Options(app, keyPath));
+        Assert.That(both["A"], Is.EqualTo("one"));
+        Assert.That(both["B"], Is.EqualTo("two"));
+        Assert.That(SingleKeyId(env), Is.EqualTo(oldId));
+        Assert.That(SingleKeyId(devEnv), Is.EqualTo(oldId));
+        return oldId;
     }
 
     private void AssertReadableAndClean(string context)
