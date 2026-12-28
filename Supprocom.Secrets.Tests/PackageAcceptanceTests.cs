@@ -8,6 +8,7 @@ using NUnit.Framework;
 namespace Supprocom.Secrets.Tests;
 
 [TestFixture]
+[Parallelizable(ParallelScope.All)]
 public sealed class PackageAcceptanceTests
 {
     internal static string PackageVersion { get; } = typeof(SupprocomSecretsOptions).Assembly
