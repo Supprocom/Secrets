@@ -52,6 +52,8 @@ Mail__Password="encrypted:v1:e17d39eb:bgCVfuAct+ELhnc68SnUwDB0…"
 The key is created in the data folder of the account that runs the app. The app tells you where. Back it up: without it, the values can't be
 read. A program running as the same account, or an administrator, can read the key. Encryption can't prevent that.
 
+To change the key, call `await new SupprocomSecretFileStore(options).ChangeKeyAsync()`, unless the app gets its key from `SUPPROCOM_SECRETS_KEY` or a key store of its own. The old key stays, because old copies of the file need it. If the key has leaked, change the passwords too.
+
 ## Move to Azure Key Vault
 
 Add the adapter once:
@@ -100,6 +102,8 @@ After a save into a vault, the setting's old line in `.env` stays, unused. To ha
 
 A key created inside a container is lost with it, so the app stops at the start and asks for one. Set `SUPPROCOM_SECRETS_KEY` to 32 random
 bytes in Base64, for example from `openssl rand -base64 32`, or point `options.File.InstallationKeyPath` to a mounted file.
+
+To change a key that is in `SUPPROCOM_SECRETS_KEY`, set `SUPPROCOM_SECRETS_OTHER_KEY` to the new one and restart. Then swap the two variables and restart again. The app says at the start when the second one can go.
 
 ## Upgrading from 0.1.x to 0.2.0
 

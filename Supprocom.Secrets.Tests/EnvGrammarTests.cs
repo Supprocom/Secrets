@@ -5,6 +5,7 @@ using Supprocom.Secrets;
 namespace Supprocom.Secrets.Tests;
 
 [TestFixture]
+[Parallelizable(ParallelScope.All)]
 public sealed class EnvGrammarTests
 {
     private const string Pem = "-----BEGIN PRIVATE KEY-----\nTUFERS1VUC1OT1QtQS1LRVk=\n-----END PRIVATE KEY-----";
