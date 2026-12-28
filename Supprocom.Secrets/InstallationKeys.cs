@@ -316,7 +316,7 @@ internal sealed class InstallationKeys(
             {
                 return await ReadOwnAsync(known, cancellationToken).ConfigureAwait(false);
             }
-            catch (SupprocomSecretsException exception) when (CouldNotBeRead(exception) && !CanCreate(Path.GetDirectoryName(known)!))
+            catch (SupprocomSecretsException exception) when (CouldNotBeRead(exception) && Path.GetDirectoryName(known) is { } keyFolder && !CanCreate(keyFolder))
             {
                 return await ReadOrCreateNewKeyAsync(cancellationToken).ConfigureAwait(false);
             }
