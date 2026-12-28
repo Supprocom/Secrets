@@ -889,8 +889,6 @@ internal sealed class SecretFileRuntime
 
     private async Task<string?> TryOpenWithOtherKeyAsync(byte[] content, byte[] primaryKey, string path, CancellationToken cancellationToken)
     {
-        // UGG override: UGG3106
-        // Why: decryption failure with the primary key means the file still uses another key, so the fallback tries available keys.
         try
         {
             _ = SecretFileProtectionCodec.Decrypt(content, primaryKey, path);
@@ -898,8 +896,6 @@ internal sealed class SecretFileRuntime
         }
         catch (SupprocomSecretsException)
         {
-            // UGG override: UGG3106
-            // Why: a file encrypted with a key not on this machine stays as it is when the app starts.
             try
             {
                 return await _keys.OpenOldFileAsync(content, path, cancellationToken).ConfigureAwait(false);
