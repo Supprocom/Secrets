@@ -1,0 +1,8 @@
+#nullable enable
+Supprocom.Secrets.AzureKeyVault.AzureKeyVaultProvider
+Supprocom.Secrets.AzureKeyVault.AzureKeyVaultProvider.AzureKeyVaultProvider() -> void
+Supprocom.Secrets.AzureKeyVault.AzureKeyVaultProvider.AzureKeyVaultProvider(Azure.Core.TokenCredential! credential, Azure.Security.KeyVault.Secrets.SecretClientOptions? clientOptions = null) -> void
+Supprocom.Secrets.AzureKeyVault.AzureKeyVaultProvider.OpenAsync(System.Uri! source, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Supprocom.Secrets.ISecretStore!>!
+Supprocom.Secrets.AzureKeyVault.AzureKeyVaultProvider.ParallelRequests.get -> int
+Supprocom.Secrets.AzureKeyVault.AzureKeyVaultProvider.ParallelRequests.init -> void
+Supprocom.Secrets.AzureKeyVault.AzureKeyVaultProvider.Scheme.get -> string!

@@ -7,21 +7,33 @@ namespace Supprocom.Secrets;
 internal static class ProviderResolver
 {
     internal const string InstalledManifestName = "supprocom-secrets.installed.json";
+    internal const string OldManifestName = "supprocom-secrets.providers.json";
     private const int ManifestVersion = 1;
+
+    /// <summary>The app's folder. The tests replace it.</summary>
+    internal static Func<string> AppFolder { get; set; } = () => AppContext.BaseDirectory;
+
+    internal static void RejectOldManifest()
+    {
+        string path = Path.GetFullPath(Path.Combine(AppFolder(), OldManifestName));
+        if (File.Exists(path))
+        {
+            throw new SupprocomSecretsException(
+                "ProviderManifestUnsupported",
+                $"'{path}' is no longer read. Register the adapter in code with AddSupprocomSecretsProvider, or set InstalledProvidersDirectory if it is installed later. Then delete the file.");
+        }
+    }
 
     public static ISecretStoreProvider Resolve(
         Uri source,
         SupprocomSecretsOptions options,
         IReadOnlyList<ISecretStoreProvider> manualProviders)
     {
-        // First what the app registers in code, then its own list, then the list the build wrote for the installed
-        // adapter packages, and last the folder for adapters that were added after the build.
-        string ownManifest = options.ProviderManifestPath
-            ?? Path.Combine(AppContext.BaseDirectory, "supprocom-secrets.providers.json");
-        return options.ProviderAdapters.Concat(manualProviders).FirstOrDefault(provider =>
+        // First what the app registers in code, then the list the build wrote for the installed adapter packages, and
+        // last the folder for adapters that were added after the build.
+        return manualProviders.FirstOrDefault(provider =>
                 provider.Scheme.Equals(source.Scheme, StringComparison.OrdinalIgnoreCase))
-            ?? LoadFromManifest(ownManifest, source.Scheme, LoadFromApp)
-            ?? LoadFromManifest(Path.Combine(AppContext.BaseDirectory, InstalledManifestName), source.Scheme, LoadFromApp)
+            ?? LoadFromManifest(Path.Combine(AppFolder(), InstalledManifestName), source.Scheme, LoadFromApp)
             ?? InstalledProviders.Load(options.InstalledProvidersDirectory, source.Scheme)
             ?? throw new SupprocomSecretsException(
                 "ProviderAdapterMissing",

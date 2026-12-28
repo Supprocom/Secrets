@@ -11,20 +11,10 @@ public static class SupprocomSecretsConfigurationExtensions
 
     public static IConfigurationBuilder AddSupprocomSecrets(
         this IConfigurationBuilder configuration,
-        Action<SupprocomSecretsOptions>? configure = null)
+        SupprocomSecretsOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(configuration);
-        var options = new SupprocomSecretsOptions();
-        configure?.Invoke(options);
-        return configuration.AddSupprocomSecrets(options);
-    }
-
-    public static IConfigurationBuilder AddSupprocomSecrets(
-        this IConfigurationBuilder configuration,
-        SupprocomSecretsOptions options)
-    {
-        ArgumentNullException.ThrowIfNull(configuration);
-        ArgumentNullException.ThrowIfNull(options);
+        options ??= new SupprocomSecretsOptions();
         var source = new SupprocomSecretsConfigurationSource(options);
 
         // The host has already added the process variables and the command line. Both come after the files.
@@ -161,7 +151,7 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
     {
         try
         {
-            Data = LoadDataAsync(_options.StartupCancellationToken).GetAwaiter().GetResult();
+            Data = LoadDataAsync(CancellationToken.None).GetAwaiter().GetResult();
         }
         catch (SupprocomSecretsException)
         {
@@ -183,8 +173,9 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
 
     private async Task<IDictionary<string, string?>> LoadDataAsync(CancellationToken cancellationToken)
     {
+        ProviderResolver.RejectOldManifest();
         var runtime = new SecretFileRuntime(_options);
-        runtime.Remember([.. _options.ProviderAdapters, .. _manualProviders]);
+        runtime.Remember(_manualProviders);
         FileLoadResult local = await runtime.LoadAsync(cancellationToken).ConfigureAwait(false);
         Uri? source = ProviderRuntime.SelectSource(_options, local.SourceDirective);
         if (source is null && !local.AnyFile && !_options.File.Optional)
@@ -198,7 +189,6 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
         foreach ((string key, string value) in local.Values)
             data[key] = value;
 
-        _options.OverriddenKeys = [];
         _options.ProviderKeys = null;
         if (source is not null)
         {
@@ -206,7 +196,7 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
                 .LoadAsync(source, _options, _manualProviders, cancellationToken)
                 .ConfigureAwait(false);
             _options.ProviderKeys = provided.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            _options.OverriddenKeys = [.. local.Values.Keys.Where(_options.ProviderKeys.Contains).Order(StringComparer.OrdinalIgnoreCase)];
+            string[] overridden = [.. local.Values.Keys.Where(_options.ProviderKeys.Contains).Order(StringComparer.OrdinalIgnoreCase)];
             foreach ((string key, string value) in provided)
                 data[key] = value;
             if (disabled.Count != 0)
@@ -218,11 +208,11 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
                     (fromFile.Length == 0 ? "" : $" THE APP USES THE VALUE IN THE ENVIRONMENT FILE FOR: {string.Join(", ", fromFile)}.")) { Keys = [.. disabled.Keys] });
             }
 
-            if (_options.OverriddenKeys.Count != 0)
+            if (overridden.Length != 0)
             {
                 _options.Notify(new SupprocomSecretsNotice(
                     "KeysOverriddenByProvider",
-                    $"The environment file also sets {string.Join(", ", _options.OverriddenKeys)}, but the app uses the values from '{ProviderResolver.SafeLabel(source)}'.") { Keys = _options.OverriddenKeys });
+                    $"The environment file also sets {string.Join(", ", overridden)}, but the app uses the values from '{ProviderResolver.SafeLabel(source)}'.") { Keys = overridden });
             }
         }
 
@@ -314,9 +304,6 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
                 $"'{name}' was saved in '{store}', but its old line is still in '{runtime.SettingsFile}': {why}");
         }
 
-        // A line in the development file is overridden as before, as the next start says.
-        if (route.DevelopmentFile is null)
-            _options.OverriddenKeys = [.. _options.OverriddenKeys.Where(item => !item.Equals(name, StringComparison.OrdinalIgnoreCase))];
         _options.NotifyAgain(new SupprocomSecretsNotice(
             "OverriddenLineRemoved",
             $"The old line of '{name}' was removed from '{runtime.SettingsFile}', because the value is saved in '{store}'.") { Keys = [name] });

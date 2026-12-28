@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Collections.ObjectModel;
 using System.IO.Compression;
+using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -33,9 +34,12 @@ public sealed class SupprocomSecretsTests
             }
             """);
 
-        var fileOptions = new SupprocomSecretFileOptions
+        var fileOptions = new SupprocomSecretsOptions
         {
-            Directory = directory.Path
+            File =
+            {
+                Directory = directory.Path
+            }
         };
         var store = new SupprocomSecretFileStore(fileOptions);
 
@@ -47,7 +51,7 @@ public sealed class SupprocomSecretsTests
         Assert.That(values["Brace"], Is.EqualTo("} // # inside a string"));
 
         IConfiguration configuration = new ConfigurationBuilder()
-            .AddSupprocomSecrets(options => options.File.Directory = directory.Path)
+            .AddSupprocomSecrets(new SupprocomSecretsOptions { File = { Directory = directory.Path } })
             .Build();
 
         Assert.That(configuration["Auth:LocalApiKey"], Is.EqualTo("local-key"));
@@ -60,7 +64,10 @@ public sealed class SupprocomSecretsTests
         using var directory = new TemporaryDirectory();
         Write(directory.Path, ".env.template", "Template__Value=from-template\n");
 
-        var options = new SupprocomSecretFileOptions { Directory = directory.Path, Protection = SecretFileProtection.None };
+        var options = new SupprocomSecretsOptions
+        {
+            File = { Directory = directory.Path, Protection = SecretFileProtection.None }
+        };
         IReadOnlyDictionary<string, string> values =
             await new SupprocomSecretFileStore(options).LoadAsync();
 
@@ -78,7 +85,7 @@ public sealed class SupprocomSecretsTests
         Write(directory.Path, ".env", "SUPPROCOM_SECRET_SOURCE=failure://vault\nDatabase__Password=must-not-fallback\n");
         var exception = Assert.Throws<SupprocomSecretsException>(() => new ConfigurationBuilder()
             .AddSupprocomSecretsProvider(new FailingProvider())
-            .AddSupprocomSecrets(options => options.File.Directory = directory.Path)
+            .AddSupprocomSecrets(new SupprocomSecretsOptions { File = { Directory = directory.Path } })
             .Build());
         Assert.That(exception!.Code, Is.EqualTo("ProviderLoadFailed"));
         Assert.That(exception.ToString(), Does.Not.Contain("must-not-fallback"));
@@ -95,7 +102,7 @@ public sealed class SupprocomSecretsTests
         {
             Environment.SetEnvironmentVariable(environmentKey, "process");
             IConfiguration configuration = new ConfigurationBuilder()
-                .AddSupprocomSecrets(options => options.File.Directory = directory.Path)
+                .AddSupprocomSecrets(new SupprocomSecretsOptions { File = { Directory = directory.Path } })
                 .Build();
             Assert.That(configuration["SUPPROCOM_TEST_PROCESS:Value"], Is.EqualTo("process"));
         }
@@ -112,30 +119,34 @@ public sealed class SupprocomSecretsTests
         Write(directory.Path, ".env", "Base=base\nShared=base\n");
         Write(directory.Path, ".dev.env", "Shared=overlay\nDevOnly=overlay\n");
 
-        var overlayOptions = new SupprocomSecretFileOptions
+        var overlayOptions = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            DevelopmentName = ".dev.env",
-            DevelopmentComposition = SecretFileComposition.Overlay
+            EnvironmentName = "Development",
+            File =
+            {
+                Directory = directory.Path,
+                DevelopmentName = ".dev.env",
+                DevelopmentComposition = SecretFileComposition.Overlay
+            }
         };
-        IReadOnlyDictionary<string, string> overlay = await new SupprocomSecretFileStore(
-                overlayOptions,
-                environmentName: "Development")
+        IReadOnlyDictionary<string, string> overlay = await new SupprocomSecretFileStore(overlayOptions)
             .LoadAsync();
         Assert.That(overlay["Base"], Is.EqualTo("base"));
         Assert.That(overlay["Shared"], Is.EqualTo("overlay"));
 
         File.Delete(Path.Combine(directory.Path, ".dev.env"));
         Write(directory.Path, ".env.development", "Shared=replacement\nReplacementOnly=yes\n");
-        var replacementOptions = new SupprocomSecretFileOptions
+        var replacementOptions = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            DevelopmentName = ".env.development",
-            DevelopmentComposition = SecretFileComposition.Replace
+            EnvironmentName = "Development",
+            File =
+            {
+                Directory = directory.Path,
+                DevelopmentName = ".env.development",
+                DevelopmentComposition = SecretFileComposition.Replace
+            }
         };
-        IReadOnlyDictionary<string, string> replacement = await new SupprocomSecretFileStore(
-                replacementOptions,
-                environmentName: "Development")
+        IReadOnlyDictionary<string, string> replacement = await new SupprocomSecretFileStore(replacementOptions)
             .LoadAsync();
         Assert.That(replacement.ContainsKey("Base"), Is.False);
         Assert.That(replacement["Shared"], Is.EqualTo("replacement"));
@@ -148,10 +159,12 @@ public sealed class SupprocomSecretsTests
         Write(directory.Path, ".env.template", "Base=base\n");
         Write(directory.Path, ".dev.env.template", "Dev=overlay\n");
 
-        var fileOptions = new SupprocomSecretFileOptions { Directory = directory.Path };
-        IReadOnlyDictionary<string, string> values = await new SupprocomSecretFileStore(
-                fileOptions,
-                environmentName: "Development")
+        var fileOptions = new SupprocomSecretsOptions
+        {
+            EnvironmentName = "Development",
+            File = { Directory = directory.Path }
+        };
+        IReadOnlyDictionary<string, string> values = await new SupprocomSecretFileStore(fileOptions)
             .LoadAsync();
 
         Assert.That(values["Base"], Is.EqualTo("base"));
@@ -171,10 +184,10 @@ public sealed class SupprocomSecretsTests
             Environment.SetEnvironmentVariable(key, "process");
             IConfiguration configuration = new ConfigurationBuilder()
                 .AddEnvironmentVariables()
-                .AddSupprocomSecrets(options =>
+                .AddSupprocomSecrets(new SupprocomSecretsOptions
                 {
-                    options.File.Directory = directory.Path;
-                    options.FileOverridesProcessEnvironment = true;
+                    File = { Directory = directory.Path },
+                    FileOverridesProcessEnvironment = true
                 })
                 .Build();
             Assert.That(configuration[key], Is.EqualTo("file"));
@@ -201,15 +214,17 @@ public sealed class SupprocomSecretsTests
             }
             """);
 
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            DevelopmentName = ".dev.env",
-            DevelopmentComposition = SecretFileComposition.Overlay
+            EnvironmentName = "Development",
+            File =
+            {
+                Directory = directory.Path,
+                DevelopmentName = ".dev.env",
+                DevelopmentComposition = SecretFileComposition.Overlay
+            }
         };
-        IReadOnlyDictionary<string, string> values = await new SupprocomSecretFileStore(
-                options,
-                environmentName: "Development")
+        IReadOnlyDictionary<string, string> values = await new SupprocomSecretFileStore(options)
             .LoadAsync();
 
         Assert.That(values["Auth:LocalApiKey"], Is.EqualTo("development"));
@@ -229,7 +244,7 @@ public sealed class SupprocomSecretsTests
 
         var exception = Assert.ThrowsAsync<SupprocomSecretsException>(
             async () => await new SupprocomSecretFileStore(
-                    new SupprocomSecretFileOptions { Directory = directory.Path })
+                    new SupprocomSecretsOptions { File = { Directory = directory.Path } })
                 .LoadAsync());
         Assert.That(exception!.Code, Is.EqualTo("LocalOptionsMustBeFinal"));
         Assert.That(exception.Message, Does.Not.Contain("do-not-echo"));
@@ -237,7 +252,7 @@ public sealed class SupprocomSecretsTests
         Write(directory.Path, ".env", "SUPPROCOM_LOCAL_OPTIONS={\n  \"Secret\": \"do-not-echo\",\n");
         exception = Assert.ThrowsAsync<SupprocomSecretsException>(
             async () => await new SupprocomSecretFileStore(
-                    new SupprocomSecretFileOptions { Directory = directory.Path })
+                    new SupprocomSecretsOptions { File = { Directory = directory.Path } })
                 .LoadAsync());
         Assert.That(exception!.Code, Is.EqualTo("InvalidLocalOptions"));
         Assert.That(exception.Message, Does.Not.Contain("do-not-echo"));
@@ -267,30 +282,39 @@ public sealed class SupprocomSecretsTests
         File.WriteAllBytes(Path.Combine(directory.Path, ".env"), original);
 
         IConfiguration actual = new ConfigurationBuilder()
-            .AddSupprocomSecrets(configurationOptions =>
+            .AddSupprocomSecrets(new SupprocomSecretsOptions
             {
-                configurationOptions.File.Directory = directory.Path;
-                configurationOptions.File.Protection = SecretFileProtection.None;
-                configurationOptions.File.Import = SecretFileImport.JsonWithCommentsOnce;
-                configurationOptions.FileOverridesProcessEnvironment = true;
+                File =
+                {
+                    Directory = directory.Path,
+                    Protection = SecretFileProtection.None,
+                    Import = SecretFileImport.JsonWithCommentsOnce
+                },
+                FileOverridesProcessEnvironment = true
             })
             .Build();
         IReadOnlyDictionary<string, string> expected = CanonicalImportProjection(original);
         AssertConfigurationProjection(actual, expected);
 
         IReadOnlyDictionary<string, string> restartedValues = await new SupprocomSecretFileStore(
-                new SupprocomSecretFileOptions { Directory = directory.Path, Protection = SecretFileProtection.None })
+                new SupprocomSecretsOptions
+                {
+                    File = { Directory = directory.Path, Protection = SecretFileProtection.None }
+                })
             .LoadAsync();
         Assert.That(restartedValues.Keys, Is.EquivalentTo(expected.Keys));
         foreach (KeyValuePair<string, string> item in expected)
             Assert.That(restartedValues[item.Key], Is.EqualTo(item.Value), item.Key);
 
         IConfiguration restarted = new ConfigurationBuilder()
-            .AddSupprocomSecrets(configurationOptions =>
+            .AddSupprocomSecrets(new SupprocomSecretsOptions
             {
-                configurationOptions.File.Directory = directory.Path;
-                configurationOptions.File.Protection = SecretFileProtection.None;
-                configurationOptions.FileOverridesProcessEnvironment = true;
+                File =
+                {
+                    Directory = directory.Path,
+                    Protection = SecretFileProtection.None
+                },
+                FileOverridesProcessEnvironment = true
             })
             .Build();
         AssertConfigurationProjection(restarted, expected);
@@ -318,10 +342,13 @@ public sealed class SupprocomSecretsTests
 
         SupprocomSecretsException exception = Assert.ThrowsAsync<SupprocomSecretsException>(
             async () => await new SupprocomSecretFileStore(
-                    new SupprocomSecretFileOptions
+                    new SupprocomSecretsOptions
                     {
-                        Directory = directory.Path,
-                        Import = SecretFileImport.JsonWithCommentsOnce
+                        File =
+                        {
+                            Directory = directory.Path,
+                            Import = SecretFileImport.JsonWithCommentsOnce
+                        }
                     })
                 .LoadAsync())!;
 
@@ -337,7 +364,10 @@ public sealed class SupprocomSecretsTests
         string original = "Api__Url=https://before.test\nSUPPROCOM_LOCAL_OPTIONS={\n  \"Tenant\": \"before\"\n}\n";
         string replacement = "Api__Url=https://after.test\nSUPPROCOM_LOCAL_OPTIONS={\n  \"Tenant\": \"after\"\n}\n";
         Write(directory.Path, ".env", original);
-        var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions { Directory = directory.Path, Protection = SecretFileProtection.None });
+        var store = new SupprocomSecretFileStore(new SupprocomSecretsOptions
+        {
+            File = { Directory = directory.Path, Protection = SecretFileProtection.None }
+        });
 
         Assert.That(await store.ReadDocumentAsync(), Is.EqualTo("Api__Url=https://before.test\nTenant=\"before\"\n"));
         await store.ReplaceDocumentAsync(replacement);
@@ -357,7 +387,7 @@ public sealed class SupprocomSecretsTests
             ".env",
             "Unrelated=keep\nExternalModules__0__Path=/existing/module\nExternalModules__0__Enabled=true\n");
         var store = new SupprocomSecretFileStore(
-            new SupprocomSecretFileOptions { Directory = directory.Path });
+            new SupprocomSecretsOptions { File = { Directory = directory.Path } });
         int callbackCount = 0;
 
         await store.UpdateDocumentAsync(snapshot =>
@@ -402,7 +432,7 @@ public sealed class SupprocomSecretsTests
         using var directory = new TemporaryDirectory();
         Write(directory.Path, ".env.template", "Template__Value=from-template\n");
         var store = new SupprocomSecretFileStore(
-            new SupprocomSecretFileOptions { Directory = directory.Path });
+            new SupprocomSecretsOptions { File = { Directory = directory.Path } });
 
         await store.UpdateDocumentAsync(snapshot =>
         {
@@ -423,7 +453,7 @@ public sealed class SupprocomSecretsTests
     {
         using var directory = new TemporaryDirectory();
         var store = new SupprocomSecretFileStore(
-            new SupprocomSecretFileOptions { Directory = directory.Path });
+            new SupprocomSecretsOptions { File = { Directory = directory.Path } });
         IReadOnlyList<SupprocomSecretSetting>? received = null;
 
         await store.UpdateDocumentAsync(snapshot =>
@@ -444,11 +474,14 @@ public sealed class SupprocomSecretsTests
         string keyPath = Path.Combine(directory.Path, "installation.key");
         File.WriteAllBytes(keyPath, Enumerable.Range(1, 32).Select(value => (byte)value).ToArray());
         Write(directory.Path, ".env", "Unrelated=keep\n");
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyPath = keyPath
+            File =
+            {
+                Directory = directory.Path,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyPath = keyPath
+            }
         };
         var store = new SupprocomSecretFileStore(options);
 
@@ -478,7 +511,7 @@ public sealed class SupprocomSecretsTests
         byte[] original = Encoding.UTF8.GetBytes("A=before\n");
         File.WriteAllBytes(activePath, original);
         var store = new SupprocomSecretFileStore(
-            new SupprocomSecretFileOptions { Directory = directory.Path });
+            new SupprocomSecretsOptions { File = { Directory = directory.Path } });
 
         int callbackCount = 0;
         Assert.ThrowsAsync<InvalidOperationException>(
@@ -534,11 +567,20 @@ public sealed class SupprocomSecretsTests
     public async Task AtomicDocumentUpdateKeepsTheSourceLineAndConvertsTheOldBlock()
     {
         using var directory = new TemporaryDirectory();
+        Write(directory.Path, ".env", "SUPPROCOM_SECRET_SOURCE=fixture://provider\n");
+        var options = new SupprocomSecretsOptions
+        {
+            File =
+            {
+                Directory = directory.Path,
+                Protection = SecretFileProtection.None
+            }
+        };
+        _ = new ConfigurationBuilder()
+            .AddSupprocomSecretsProvider(new FixtureProvider())
+            .AddSupprocomSecrets(options)
+            .Build();
         Write(directory.Path, ".env", "# vault\nSUPPROCOM_SECRET_SOURCE=fixture://provider\nPort=1\nSUPPROCOM_LOCAL_OPTIONS={\n  \"Tenant\": \"local\"\n}\n");
-        var options = new SupprocomSecretsOptions();
-        options.File.Directory = directory.Path;
-        options.File.Protection = SecretFileProtection.None;
-        options.ProviderAdapters.Add(new FixtureProvider());
         await new SupprocomSecretFileStore(options).UpdateDocumentAsync(settings =>
             [.. settings.Where(setting => setting.Key != "Port"), new SupprocomSecretSetting("Added", "yes")]);
 
@@ -641,7 +683,7 @@ public sealed class SupprocomSecretsTests
     {
         using var directory = new TemporaryDirectory();
         var store = new SupprocomSecretFileStore(
-            new SupprocomSecretFileOptions { Directory = directory.Path });
+            new SupprocomSecretsOptions { File = { Directory = directory.Path } });
         int callbackCount = 0;
         Exception? failure = null;
 
@@ -670,7 +712,7 @@ public sealed class SupprocomSecretsTests
         using var directory = new TemporaryDirectory();
         Write(directory.Path, ".env", "A=one\n");
         var store = new SupprocomSecretFileStore(
-            new SupprocomSecretFileOptions { Directory = directory.Path });
+            new SupprocomSecretsOptions { File = { Directory = directory.Path } });
 
         await RunBlockedUpdateAsync(
             store,
@@ -688,7 +730,7 @@ public sealed class SupprocomSecretsTests
         using var directory = new TemporaryDirectory();
         Write(directory.Path, ".env", "DeleteMe=present\n");
         var store = new SupprocomSecretFileStore(
-            new SupprocomSecretFileOptions { Directory = directory.Path });
+            new SupprocomSecretsOptions { File = { Directory = directory.Path } });
 
         await RunBlockedUpdateAsync(
             store,
@@ -706,7 +748,7 @@ public sealed class SupprocomSecretsTests
         using var directory = new TemporaryDirectory();
         Write(directory.Path, ".env", "A=one\n");
         var store = new SupprocomSecretFileStore(
-            new SupprocomSecretFileOptions { Directory = directory.Path });
+            new SupprocomSecretsOptions { File = { Directory = directory.Path } });
 
         await RunBlockedUpdateAsync(
             store,
@@ -724,7 +766,7 @@ public sealed class SupprocomSecretsTests
         using var directory = new TemporaryDirectory();
         Write(directory.Path, ".env", "A=one\n");
         var store = new SupprocomSecretFileStore(
-            new SupprocomSecretFileOptions { Directory = directory.Path });
+            new SupprocomSecretsOptions { File = { Directory = directory.Path } });
         var secondSawFirst = new TaskCompletionSource<object?>(
             TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -756,32 +798,17 @@ public sealed class SupprocomSecretsTests
         byte[] protectedFixture = Convert.FromBase64String(LegacySharpClawFixtureEnvelopeBase64);
         File.WriteAllBytes(activePath, protectedFixture);
 
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Import = SecretFileImport.JsonWithCommentsOnce,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyPath = keyPath
-        };
-
-        using ServiceProvider services = new ServiceCollection()
-            .AddSupprocomSecretsFileProtectionManagement(new SupprocomSecretsOptions
+            File =
             {
-                File =
-                {
-                    Directory = directory.Path,
-                    Import = SecretFileImport.JsonWithCommentsOnce,
-                    Protection = SecretFileProtection.InstallationBoundAesGcm,
-                    InstallationKeyPath = keyPath
-                }
-            })
-            .BuildServiceProvider();
-        ISecretFileProtectionManager manager = services.GetRequiredService<ISecretFileProtectionManager>();
-        SupprocomSecretFileStore concrete = services.GetRequiredService<SupprocomSecretFileStore>();
-        Assert.That(concrete, Is.SameAs(services.GetRequiredService<ISecretDocumentStore>()));
-        Assert.That(concrete, Is.SameAs(services.GetRequiredService<ISecretDocumentUpdater>()));
-        Assert.That(concrete, Is.SameAs(manager));
-        Assert.Throws<InvalidOperationException>(() => services.GetRequiredService<ISecretStore>());
+                Directory = directory.Path,
+                Import = SecretFileImport.JsonWithCommentsOnce,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyPath = keyPath
+            }
+        };
+        var manager = new SupprocomSecretFileStore(options);
 
         Assert.That(await manager.GetStateAsync(), Is.EqualTo(SecretFileProtectionState.Protected));
         await manager.UnprotectAsync();
@@ -806,12 +833,15 @@ public sealed class SupprocomSecretsTests
         string keyPath = Path.Combine(directory.Path, ".missing.key");
         File.WriteAllBytes(activePath, Convert.FromBase64String(LegacySharpClawFixtureEnvelopeBase64));
         var keyStore = new ThrowingKeyAccessStore();
-        var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+        var store = new SupprocomSecretFileStore(new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyPath = keyPath,
-            InstallationKeyStore = keyStore
+            File =
+            {
+                Directory = directory.Path,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyPath = keyPath,
+                InstallationKeyStore = keyStore
+            }
         });
 
         Assert.That(await store.GetStateAsync(), Is.EqualTo(SecretFileProtectionState.Protected));
@@ -829,11 +859,14 @@ public sealed class SupprocomSecretsTests
         string activePath = Path.Combine(directory.Path, ".env");
         byte[] original = Convert.FromBase64String(LegacySharpClawFixtureEnvelopeBase64);
         File.WriteAllBytes(activePath, original);
-        var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+        var store = new SupprocomSecretFileStore(new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyPath = keyPath
+            File =
+            {
+                Directory = directory.Path,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyPath = keyPath
+            }
         });
 
         SupprocomSecretsException exception = Assert.ThrowsAsync<SupprocomSecretsException>(
@@ -849,10 +882,13 @@ public sealed class SupprocomSecretsTests
     {
         using (var missing = new TemporaryDirectory())
         {
-            var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+            var store = new SupprocomSecretFileStore(new SupprocomSecretsOptions
             {
-                Directory = missing.Path,
-                Protection = SecretFileProtection.InstallationBoundAesGcm
+                File =
+                {
+                    Directory = missing.Path,
+                    Protection = SecretFileProtection.InstallationBoundAesGcm
+                }
             });
             SupprocomSecretsException exception = Assert.ThrowsAsync<SupprocomSecretsException>(
                 async () => await store.UnprotectAsync())!;
@@ -865,11 +901,14 @@ public sealed class SupprocomSecretsTests
             string path = Path.Combine(plaintext.Path, ".env");
             byte[] original = Encoding.UTF8.GetBytes("A=plaintext\n");
             File.WriteAllBytes(path, original);
-            var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+            var store = new SupprocomSecretFileStore(new SupprocomSecretsOptions
             {
-                Directory = plaintext.Path,
-                Protection = SecretFileProtection.InstallationBoundAesGcm,
-                InstallationKeyPath = Path.Combine(plaintext.Path, "key")
+                File =
+                {
+                    Directory = plaintext.Path,
+                    Protection = SecretFileProtection.InstallationBoundAesGcm,
+                    InstallationKeyPath = Path.Combine(plaintext.Path, "key")
+                }
             });
             SupprocomSecretsException exception = Assert.ThrowsAsync<SupprocomSecretsException>(
                 async () => await store.UnprotectAsync())!;
@@ -882,10 +921,13 @@ public sealed class SupprocomSecretsTests
             string path = Path.Combine(mismatch.Path, ".env");
             byte[] original = Encoding.UTF8.GetBytes("A=plaintext\n");
             File.WriteAllBytes(path, original);
-            var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+            var store = new SupprocomSecretFileStore(new SupprocomSecretsOptions
             {
-                Directory = mismatch.Path,
-                Protection = SecretFileProtection.None
+                File =
+                {
+                    Directory = mismatch.Path,
+                    Protection = SecretFileProtection.None
+                }
             });
             SupprocomSecretsException exception = Assert.ThrowsAsync<SupprocomSecretsException>(
                 async () => await store.UnprotectAsync())!;
@@ -898,11 +940,14 @@ public sealed class SupprocomSecretsTests
             string path = Path.Combine(malformed.Path, ".env");
             byte[] original = new byte[] { 1, 2, 3 };
             File.WriteAllBytes(path, original);
-            var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+            var store = new SupprocomSecretFileStore(new SupprocomSecretsOptions
             {
-                Directory = malformed.Path,
-                Protection = SecretFileProtection.InstallationBoundAesGcm,
-                InstallationKeyPath = Path.Combine(malformed.Path, "key")
+                File =
+                {
+                    Directory = malformed.Path,
+                    Protection = SecretFileProtection.InstallationBoundAesGcm,
+                    InstallationKeyPath = Path.Combine(malformed.Path, "key")
+                }
             });
             SupprocomSecretsException exception = Assert.ThrowsAsync<SupprocomSecretsException>(
                 async () => await store.UnprotectAsync())!;
@@ -927,11 +972,14 @@ public sealed class SupprocomSecretsTests
             string activePath = Path.Combine(directory.Path, ".env");
             byte[] original = Convert.FromBase64String(LegacySharpClawFixtureEnvelopeBase64);
             File.WriteAllBytes(activePath, original);
-            var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+            var store = new SupprocomSecretFileStore(new SupprocomSecretsOptions
             {
-                Directory = directory.Path,
-                Protection = SecretFileProtection.InstallationBoundAesGcm,
-                InstallationKeyPath = keyPath
+                File =
+                {
+                    Directory = directory.Path,
+                    Protection = SecretFileProtection.InstallationBoundAesGcm,
+                    InstallationKeyPath = keyPath
+                }
             });
 
             SupprocomSecretsException exception = Assert.ThrowsAsync<SupprocomSecretsException>(
@@ -953,11 +1001,14 @@ public sealed class SupprocomSecretsTests
         string activePath = Path.Combine(directory.Path, ".env");
         byte[] original = Convert.FromBase64String(LegacySharpClawFixtureEnvelopeBase64);
         File.WriteAllBytes(activePath, original);
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyPath = keyPath
+            File =
+            {
+                Directory = directory.Path,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyPath = keyPath
+            }
         };
         SecretFileRuntime.UnprotectBeforeInstallHook = static _ =>
             Task.FromException(new IOException("injected protection-management write failure"));
@@ -986,11 +1037,14 @@ public sealed class SupprocomSecretsTests
         string activePath = Path.Combine(directory.Path, ".env");
         byte[] original = Convert.FromBase64String(LegacySharpClawFixtureEnvelopeBase64);
         File.WriteAllBytes(activePath, original);
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyPath = keyPath
+            File =
+            {
+                Directory = directory.Path,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyPath = keyPath
+            }
         };
         using var cancellation = new CancellationTokenSource();
         SecretFileRuntime.UnprotectBeforeInstallHook = _ =>
@@ -1020,11 +1074,14 @@ public sealed class SupprocomSecretsTests
         File.WriteAllBytes(keyPath, Enumerable.Range(1, 32).Select(value => (byte)value).ToArray());
         string activePath = Path.Combine(directory.Path, ".env");
         File.WriteAllBytes(activePath, Convert.FromBase64String(LegacySharpClawFixtureEnvelopeBase64));
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyPath = keyPath
+            File =
+            {
+                Directory = directory.Path,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyPath = keyPath
+            }
         };
         var entered = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1062,10 +1119,13 @@ public sealed class SupprocomSecretsTests
         byte[] original = Encoding.UTF8.GetBytes("{\"Value\":\"preserve-me\"}\n");
         string activePath = Path.Combine(directory.Path, ".env");
         File.WriteAllBytes(activePath, original);
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Import = SecretFileImport.JsonWithCommentsOnce
+            File =
+            {
+                Directory = directory.Path,
+                Import = SecretFileImport.JsonWithCommentsOnce
+            }
         };
 
         SecretFileRuntime.ImportPreservationBeforeInstallHook = cancel
@@ -1100,7 +1160,7 @@ public sealed class SupprocomSecretsTests
     {
         using var directory = new TemporaryDirectory();
         Write(directory.Path, ".env", "A=value\n");
-        var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions { Directory = directory.Path });
+        var store = new SupprocomSecretFileStore(new SupprocomSecretsOptions { File = { Directory = directory.Path } });
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
 
@@ -1122,7 +1182,7 @@ public sealed class SupprocomSecretsTests
         using var directory = new TemporaryDirectory();
         byte[] original = Encoding.UTF8.GetBytes("not-a-valid-assignment\n");
         File.WriteAllBytes(Path.Combine(directory.Path, ".env"), original);
-        var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions { Directory = directory.Path });
+        var store = new SupprocomSecretFileStore(new SupprocomSecretsOptions { File = { Directory = directory.Path } });
 
         SupprocomSecretsException loadException = Assert.ThrowsAsync<SupprocomSecretsException>(
             async () => await store.LoadAsync())!;
@@ -1149,11 +1209,14 @@ public sealed class SupprocomSecretsTests
         using var protectedDirectory = new TemporaryDirectory();
         byte[] protectedOriginal = Encoding.UTF8.GetBytes("A=protected\n");
         File.WriteAllBytes(Path.Combine(protectedDirectory.Path, ".env"), protectedOriginal);
-        var protectedStore = new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+        var protectedStore = new SupprocomSecretFileStore(new SupprocomSecretsOptions
         {
-            Directory = protectedDirectory.Path,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyStore = new FailingKeyStore()
+            File =
+            {
+                Directory = protectedDirectory.Path,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyStore = new FailingKeyStore()
+            }
         });
         SupprocomSecretsException failedLoad = Assert.ThrowsAsync<SupprocomSecretsException>(
             async () => await protectedStore.LoadAsync())!;
@@ -1181,7 +1244,7 @@ public sealed class SupprocomSecretsTests
             """);
 
         IConfiguration configuration = new ConfigurationBuilder()
-            .AddSupprocomSecrets(options => options.File.Directory = directory.Path)
+            .AddSupprocomSecrets(new SupprocomSecretsOptions { File = { Directory = directory.Path } })
             .Build();
         using ServiceProvider services = new ServiceCollection()
             .AddOptions<AuthOptions>()
@@ -1209,7 +1272,10 @@ public sealed class SupprocomSecretsTests
             }
             """);
 
-        var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions { Directory = directory.Path, Protection = SecretFileProtection.None });
+        var store = new SupprocomSecretFileStore(new SupprocomSecretsOptions
+        {
+            File = { Directory = directory.Path, Protection = SecretFileProtection.None }
+        });
         await store.SetAsync("nested:value", "after");
         Assert.That(
             File.ReadAllText(Path.Combine(directory.Path, ".env")),
@@ -1221,8 +1287,8 @@ public sealed class SupprocomSecretsTests
     {
         using var directory = new TemporaryDirectory();
         Write(directory.Path, ".env", "A=zero\n");
-        var first = new SupprocomSecretFileStore(new SupprocomSecretFileOptions { Directory = directory.Path });
-        var second = new SupprocomSecretFileStore(new SupprocomSecretFileOptions { Directory = directory.Path });
+        var first = new SupprocomSecretFileStore(new SupprocomSecretsOptions { File = { Directory = directory.Path } });
+        var second = new SupprocomSecretFileStore(new SupprocomSecretsOptions { File = { Directory = directory.Path } });
 
         await Task.WhenAll(first.SetAsync("A", "one"), second.SetAsync("B", "two"));
 
@@ -1242,11 +1308,14 @@ public sealed class SupprocomSecretsTests
             using var directory = new TemporaryDirectory();
             Write(directory.Path, ".env", "A=old\nC=kept\n");
             var keyStore = new BlockingInstallationKeyStore();
-            var options = new SupprocomSecretFileOptions
+            var options = new SupprocomSecretsOptions
             {
-                Directory = directory.Path,
-                Protection = SecretFileProtection.InstallationBoundAesGcm,
-                InstallationKeyStore = keyStore
+                File =
+                {
+                    Directory = directory.Path,
+                    Protection = SecretFileProtection.InstallationBoundAesGcm,
+                    InstallationKeyStore = keyStore
+                }
             };
             var mutator = new SupprocomSecretFileStore(options);
             var replacer = new SupprocomSecretFileStore(options);
@@ -1279,12 +1348,15 @@ public sealed class SupprocomSecretsTests
         using var directory = new TemporaryDirectory();
         Write(directory.Path, ".env", "{\"Imported\":\"value\"}\n");
         var keyStore = new BlockingInstallationKeyStore();
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Import = SecretFileImport.JsonWithCommentsOnce,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyStore = keyStore
+            File =
+            {
+                Directory = directory.Path,
+                Import = SecretFileImport.JsonWithCommentsOnce,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyStore = keyStore
+            }
         };
         var importer = new SupprocomSecretFileStore(options);
         var mutator = new SupprocomSecretFileStore(options);
@@ -1315,12 +1387,15 @@ public sealed class SupprocomSecretsTests
         Write(directory.Path, ".env", "not-a-valid-assignment\n");
         Write(directory.Path, ".env.template", "Recovered=value\n");
         var keyStore = new BlockingInstallationKeyStore();
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Recovery = SecretFileRecovery.QuarantineAndRestoreTemplate,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyStore = keyStore
+            File =
+            {
+                Directory = directory.Path,
+                Recovery = SecretFileRecovery.QuarantineAndRestoreTemplate,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyStore = keyStore
+            }
         };
         var recovery = new SupprocomSecretFileStore(options);
         var mutator = new SupprocomSecretFileStore(options);
@@ -1351,7 +1426,7 @@ public sealed class SupprocomSecretsTests
         using var directory = new TemporaryDirectory();
         byte[] original = Encoding.UTF8.GetBytes("Existing=unchanged\n");
         File.WriteAllBytes(Path.Combine(directory.Path, ".env"), original);
-        var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions { Directory = directory.Path });
+        var store = new SupprocomSecretFileStore(new SupprocomSecretsOptions { File = { Directory = directory.Path } });
 
         SupprocomSecretsException exception = Assert.ThrowsAsync<SupprocomSecretsException>(
             async () => await store.ReplaceDocumentAsync("SUPPROCOM_SECRET_SOURCE=env://\n"))!;
@@ -1366,7 +1441,7 @@ public sealed class SupprocomSecretsTests
         using var templateDirectory = new TemporaryDirectory();
         Write(templateDirectory.Path, ".env.template", "SUPPROCOM_SECRET_SOURCE=env://\n");
         var templateStore = new SupprocomSecretFileStore(
-            new SupprocomSecretFileOptions { Directory = templateDirectory.Path });
+            new SupprocomSecretsOptions { File = { Directory = templateDirectory.Path } });
 
         SupprocomSecretsException templateException = Assert.ThrowsAsync<SupprocomSecretsException>(
             async () => await templateStore.LoadAsync())!;
@@ -1376,10 +1451,13 @@ public sealed class SupprocomSecretsTests
         using var importDirectory = new TemporaryDirectory();
         byte[] original = Encoding.UTF8.GetBytes("{\"SUPPROCOM_SECRET_SOURCE\":\"env://\"}");
         File.WriteAllBytes(Path.Combine(importDirectory.Path, ".env"), original);
-        var importStore = new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+        var importStore = new SupprocomSecretFileStore(new SupprocomSecretsOptions
         {
-            Directory = importDirectory.Path,
-            Import = SecretFileImport.JsonWithCommentsOnce
+            File =
+            {
+                Directory = importDirectory.Path,
+                Import = SecretFileImport.JsonWithCommentsOnce
+            }
         });
 
         SupprocomSecretsException importException = Assert.ThrowsAsync<SupprocomSecretsException>(
@@ -1395,11 +1473,14 @@ public sealed class SupprocomSecretsTests
         using var directory = new TemporaryDirectory();
         string keyPath = Path.Combine(directory.Path, "installation.key");
         Write(directory.Path, ".env", "ApiKey=initial\n");
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyPath = keyPath
+            File =
+            {
+                Directory = directory.Path,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyPath = keyPath
+            }
         };
         var store = new SupprocomSecretFileStore(options);
 
@@ -1423,11 +1504,14 @@ public sealed class SupprocomSecretsTests
         byte[] unreadable = Encoding.UTF8.GetBytes("not-an-assignment\n");
         File.WriteAllBytes(Path.Combine(directory.Path, ".env"), unreadable);
         Write(directory.Path, ".env.template", "Recovered=yes\n");
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Protection = SecretFileProtection.None,
-            Recovery = SecretFileRecovery.QuarantineAndRestoreTemplate
+            File =
+            {
+                Directory = directory.Path,
+                Protection = SecretFileProtection.None,
+                Recovery = SecretFileRecovery.QuarantineAndRestoreTemplate
+            }
         };
 
         IReadOnlyDictionary<string, string> values = await new SupprocomSecretFileStore(options).LoadAsync();
@@ -1446,12 +1530,15 @@ public sealed class SupprocomSecretsTests
         byte[] original = Encoding.UTF8.GetBytes("not-an-assignment\n");
         File.WriteAllBytes(Path.Combine(directory.Path, ".env"), original);
         Write(directory.Path, ".env.template", "Recovered=yes\n");
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Recovery = SecretFileRecovery.QuarantineAndRestoreTemplate,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyStore = new FailingKeyStore()
+            File =
+            {
+                Directory = directory.Path,
+                Recovery = SecretFileRecovery.QuarantineAndRestoreTemplate,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyStore = new FailingKeyStore()
+            }
         };
 
         SupprocomSecretsException exception = Assert.ThrowsAsync<SupprocomSecretsException>(
@@ -1460,26 +1547,6 @@ public sealed class SupprocomSecretsTests
         Assert.That(exception.Code, Is.EqualTo("InstallationKeyUnavailable"));
         Assert.That(File.ReadAllBytes(Path.Combine(directory.Path, ".env")), Is.EqualTo(original));
         Assert.That(Directory.GetFiles(directory.Path, ".unreadable-*"), Has.Length.EqualTo(0));
-    }
-
-    [Test]
-    public void ConfigurationHonorsExplicitStartupCancellation()
-    {
-        using var directory = new TemporaryDirectory();
-        Write(directory.Path, ".env", "SUPPROCOM_SECRET_SOURCE=slow://vault/application\n");
-        using var cancellation = new CancellationTokenSource();
-        cancellation.Cancel();
-
-        SupprocomSecretsException exception = Assert.Throws<SupprocomSecretsException>(() => new ConfigurationBuilder()
-            .AddSupprocomSecretsProvider(new SlowProvider())
-            .AddSupprocomSecrets(options =>
-            {
-                options.File.Directory = directory.Path;
-                options.StartupCancellationToken = cancellation.Token;
-            })
-            .Build())!;
-
-        Assert.That(exception.Code, Is.EqualTo("ConfigurationLoadCancelled"));
     }
 
     [Test]
@@ -1650,11 +1717,14 @@ public sealed class SupprocomSecretsTests
         UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         File.SetUnixFileMode(activePath, mode);
 
-        await new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+        await new SupprocomSecretFileStore(new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyPath = keyPath
+            File =
+            {
+                Directory = directory.Path,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyPath = keyPath
+            }
         }).UnprotectAsync();
 
         Assert.That(File.GetUnixFileMode(activePath), Is.EqualTo(mode));
@@ -1686,11 +1756,14 @@ public sealed class SupprocomSecretsTests
         string beforeSddl = before.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
         bool beforeProtected = before.AreAccessRulesProtected;
 
-        await new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+        await new SupprocomSecretFileStore(new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyPath = keyPath
+            File =
+            {
+                Directory = directory.Path,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyPath = keyPath
+            }
         }).UnprotectAsync();
 
         FileSecurity after = new FileInfo(activePath).GetAccessControl(AccessControlSections.Access);
@@ -1846,15 +1919,16 @@ public sealed class SupprocomSecretsTests
             """,
             new UTF8Encoding(false));
 
-        IConfiguration configuration = new ConfigurationBuilder()
-            .AddSupprocomSecrets(options =>
-            {
-                options.File.Directory = directory.Path;
-                options.ProviderManifestPath = manifest;
-            })
-            .Build();
+        ISecretStoreProvider? provider = ProviderResolver.LoadFromManifest(
+            manifest,
+            "manifest",
+            name => Assembly.Load(new AssemblyName(name)));
 
-        Assert.That(configuration["Manifest:Value"], Is.EqualTo("from-manifest"));
+        Assert.That(provider, Is.TypeOf<ManifestProvider>());
+        ISecretStore store = await provider!.OpenAsync(new Uri("manifest://vault/application"));
+        IReadOnlyDictionary<string, string> values = await store.LoadAsync();
+
+        Assert.That(values["Manifest:Value"], Is.EqualTo("from-manifest"));
     }
 
     [Test]
@@ -1877,13 +1951,11 @@ public sealed class SupprocomSecretsTests
         string manifest = Path.Combine(directory.Path, "supprocom-secrets.providers.json");
         File.WriteAllText(manifest, manifestText, new UTF8Encoding(false));
 
-        SupprocomSecretsException exception = Assert.Throws<SupprocomSecretsException>(() => new ConfigurationBuilder()
-            .AddSupprocomSecrets(options =>
-            {
-                options.File.Directory = directory.Path;
-                options.ProviderManifestPath = manifest;
-            })
-            .Build())!;
+        SupprocomSecretsException exception = Assert.Throws<SupprocomSecretsException>(
+            () => ProviderResolver.LoadFromManifest(
+                manifest,
+                "manifest",
+                name => Assembly.Load(new AssemblyName(name))))!;
 
         Assert.That(exception.Code, Is.EqualTo(code));
         Assert.That(exception.ToString(), Does.Not.Contain("secret-value"));
@@ -1912,13 +1984,11 @@ public sealed class SupprocomSecretsTests
             """,
             new UTF8Encoding(false));
 
-        SupprocomSecretsException exception = Assert.Throws<SupprocomSecretsException>(() => new ConfigurationBuilder()
-            .AddSupprocomSecrets(options =>
-            {
-                options.File.Directory = directory.Path;
-                options.ProviderManifestPath = manifest;
-            })
-            .Build())!;
+        SupprocomSecretsException exception = Assert.Throws<SupprocomSecretsException>(
+            () => ProviderResolver.LoadFromManifest(
+                manifest,
+                "ctor",
+                name => Assembly.Load(new AssemblyName(name))))!;
 
         Assert.That(exception.Code, Is.EqualTo("ProviderInstantiationFailed"));
         Assert.That(exception.ToString(), Does.Not.Contain("secret-value"));
@@ -1944,7 +2014,7 @@ public sealed class SupprocomSecretsTests
 
         var exception = Assert.Throws<SupprocomSecretsException>(() => new ConfigurationBuilder()
             .AddSupprocomSecretsProvider(new FailingProvider())
-            .AddSupprocomSecrets(options => options.File.Directory = directory.Path)
+            .AddSupprocomSecrets(new SupprocomSecretsOptions { File = { Directory = directory.Path } })
             .Build());
 
         Assert.That(exception!.Code, Is.EqualTo("ProviderLoadFailed"));
@@ -1960,10 +2030,10 @@ public sealed class SupprocomSecretsTests
         Write(directory.Path, ".env", "SUPPROCOM_SECRET_SOURCE=slow://vault/application\n");
         var exception = Assert.Throws<SupprocomSecretsException>(() => new ConfigurationBuilder()
             .AddSupprocomSecretsProvider(new SlowProvider())
-            .AddSupprocomSecrets(options =>
+            .AddSupprocomSecrets(new SupprocomSecretsOptions
             {
-                options.File.Directory = directory.Path;
-                options.ProviderLoadTimeout = TimeSpan.FromMilliseconds(20);
+                File = { Directory = directory.Path },
+                ProviderLoadTimeout = TimeSpan.FromMilliseconds(20)
             })
             .Build());
 
@@ -1987,12 +2057,15 @@ public sealed class SupprocomSecretsTests
         byte[] original = SecretFileProtectionCodec.Encrypt(json, key);
         File.WriteAllBytes(Path.Combine(directory.Path, ".env"), original);
 
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Import = SecretFileImport.JsonWithCommentsOnce,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyPath = keyPath
+            File =
+            {
+                Directory = directory.Path,
+                Import = SecretFileImport.JsonWithCommentsOnce,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyPath = keyPath
+            }
         };
         IReadOnlyDictionary<string, string> values = await new SupprocomSecretFileStore(options).LoadAsync();
 
@@ -2022,12 +2095,15 @@ public sealed class SupprocomSecretsTests
         string activePath = Path.Combine(directory.Path, ".env");
         File.WriteAllBytes(activePath, original);
 
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Import = SecretFileImport.JsonWithCommentsOnce,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyPath = keyPath
+            File =
+            {
+                Directory = directory.Path,
+                Import = SecretFileImport.JsonWithCommentsOnce,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyPath = keyPath
+            }
         };
 
         IReadOnlyDictionary<string, string> values =
@@ -2064,7 +2140,7 @@ public sealed class SupprocomSecretsTests
         var provider = new FixtureProvider();
         IConfiguration configuration = new ConfigurationBuilder()
             .AddSupprocomSecretsProvider(provider)
-            .AddSupprocomSecrets(options => options.File.Directory = directory.Path)
+            .AddSupprocomSecrets(new SupprocomSecretsOptions { File = { Directory = directory.Path } })
             .Build();
 
         Assert.That(configuration["Database:Password"], Is.EqualTo("provider-value"));
@@ -2187,24 +2263,24 @@ public sealed class SupprocomSecretsTests
             Empty=
             """;
 
-        SupprocomSecretDocument document = SupprocomSecretDocument.Parse(dotenv);
+        ParsedSecretDocument document = SecretDocumentParser.Parse(dotenv, "<detached>");
 
         Assert.That(
-            document.Settings.Select(setting => setting.Key),
+            document.Values.Keys,
             Is.EqualTo(new[] { "First", "Nested:Key", "Empty" }));
-        Assert.That(document.Settings[0].Value, Is.EqualTo("one=two"));
-        Assert.That(document.Settings[1].Value, Is.EqualTo("  # = \"quoted\" \\ tail  "));
-        Assert.That(document.Settings[2].Value, Is.EqualTo(string.Empty));
+        Assert.That(document.Values["First"], Is.EqualTo("one=two"));
+        Assert.That(document.Values["Nested:Key"], Is.EqualTo("  # = \"quoted\" \\ tail  "));
+        Assert.That(document.Values["Empty"], Is.EqualTo(string.Empty));
 
-        string serialized = document.Serialize();
+        string serialized = SecretDocumentSerializer.Serialize(document.Values);
         Assert.That(serialized, Does.Contain("First=\"one=two\""));
         Assert.That(
             serialized,
-            Does.Contain($"Nested__Key={EnvGrammar.WriteValue(document.Settings[1].Value)}"));
+            Does.Contain($"Nested__Key={EnvGrammar.WriteValue(document.Values["Nested:Key"])}"));
 
-        SupprocomSecretDocument reparsed = SupprocomSecretDocument.Parse(serialized);
+        ParsedSecretDocument reparsed = SecretDocumentParser.Parse(serialized, "<detached>");
         Assert.That(
-            reparsed.Settings.Select(setting => (setting.Key, setting.Value)),
+            reparsed.Values.Select(item => (item.Key, item.Value)),
             Is.EqualTo(new[]
             {
                 ("Empty", string.Empty),
@@ -2216,14 +2292,14 @@ public sealed class SupprocomSecretsTests
     [Test]
     public void DetachedDocumentNormalizesColonPathsAndOrdersCanonicalOutput()
     {
-        var settings = new[]
-        {
-            new SupprocomSecretSetting("z:Key", "z"),
-            new SupprocomSecretSetting("A:First", "a"),
-            new SupprocomSecretSetting("m:Middle", "m")
-        };
+        KeyValuePair<string, string>[] settings =
+        [
+            new("z:Key", "z"),
+            new("A:First", "a"),
+            new("m:Middle", "m")
+        ];
 
-        string serialized = SupprocomSecretDocument.Serialize(settings);
+        string serialized = SecretDocumentSerializer.Serialize(settings);
         string[] lines = serialized
             .Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(line => line.TrimEnd('\r'))
@@ -2236,9 +2312,9 @@ public sealed class SupprocomSecretsTests
             "z__Key=\"z\""
         }));
 
-        SupprocomSecretDocument reparsed = SupprocomSecretDocument.Parse(serialized);
+        ParsedSecretDocument reparsed = SecretDocumentParser.Parse(serialized, "<detached>");
         Assert.That(
-            reparsed.Settings.Select(setting => setting.Key),
+            reparsed.Values.Keys,
             Is.EqualTo(new[] { "A:First", "m:Middle", "z:Key" }));
     }
 
@@ -2246,15 +2322,15 @@ public sealed class SupprocomSecretsTests
     public void DetachedDocumentRejectsCaseInsensitiveDuplicatesAndInvalidAssignments()
     {
         SupprocomSecretsException parsedDuplicate = Assert.Throws<SupprocomSecretsException>(
-            () => SupprocomSecretDocument.Parse("Auth__Key=one\nauth__key=two\n"))!;
+            () => SecretDocumentParser.Parse("Auth__Key=one\nauth__key=two\n", "<detached>"))!;
         Assert.That(parsedDuplicate.Code, Is.EqualTo("DuplicateDotenvKey"));
 
         SupprocomSecretsException serializedDuplicate = Assert.Throws<SupprocomSecretsException>(
-            () => SupprocomSecretDocument.Serialize(new[]
-            {
-                new SupprocomSecretSetting("Auth:Key", "one"),
-                new SupprocomSecretSetting("auth:key", "two")
-            }))!;
+            () => SecretDocumentSerializer.Serialize(
+            [
+                new KeyValuePair<string, string>("Auth:Key", "one"),
+                new KeyValuePair<string, string>("auth:key", "two")
+            ]))!;
         Assert.That(serializedDuplicate.Code, Is.EqualTo("DuplicateDotenvKey"));
 
         AssertDetachedParseCode("not-an-assignment", "InvalidDotenvAssignment");
@@ -2263,63 +2339,32 @@ public sealed class SupprocomSecretsTests
         AssertDetachedParseCode("Key=\"unterminated", "InvalidQuotedValue");
 
         SupprocomSecretsException serializedInvalid = Assert.Throws<SupprocomSecretsException>(
-            () => SupprocomSecretDocument.Serialize(new[]
-            {
-                new SupprocomSecretSetting("Bad Key", "value")
-            }))!;
+            () => SecretDocumentParser.Parse(
+                SecretDocumentSerializer.Serialize([new KeyValuePair<string, string>("Bad Key", "value")]),
+                "<detached>"))!;
         Assert.That(serializedInvalid.Code, Is.EqualTo("InvalidDotenvKey"));
     }
 
     [Test]
     public void DetachedDocumentRejectsReservedDirectivesWithoutLeakingValues()
     {
-        SupprocomSecretsException source = Assert.Throws<SupprocomSecretsException>(
-            () => SupprocomSecretDocument.Parse(
-                "SUPPROCOM_SECRET_SOURCE=wincred://Supprocom/Test\n"))!;
-        Assert.That(source.Code, Is.EqualTo("DetachedStructuredEditingUnsupported"));
-
         const string localSecret = "detached-local-secret";
-        SupprocomSecretsException local = Assert.Throws<SupprocomSecretsException>(
-            () => SupprocomSecretDocument.Parse(
-                $$"""
-                SUPPROCOM_LOCAL_OPTIONS={"Token":"{{localSecret}}"}
-                """))!;
-        Assert.That(local.Code, Is.EqualTo("DetachedStructuredEditingUnsupported"));
-        Assert.That(local.Message, Does.Not.Contain(localSecret));
-
         SupprocomSecretsException serialized = Assert.Throws<SupprocomSecretsException>(
-            () => SupprocomSecretDocument.Serialize(new[]
-            {
-                new SupprocomSecretSetting("SUPPROCOM_SECRET_SOURCE", "wincred://Supprocom/Test")
-            }))!;
+            () => SecretDocumentSerializer.Serialize(
+                [new KeyValuePair<string, string>("SUPPROCOM_SECRET_SOURCE", "wincred://Supprocom/Test")]))!;
         Assert.That(serialized.Code, Is.EqualTo("DetachedStructuredEditingUnsupported"));
 
         SupprocomSecretsException serializedLocal = Assert.Throws<SupprocomSecretsException>(
-            () => SupprocomSecretDocument.Serialize(new[]
-            {
-                new SupprocomSecretSetting("SUPPROCOM_LOCAL_OPTIONS", localSecret)
-            }))!;
+            () => SecretDocumentSerializer.Serialize(
+                [new KeyValuePair<string, string>("SUPPROCOM_LOCAL_OPTIONS", localSecret)]))!;
         Assert.That(serializedLocal.Code, Is.EqualTo("DetachedStructuredEditingUnsupported"));
         Assert.That(serializedLocal.Message, Does.Not.Contain(localSecret));
-    }
-
-    [Test]
-    public void DetachedDocumentHasNoFileProviderOrKeySideEffects()
-    {
-        using var directory = new TemporaryDirectory();
-        string[] before = Directory.GetFiles(directory.Path, "*", SearchOption.AllDirectories);
-
-        SupprocomSecretDocument document = SupprocomSecretDocument.Parse("Value=detached\n");
-        _ = SupprocomSecretDocument.Serialize(document.Settings);
-
-        string[] after = Directory.GetFiles(directory.Path, "*", SearchOption.AllDirectories);
-        Assert.That(after, Is.EqualTo(before));
     }
 
     private static void AssertDetachedParseCode(string dotenv, string expectedCode)
     {
         SupprocomSecretsException exception = Assert.Throws<SupprocomSecretsException>(
-            () => SupprocomSecretDocument.Parse(dotenv))!;
+            () => SecretDocumentParser.Parse(dotenv, "<detached>"))!;
         Assert.That(exception.Code, Is.EqualTo(expectedCode));
     }
 
@@ -2341,13 +2386,16 @@ public sealed class SupprocomSecretsTests
         ConfigureRestrictivePermissions(activePath);
         PermissionEvidence beforePermissions = CapturePermissions(activePath);
 
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Protection = protectedInput
-                ? SecretFileProtection.InstallationBoundAesGcm
-                : SecretFileProtection.None,
-            InstallationKeyPath = keyPath
+            File =
+            {
+                Directory = directory.Path,
+                Protection = protectedInput
+                    ? SecretFileProtection.InstallationBoundAesGcm
+                    : SecretFileProtection.None,
+                InstallationKeyPath = keyPath
+            }
         };
 
         Exception? failure = null;
@@ -2384,11 +2432,14 @@ public sealed class SupprocomSecretsTests
         Exception? failure = null;
         try
         {
-            await new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+            await new SupprocomSecretFileStore(new SupprocomSecretsOptions
             {
-                Directory = directory.Path,
-                Protection = SecretFileProtection.InstallationBoundAesGcm,
-                InstallationKeyStore = new FailOnCallKeyStore(key, failOnCall: 1)
+                File =
+                {
+                    Directory = directory.Path,
+                    Protection = SecretFileProtection.InstallationBoundAesGcm,
+                    InstallationKeyStore = new FailOnCallKeyStore(key, failOnCall: 1)
+                }
             }).UpdateDocumentAsync(snapshot =>
             {
                 callbackCount++;
@@ -2511,11 +2562,14 @@ public sealed class SupprocomSecretsTests
         using var directory = new TemporaryDirectory();
         byte[] original = Encoding.UTF8.GetBytes("A=old\nB=kept\n");
         File.WriteAllBytes(Path.Combine(directory.Path, ".env"), original);
-        var options = new SupprocomSecretFileOptions
+        var options = new SupprocomSecretsOptions
         {
-            Directory = directory.Path,
-            Protection = SecretFileProtection.InstallationBoundAesGcm,
-            InstallationKeyStore = new FailingKeyStore()
+            File =
+            {
+                Directory = directory.Path,
+                Protection = SecretFileProtection.InstallationBoundAesGcm,
+                InstallationKeyStore = new FailingKeyStore()
+            }
         };
 
         SupprocomSecretsException exception = Assert.ThrowsAsync<SupprocomSecretsException>(

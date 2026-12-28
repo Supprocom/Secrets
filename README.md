@@ -47,7 +47,7 @@ Mail__Password="encrypted:v1:e17d39eb:bgCVfuAct+ELhnc68SnUwDB0…"
   a password there in another way, such as `password: made-up`.
 - **Copies such as `.env.bak`** aren't touched, but the app names them at every start until you delete them or move them away.
 - **While you develop,** a plain file stays plain. That's when `DOTNET_ENVIRONMENT` or `ASPNETCORE_ENVIRONMENT` is `Development`.
-- **To keep a plain file everywhere,** use `AddSupprocomSecrets(options => options.File.Protection = SecretFileProtection.None)`.
+- **To keep a plain file everywhere,** use `AddSupprocomSecrets(new() { File = { Protection = SecretFileProtection.None } })`.
 
 The key is created in the data folder of the account that runs the app. The app tells you where. Back it up: without it, the values can't be
 read. A program running as the same account, or an administrator, can read the key. Encryption can't prevent that.
@@ -67,6 +67,7 @@ SUPPROCOM_SECRET_SOURCE=azure-keyvault://<your-vault>
 ```
 
 - **No `.env` at all?** Set the same line as an environment variable.
+- **If installations should be able to get a store later, without a new build,** set `options.InstalledProvidersDirectory = "SecretProviders"`. To add the store, publish a class library that references the adapter's package and sets `<SupprocomWriteInstalledProviders>true</SupprocomWriteInstalledProviders>`, and copy the output into `SecretProviders/azure-keyvault/` beside the app.
 - **Sign-in** is Azure's standard one: a managed identity, `az login` or the `AZURE_…` variables.
 - **If both have a setting,** the vault's value is used, and the app names the settings in `.env` that aren't.
 - **If a secret can't be read,** the app doesn't start, and the error says why: sign-in, access, no such vault or no answer.

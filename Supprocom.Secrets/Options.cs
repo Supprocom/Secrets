@@ -32,8 +32,6 @@ public sealed class SupprocomSecretsOptions
 
     public bool FileOverridesProcessEnvironment { get; set; }
 
-    public string? ProviderManifestPath { get; set; }
-
     /// <summary>
     /// A folder inside the app's folder, such as <c>SecretProviders</c>, from which an installed app may load an adapter
     /// that it was built without: <c>SecretProviders/azure-keyvault/</c> with the published adapter in it. It's off while
@@ -57,8 +55,6 @@ public sealed class SupprocomSecretsOptions
     public bool RemoveOverriddenLineOnSave { get; set; }
 
     public TimeSpan ProviderLoadTimeout { get; set; } = TimeSpan.FromSeconds(30);
-
-    public CancellationToken StartupCancellationToken { get; set; }
 
     private readonly List<SupprocomSecretsNotice> _notices = [];
 
@@ -95,20 +91,16 @@ public sealed class SupprocomSecretsOptions
         OnNotice(notice);
     }
 
-    /// <summary>
-    /// The names of settings in the environment files that aren't used, because the selected provider has them too.
-    /// Filled when the configuration loads.
-    /// </summary>
-    public IReadOnlyList<string> OverriddenKeys { get; internal set; } = [];
-
     /// <summary>The names the selected provider had when the configuration loaded.</summary>
     internal IReadOnlySet<string>? ProviderKeys { get; set; }
-
-    public IList<ISecretStoreProvider> ProviderAdapters { get; } = new List<ISecretStoreProvider>();
 }
 
 public sealed class SupprocomSecretFileOptions
 {
+    internal SupprocomSecretFileOptions()
+    {
+    }
+
     public string? Directory { get; set; }
 
     public string ActiveName { get; set; } = ".env";
@@ -118,8 +110,6 @@ public sealed class SupprocomSecretFileOptions
     public string TemplateName { get; set; } = ".env.template";
 
     public string DevelopmentTemplateName { get; set; } = ".dev.env.template";
-
-    public string DevelopmentReplacementTemplateName { get; set; } = ".env.development.template";
 
     public SecretFileImport Import { get; set; } = SecretFileImport.None;
 
@@ -141,9 +131,6 @@ public sealed class SupprocomSecretFileOptions
 
     /// <summary>How long to wait for another process that is changing the files.</summary>
     public TimeSpan LockTimeout { get; set; } = TimeSpan.FromSeconds(30);
-
-    /// <summary>The pause between two attempts to enter while another process is changing the files.</summary>
-    public TimeSpan LockRetryDelay { get; set; } = TimeSpan.FromMilliseconds(20);
 
     public string? InstallationKeyPath { get; set; }
 

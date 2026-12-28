@@ -13,6 +13,12 @@ public sealed class PackageAcceptanceTests
     internal static string PackageVersion { get; } = typeof(SupprocomSecretsOptions).Assembly
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion.Split('+')[0];
 
+    internal static string VersionOf(string package) =>
+        (package == "Supprocom.Secrets.AzureKeyVault"
+            ? typeof(Supprocom.Secrets.AzureKeyVault.AzureKeyVaultProvider).Assembly
+            : typeof(SupprocomSecretsOptions).Assembly)
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion.Split('+')[0];
+
     /// <summary>The packages of the current sources, packed once for the whole run.</summary>
     internal static Lazy<string> Feed { get; } = new(() =>
     {
@@ -26,7 +32,7 @@ public sealed class PackageAcceptanceTests
         return feed;
     });
 
-    private const string Overlay = "overlay", Replacement = "replacement", Protection = "protection", Detached = "detached",
+    private const string Overlay = "overlay", Replacement = "replacement", Protection = "protection",
         Atomic = "atomic-update", Ambiguous = "ambiguous";
 
     // The apps lie side by side, so that one restore and one build serve them all.
@@ -43,10 +49,9 @@ public sealed class PackageAcceptanceTests
         Write(Path.Combine(root.Path, "ambiguous-consumer", "Environment", ".dev.env.template"), "Smoke__Overlay=overlay\n");
         Write(Path.Combine(root.Path, "ambiguous-consumer", "Environment", ".env.development.template"), "Smoke__Mode=replacement\n");
         CreateProtectionConsumer(root.Path);
-        CreateDetachedConsumer(root.Path);
         CreateAtomicUpdateConsumer(root.Path);
 
-        string[] built = [Project(Overlay), Project(Replacement), Project(Protection), Project(Detached), Project(Atomic)];
+        string[] built = [Project(Overlay), Project(Replacement), Project(Protection), Project(Atomic)];
         WriteSolution(Path.Combine(root.Path, "Restore.slnx"), [.. built, Project(Ambiguous)]);
         WriteSolution(Path.Combine(root.Path, "Build.slnx"), built);
         WriteSolution(Path.Combine(root.Path, "Publish.slnx"), [Project(Overlay), Project(Replacement)]);
@@ -139,7 +144,7 @@ public sealed class PackageAcceptanceTests
         Assert.That(restore.ExitCode, Is.Not.EqualTo(0));
         // Only this app's lines count: the adapter's app also hears about the core package.
         string own = string.Join('\n', restore.CombinedOutput.Split('\n').Where(line => line.Contains($"Older.{package}.csproj", StringComparison.Ordinal)));
-        Assert.That(own, Does.Contain($"NU1202: Package {package} {PackageVersion} is not compatible with net8.0").And.Contain("supports: net10.0"),
+        Assert.That(own, Does.Contain($"NU1202: Package {package} {VersionOf(package)} is not compatible with net8.0").And.Contain("supports: net10.0"),
             restore.CombinedOutput);
     }
 
@@ -222,20 +227,6 @@ public sealed class PackageAcceptanceTests
     }
 
     [Test]
-    public void FreshPackageReferenceDetachedDocumentConsumerUsesPublicCodec()
-    {
-        string consumer = Path.Combine(BuiltApps(), "detached-consumer");
-
-        ProcessResult run = RunProcess(
-            "dotnet",
-            "Consumer.dll",
-            Path.Combine(consumer, "bin", "Debug", "net10.0"),
-            expectedExitCode: 0,
-            environment: NuGetEnvironment(Path.GetDirectoryName(consumer)!));
-        Assert.That(run.StandardOutput, Does.Contain("one=two|edited"));
-    }
-
-    [Test]
     public void FreshPackageReferenceAtomicDocumentUpdateRunsWithoutProjectReferences()
     {
         string consumer = Path.Combine(BuiltApps(), "atomic-update-consumer");
@@ -254,13 +245,12 @@ public sealed class PackageAcceptanceTests
     private static void CreateProtectionConsumer(string root)
     {
         string directory = Path.Combine(root, "protection-consumer");
-        WriteProject(Path.Combine(directory, "protection.csproj"), "Supprocom.Secrets", "Microsoft.Extensions.Configuration", "Microsoft.Extensions.DependencyInjection");
+        WriteProject(Path.Combine(directory, "protection.csproj"), "Supprocom.Secrets", "Microsoft.Extensions.Configuration");
         Write(
             Path.Combine(directory, "Program.cs"),
             """
             using System.Text;
             using Microsoft.Extensions.Configuration;
-            using Microsoft.Extensions.DependencyInjection;
             using Supprocom.Secrets;
 
             const string legacyKey = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
@@ -283,10 +273,7 @@ public sealed class PackageAcceptanceTests
             options.File.Protection = SecretFileProtection.InstallationBoundAesGcm;
             options.File.InstallationKeyPath = keyPath;
 
-            using ServiceProvider services = new ServiceCollection()
-                .AddSupprocomSecretsFileProtectionManagement(options)
-                .BuildServiceProvider();
-            ISecretFileProtectionManager manager = services.GetRequiredService<ISecretFileProtectionManager>();
+            var manager = new SupprocomSecretFileStore(options);
             SecretFileProtectionState before = await manager.GetStateAsync();
             await manager.UnprotectAsync();
             SecretFileProtectionState unlocked = await manager.GetStateAsync();
@@ -314,13 +301,16 @@ public sealed class PackageAcceptanceTests
                 Path.Combine(environment, ".env"),
                 "Unrelated=keep\nExternalModules__0__Path=/existing/module\nExternalModules__0__Enabled=true\n");
 
-            var options = new SupprocomSecretFileOptions
+            var options = new SupprocomSecretsOptions
             {
-                Directory = environment,
-                Protection = SecretFileProtection.InstallationBoundAesGcm,
-                InstallationKeyPath = Path.Combine(environment, "installation.key")
+                File =
+                {
+                    Directory = environment,
+                    Protection = SecretFileProtection.InstallationBoundAesGcm,
+                    InstallationKeyPath = Path.Combine(environment, "installation.key")
+                }
             };
-            ISecretDocumentUpdater updater = new SupprocomSecretFileStore(options);
+            var updater = new SupprocomSecretFileStore(options);
             await updater.UpdateDocumentAsync(snapshot =>
             {
                 int index = 0;
@@ -354,32 +344,6 @@ public sealed class PackageAcceptanceTests
                 $"{restartedValues["ExternalModules:1:Enabled"]}");
             """,
             encoding: new UTF8Encoding(false));
-    }
-
-    private static void CreateDetachedConsumer(string root)
-    {
-        string directory = Path.Combine(root, "detached-consumer");
-        WriteProject(Path.Combine(directory, "detached.csproj"), "Supprocom.Secrets");
-        Write(
-            Path.Combine(directory, "Program.cs"),
-            """
-            using Supprocom.Secrets;
-
-            SupprocomSecretDocument document = SupprocomSecretDocument.Parse(
-                "Simple=one=two\nNested__Value=\"quoted # value\"\n");
-            var edited = document.Settings
-                .Select(setting => setting.Key == "Nested:Value"
-                    ? setting with { Value = "edited" }
-                    : setting)
-                .ToArray();
-            string serialized = SupprocomSecretDocument.Serialize(edited);
-            SupprocomSecretDocument reparsed = SupprocomSecretDocument.Parse(serialized);
-            string simple = reparsed.Settings.Single(setting => setting.Key == "Simple").Value;
-            string nested = reparsed.Settings.Single(setting => setting.Key == "Nested:Value").Value;
-            Console.WriteLine($"{simple}|{nested}");
-            """,
-            encoding: new UTF8Encoding(false));
-
     }
 
     private static void CreateConsumer(string root, string name, bool publish = false)
@@ -422,7 +386,7 @@ public sealed class PackageAcceptanceTests
               </PropertyGroup>
               <ItemGroup>
             {string.Concat(packages.Select(package =>
-                $"    <PackageReference Include=\"{package}\" Version=\"{(package.StartsWith("Supprocom.", StringComparison.Ordinal) ? PackageVersion : "10.0.0")}\" />\n"))}  </ItemGroup>
+                $"    <PackageReference Include=\"{package}\" Version=\"{(package.StartsWith("Supprocom.", StringComparison.Ordinal) ? VersionOf(package) : "10.0.0")}\" />\n"))}  </ItemGroup>
             </Project>
             """);
 
