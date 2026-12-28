@@ -2866,8 +2866,22 @@ public sealed class PromiseTests
         {
             if (OperatingSystem.IsWindows())
             {
+                List<Exception>? cleanupErrors = null;
                 for (int i = deniedOnWindows.Count - 1; i >= 0; i--)
-                    RemoveRuleOnWindows(deniedOnWindows[i].Item, deniedOnWindows[i].Rule);
+                {
+                    try
+                    {
+                        RemoveRuleOnWindows(deniedOnWindows[i].Item, deniedOnWindows[i].Rule);
+                    }
+                    catch (Exception exception)
+                    {
+                        cleanupErrors ??= [];
+                        cleanupErrors.Add(exception);
+                    }
+                }
+
+                if (cleanupErrors is not null)
+                    throw new AggregateException(cleanupErrors);
             }
             else if (closed is not null)
             {
@@ -3323,7 +3337,10 @@ public sealed class PromiseTests
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         bool write = rules.EndsWith("write", StringComparison.Ordinal);
         if (!rules.StartsWith("only Users", StringComparison.Ordinal))
-            security.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl, AccessControlType.Allow));
+        {
+            using WindowsIdentity current = WindowsIdentity.GetCurrent();
+            security.AddAccessRule(new FileSystemAccessRule(current.User!, FileSystemRights.FullControl, AccessControlType.Allow));
+        }
         if (rules.Contains("Users", StringComparison.Ordinal))
             security.AddAccessRule(new FileSystemAccessRule(users, write ? FileSystemRights.Modify : FileSystemRights.Read, AccessControlType.Allow));
         new FileInfo(Env).SetAccessControl(security);
@@ -3412,7 +3429,8 @@ public sealed class PromiseTests
     /// <summary>Takes a right from this account, which stops an administrator as well.</summary>
     private static FileSystemAccessRule DenyOnWindows(FileSystemInfo item, FileSystemRights right, InheritanceFlags inheritance = InheritanceFlags.None)
     {
-        var rule = new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, right, inheritance, PropagationFlags.None, AccessControlType.Deny);
+        using WindowsIdentity current = WindowsIdentity.GetCurrent();
+        var rule = new FileSystemAccessRule(current.User!, right, inheritance, PropagationFlags.None, AccessControlType.Deny);
         if (item is DirectoryInfo folder)
         {
             DirectorySecurity rules = folder.GetAccessControl();

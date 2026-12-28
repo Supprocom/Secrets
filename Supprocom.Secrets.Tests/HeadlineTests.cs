@@ -10,6 +10,7 @@ namespace Supprocom.Secrets.Tests;
 /// second, test-only adapter package, so this also shows that another store needs no change in the core.
 /// </summary>
 [TestFixture]
+[Parallelizable(ParallelScope.Self)]
 public sealed class HeadlineTests
 {
     private const string Secret = "made-up-saved-value";

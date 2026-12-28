@@ -16,6 +16,7 @@ namespace Supprocom.Secrets.Tests;
 
 /// <summary>The Azure adapter with Microsoft's real client, against a stand-in for the vault's HTTP answers.</summary>
 [TestFixture]
+[Parallelizable(ParallelScope.All)]
 public sealed class AzureKeyVaultTests
 {
     [TestCase("Db:Password", "Db--Password")]

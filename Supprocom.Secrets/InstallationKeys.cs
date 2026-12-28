@@ -14,7 +14,21 @@ internal sealed class InstallationKeys(
     Action<SupprocomSecretsNotice> warn)
 {
     internal const string Variable = "SUPPROCOM_SECRETS_KEY";
+    internal const string OtherVariable = "SUPPROCOM_SECRETS_OTHER_KEY";
     internal const string PlainFileLine = "options.File.Protection = SecretFileProtection.None;";
+
+    internal static bool HasOtherKeyVariable => !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(OtherVariable));
+
+    internal static byte[]? OtherKeyFromVariable() => KeyFromVariable(OtherVariable);
+
+    internal static void ValidateOtherKeyVariable()
+    {
+        if (OtherKeyFromVariable() is { } key)
+            CryptographicOperations.ZeroMemory(key);
+    }
+
+    internal bool HasConfiguredPrimaryKey =>
+        options.InstallationKeyStore is null && (KeyFromVariable() is not null || options.InstallationKeyPath is not null);
 
     private string OldPath => Path.Combine(environmentDirectory, ".installation.key");
 
@@ -52,7 +66,7 @@ internal sealed class InstallationKeys(
         // Each own key's name is known, so its folder isn't listed: entering it is enough.
         IEnumerable<Func<Task<byte[]?>>> own = KeyFolders()
             .Select(folder => OwnKeyCandidate(Path.Combine(folder, $"{keyId}.key"), cancellationToken));
-        foreach (Func<Task<byte[]?>> candidate in ChosenCandidates(cancellationToken).Concat(own))
+        foreach (Func<Task<byte[]?>> candidate in ChosenCandidates(cancellationToken, keyId).Concat(own))
         {
             try
             {
@@ -100,6 +114,18 @@ internal sealed class InstallationKeys(
         SupprocomSecretsException? unread = null; // A key, or a folder of keys, that couldn't be looked at.
         SupprocomSecretsException? failure = null; // Any other reason.
         List<Func<Task<byte[]?>>> candidates = [.. ChosenCandidates(cancellationToken)];
+        if (options.InstallationKeyStore is null && options.InstallationKeyPath is { } keyPath)
+        {
+            try
+            {
+                candidates.AddRange(BackupKeyFiles(keyPath).Select(file =>
+                    new Func<Task<byte[]?>>(async () => await FileStore(file).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false))));
+            }
+            catch (SupprocomSecretsException exception)
+            {
+                unread ??= exception;
+            }
+        }
         foreach (string folder in KeyFolders())
         {
             try
@@ -245,6 +271,37 @@ internal sealed class InstallationKeys(
                 $"'{folder}' can't be listed by this account, so the key may be in it; check the rights on the folder.",
                 exception);
         }
+    }
+
+    private const int KeyIdLength = 8;
+
+    private static string[] BackupKeyFiles(string keyPath)
+    {
+        string fullPath = Path.GetFullPath(keyPath);
+        string folder = Disk.FolderOf(fullPath);
+        string pattern = $"{Path.GetFileName(fullPath)}.*";
+        try
+        {
+            return [.. SecretFolder.Files(folder, pattern).Where(IsBackupKeyFile)];
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return [];
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
+        {
+            throw new SupprocomSecretsException(
+                SecretFileRuntime.CodeOf("InstallationKeyReadFailed", exception),
+                $"'{folder}' can't be listed by this account, so the key may be in it; check the rights on the folder.",
+                exception);
+        }
+    }
+
+    private static bool IsBackupKeyFile(string file)
+    {
+        string name = Path.GetFileName(file);
+        int dot = name.LastIndexOf('.');
+        return dot >= 0 && name.Length - dot - 1 == KeyIdLength && name[(dot + 1)..].All(char.IsAsciiHexDigitLower);
     }
 
     // A warning never stops a start.
@@ -436,6 +493,140 @@ internal sealed class InstallationKeys(
         }
     }
 
+    /// <summary>Reads the configured primary key (variable or key path), without creating one or consulting a custom store.</summary>
+    internal async Task<byte[]?> ReadConfiguredPrimaryKeyAsync(CancellationToken cancellationToken)
+    {
+        if (options.InstallationKeyStore is not null)
+            return null;
+        if (KeyFromVariable() is { } envKey)
+            return envKey;
+        if (options.InstallationKeyPath is { } path && SecretFolder.HasFile(Path.GetFullPath(path)))
+            return await FileStore(path).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
+        return null;
+    }
+
+    /// <summary>
+    /// Creates a new key for rotation, preserving the current key where readers can still find it. Refuses before
+    /// touching disk when the key comes from a custom store, a variable, or a path this account can't replace.
+    /// </summary>
+    internal async Task<(byte[] NewKey, string NewPath, string? OldPath)> CreateRotatedKeyAsync(
+        string? currentOldId,
+        byte[]? currentOldKey,
+        Action<string>? beforeStep,
+        CancellationToken cancellationToken)
+    {
+        if (options.InstallationKeyStore is not null)
+        {
+            throw new SupprocomSecretsException(
+                "KeyManagedByApp",
+                "This app keeps its key in a key store of its own, so the app has to change it there.");
+        }
+
+        if (KeyFromVariable() is { } variableKey)
+        {
+            CryptographicOperations.ZeroMemory(variableKey);
+            throw new SupprocomSecretsException(
+                "KeyComesFromVariable",
+                $"The key comes from {Variable}, which the app can't change. Set {OtherVariable} to the new key and restart. Then swap the two variables and restart again.");
+        }
+
+        if (options.InstallationKeyPath is { } keyPath)
+        {
+            string fullPath = Path.GetFullPath(keyPath);
+            byte[]? loadedOldKey = currentOldKey is null && SecretFolder.HasFile(fullPath)
+                ? await FileStore(fullPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false)
+                : null;
+            try
+            {
+                byte[]? oldKeyToCopy = currentOldKey ?? loadedOldKey;
+                string? oldId = oldKeyToCopy is not null ? EnvValueCipher.KeyId(oldKeyToCopy) : currentOldId;
+                string keyFolder = Disk.FolderOf(fullPath);
+
+                SupprocomSecretsException NotWritable(Exception? inner = null)
+                {
+                    string message = $"The key at '{fullPath}' can't be replaced by this account. Mount a new key there and the old one as '{fullPath}.{oldId ?? "old"}', then start the app again.";
+                    return inner is null
+                        ? new SupprocomSecretsException("KeyPathNotWritable", message)
+                        : new SupprocomSecretsException("KeyPathNotWritable", message, inner);
+                }
+
+                if (!Directory.Exists(keyFolder) || !SecretFileRuntime.CanWriteFolder(keyFolder))
+                    throw NotWritable();
+
+                string? oldCopyPath = null;
+                if (oldKeyToCopy is not null && oldId is not null)
+                {
+                    oldCopyPath = $"{fullPath}.{oldId}";
+                    beforeStep?.Invoke("write-key");
+                    try
+                    {
+                        await FileInstallationKeyStore.InstallAsync(oldCopyPath, oldKeyToCopy, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (SupprocomSecretsException exception) when (exception.Code == "InstallationKeyCreationDenied")
+                    {
+                        throw NotWritable(exception);
+                    }
+                }
+
+                byte[] newKey = RandomNumberGenerator.GetBytes(FileInstallationKeyStore.KeySize);
+                try
+                {
+                    beforeStep?.Invoke("replace-key");
+                    await FileInstallationKeyStore.ReplaceKeyAsync(fullPath, newKey, cancellationToken).ConfigureAwait(false);
+                    return (newKey, fullPath, oldCopyPath);
+                }
+                catch (SupprocomSecretsException exception) when (exception.Code == "InstallationKeyCreationDenied")
+                {
+                    CryptographicOperations.ZeroMemory(newKey);
+                    throw NotWritable(exception);
+                }
+                catch
+                {
+                    CryptographicOperations.ZeroMemory(newKey);
+                    throw;
+                }
+            }
+            finally
+            {
+                if (loadedOldKey is not null)
+                    CryptographicOperations.ZeroMemory(loadedOldKey);
+            }
+        }
+
+        string own = OwnDirectory();
+        string? oldPath = currentOldId is null ? null : OwnKey(currentOldId) ?? (HasOldKey ? OldPath : null);
+        beforeStep?.Invoke("write-key");
+        byte[] created = await FileInstallationKeyStore.CreateInDirectoryAsync(own, cancellationToken).ConfigureAwait(false);
+        return (created, Path.Combine(own, $"{EnvValueCipher.KeyId(created)}.key"), oldPath);
+    }
+
+    /// <summary>
+    /// Re-encrypts every value (active and commented) whose key is in <paramref name="keysById"/>, and optionally
+    /// encrypts plain non-empty values, using <paramref name="newKey"/>.
+    /// </summary>
+    internal static string ReencryptDocumentText(
+        string text,
+        string path,
+        IReadOnlyDictionary<string, byte[]> keysById,
+        byte[] newKey,
+        bool encryptPlainValues)
+    {
+        return SecretDocumentEditor.Transform(text, path, (name, value) =>
+        {
+            if (EnvValueCipher.IsEncrypted(value))
+            {
+                string id = EnvValueCipher.KeyIdOf(name, value);
+                return keysById.TryGetValue(id, out byte[]? oldKey)
+                    ? EnvValueCipher.Encrypt(name, EnvValueCipher.Decrypt(name, value, oldKey), newKey)
+                    : null;
+            }
+
+            return encryptPlainValues && value.Length != 0
+                ? EnvValueCipher.Encrypt(name, value, newKey)
+                : null;
+        });
+    }
+
     /// <summary>
     /// The same content under the new key, or <see langword="null"/> when there is nothing to convert or it can't be
     /// converted. A file that still needs the old key is added to <paramref name="stillNeeding"/>, which is
@@ -452,10 +643,12 @@ internal sealed class InstallationKeys(
 
             string text = Encoding.UTF8.GetString(content);
             string oldId = EnvValueCipher.KeyId(old);
-            string changed = SecretDocumentEditor.Transform(text, path, (name, value) =>
-                EnvValueCipher.IsEncrypted(value) && EnvValueCipher.KeyIdOf(name, value) == oldId
-                    ? EnvValueCipher.Encrypt(name, EnvValueCipher.Decrypt(name, value, old), key)
-                    : null);
+            string changed = ReencryptDocumentText(
+                text,
+                path,
+                new Dictionary<string, byte[]> { [oldId] = old },
+                key,
+                encryptPlainValues: false);
             return changed == text ? null : Encoding.UTF8.GetBytes(changed);
         }
         catch (SupprocomSecretsException exception)
@@ -482,10 +675,22 @@ internal sealed class InstallationKeys(
         }
     }
 
-    // The places outside the own key folders: the configured one, and the key that 0.1.x kept beside the file.
-    private IEnumerable<Func<Task<byte[]?>>> ChosenCandidates(CancellationToken cancellationToken)
+    // The places outside the own key folders: the configured one, backup/other keys for reading, and the 0.1.x key beside the file.
+    private IEnumerable<Func<Task<byte[]?>>> ChosenCandidates(CancellationToken cancellationToken, string? keyId = null)
     {
         yield return () => ReadConfiguredAsync(create: false, cancellationToken);
+        if (options.InstallationKeyStore is null)
+        {
+            if (keyId is not null && options.InstallationKeyPath is { } keyPath)
+            {
+                string backupPath = $"{Path.GetFullPath(keyPath)}.{keyId}";
+                yield return async () => await FileStore(backupPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (HasOtherKeyVariable)
+                yield return () => Task.FromResult(OtherKeyFromVariable());
+        }
+
         if (HasOldKey)
             yield return async () => await FileStore(OldPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
     }
@@ -620,13 +825,13 @@ internal sealed class InstallationKeys(
     {
         string remedy = $"Set the {Variable} variable, or InstallationKeyPath to a file outside the app's folder that lasts, or keep a plain file with {PlainFileLine}";
         return KeyFolders().FirstOrDefault() is { } folder && KeyFolders().All(IsInAppFolder)
-            ? ("KeyLocationInAppFolder", $"This account's data folder is inside the app's folder, so a copy of the app would take a key in '{folder}' with it. {remedy}")
+            ? ("KeyLocationInAppFolder", $"This account's data folder is inside the app's folder, so a copy of the app would take a key in '{folder}' with it. {remedy} For a systemd service, set StateDirectory= in its unit.")
             : ("KeyLocationUnavailable", $"There is no lasting place for a key: this is a container, or an account without a data folder that it can write to. {remedy}");
     }
 
-    private static byte[]? KeyFromVariable()
+    private static byte[]? KeyFromVariable(string variable = Variable)
     {
-        string? text = Environment.GetEnvironmentVariable(Variable);
+        string? text = Environment.GetEnvironmentVariable(variable);
         if (string.IsNullOrWhiteSpace(text))
             return null;
 
@@ -635,7 +840,7 @@ internal sealed class InstallationKeys(
             return key;
         throw new SupprocomSecretsException(
             "InvalidInstallationKeyVariable",
-            $"The {Variable} variable must hold {FileInstallationKeyStore.KeySize} bytes as Base64.");
+            $"The {variable} variable must hold {FileInstallationKeyStore.KeySize} bytes as Base64.");
     }
 
     private static bool BelongsToRoot(string path) => SecretFolder.OwnerOfPath(path) == 0;

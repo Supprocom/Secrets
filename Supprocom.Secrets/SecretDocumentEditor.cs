@@ -34,7 +34,8 @@ internal static class SecretDocumentEditor
         IEnumerable<KeyValuePair<string, string?>> changes)
     {
         ParsedSecretDocument parsed = SecretDocumentParser.Parse(document, path);
-        List<string> lines = [.. SecretDocumentParser.SplitLines(document)];
+        List<(string Body, string Ending)> lines = SplitLinesWithEndings(document);
+        string defaultEnding = DefaultEnding(document);
         var added = new List<string>();
         var known = new List<(EnvValue Span, string? Value)>();
         foreach ((string name, string? value) in changes)
@@ -48,13 +49,15 @@ internal static class SecretDocumentEditor
         if (parsed.OldBlock is not null)
             known.Add((new EnvValue("", parsed.OldBlockLines.First, 0, parsed.OldBlockLines.Last, 0), null));
 
-        Rewrite(lines, known);
+        Rewrite(lines, known, defaultEnding);
         if (added.Count != 0)
         {
-            if (lines is [.., ""])
+            if (lines is [.., ("", "")])
                 lines.RemoveAt(lines.Count - 1);
-            lines.AddRange(added);
-            lines.Add("");
+            else if (lines.Count != 0 && lines[^1].Ending.Length == 0)
+                lines[^1] = (lines[^1].Body, defaultEnding);
+            foreach (string line in added)
+                lines.Add((line, defaultEnding));
         }
 
         return Join(lines, document);
@@ -77,7 +80,7 @@ internal static class SecretDocumentEditor
     public static string Transform(string document, string path, Func<string, string, string?> replace, bool legacy = false)
     {
         ParsedSecretDocument parsed = SecretDocumentParser.Parse(document, path, legacy);
-        List<string> lines = [.. SecretDocumentParser.SplitLines(document)];
+        List<(string Body, string Ending)> lines = SplitLinesWithEndings(document);
         var known = new List<(EnvValue Span, string? Value)>();
         foreach ((string name, EnvValue span) in parsed.Spans.Select(item => (item.Key, item.Value)).Concat(parsed.Comments))
         {
@@ -85,31 +88,66 @@ internal static class SecretDocumentEditor
                 known.Add((span, value));
         }
 
-        Rewrite(lines, known);
+        Rewrite(lines, known, DefaultEnding(document));
         return Join(lines, document);
     }
 
     /// <summary>The text with the byte-order mark and the line endings that the document had.</summary>
-    private static string Join(List<string> lines, string document)
+    private static string Join(List<(string Body, string Ending)> lines, string document) =>
+        (document.StartsWith('\uFEFF') ? "\uFEFF" : "") + string.Concat(lines.Select(line => line.Body + line.Ending));
+
+    private static string DefaultEnding(string document)
     {
         int first = document.IndexOf('\n');
-        return (document.StartsWith('\uFEFF') ? "\uFEFF" : "") + string.Join(first > 0 && document[first - 1] == '\r' ? "\r\n" : "\n", lines);
+        return first > 0 && document[first - 1] == '\r' ? "\r\n" : "\n";
     }
 
-    private static void Rewrite(List<string> lines, List<(EnvValue Span, string? Value)> known)
+    private static List<(string Body, string Ending)> SplitLinesWithEndings(string text)
+    {
+        string content = text.TrimStart('\uFEFF');
+        var lines = new List<(string Body, string Ending)>();
+        int start = 0;
+        for (int i = 0; i < content.Length; i++)
+        {
+            char c = content[i];
+            if (c == '\r')
+            {
+                bool crlf = content.AsSpan(i).StartsWith("\r\n", StringComparison.Ordinal);
+                lines.Add((content[start..i], crlf ? "\r\n" : "\r"));
+                if (crlf)
+                    i++;
+                start = i + 1;
+            }
+            else if (c == '\n')
+            {
+                lines.Add((content[start..i], "\n"));
+                start = i + 1;
+            }
+        }
+
+        lines.Add((content[start..], ""));
+        return lines;
+    }
+
+    private static void Rewrite(List<(string Body, string Ending)> lines, List<(EnvValue Span, string? Value)> known, string defaultEnding)
     {
         // From the end up, so that the earlier positions stay valid.
         foreach ((EnvValue span, string? value) in known.OrderByDescending(item => item.Span.FirstLine).ThenByDescending(item => item.Span.Start))
         {
-            string before = lines[span.FirstLine][..span.Start];
-            string after = lines[span.LastLine][span.End..];
+            string before = lines[span.FirstLine].Body[..span.Start];
+            string after = lines[span.LastLine].Body[span.End..];
+            string lastEnding = lines[span.LastLine].Ending;
             lines.RemoveRange(span.FirstLine, span.LastLine - span.FirstLine + 1);
             if (value is not null)
             {
                 string gap = after.StartsWith('#') ? " " : "";
                 string written = span.IsExact && !EnvValueCipher.IsEncrypted(value) ? value : EnvGrammar.WriteValue(value);
                 string text = before + written + gap + after;
-                lines.InsertRange(span.FirstLine, text.Replace("\n", "\n" + SecretDocumentParser.CommentPrefix(before), StringComparison.Ordinal).Split('\n'));
+                string[] inserted = text.Replace("\n", "\n" + SecretDocumentParser.CommentPrefix(before), StringComparison.Ordinal).Split('\n');
+                var replacements = new (string Body, string Ending)[inserted.Length];
+                for (int i = 0; i < inserted.Length; i++)
+                    replacements[i] = (inserted[i], i == inserted.Length - 1 ? lastEnding : defaultEnding);
+                lines.InsertRange(span.FirstLine, replacements);
             }
         }
     }
