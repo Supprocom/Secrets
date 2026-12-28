@@ -129,8 +129,7 @@ public sealed class SaveSecretTests
         Assert.That(Bytes(), Is.EqualTo(before));
         SupprocomSecretsOptions options = Options();
         Assert.That(Start(options)["Db:Password"], Is.EqualTo(Secret));
-        Assert.That(options.OverriddenKeys, Is.EqualTo(new[] { "Db:Password" }));
-        Assert.That(options.Notices.Select(item => item.Code), Does.Contain("KeysOverriddenByProvider"));
+        Assert.That(options.Notices.Single(item => item.Code == "KeysOverriddenByProvider").Keys, Is.EqualTo(new[] { "Db:Password" }));
     }
 
     [Test]
@@ -168,16 +167,17 @@ public sealed class SaveSecretTests
         SupprocomSecretsOptions options = Removing();
         IConfiguration app = Start(options);
         Write(head + sealedLine + "\r\n  export Db__Password=\"first\r\nsecond\" # why\r\n" + tail);
-        Assert.That(options.OverriddenKeys, Is.EqualTo(new[] { "Db:Password" }));
+        Assert.That(options.Notices.Single(item => item.Code == "KeysOverriddenByProvider").Keys, Is.EqualTo(new[] { "Db:Password" }));
         _store.BeforeWrite = () => Assert.That(File.ReadAllText(Env), Does.Contain("first"));
 
         await app.SaveSecretAsync("db:password", Secret);
 
         Assert.That(Bytes(), Is.EqualTo(Encoding.UTF8.GetBytes(head + sealedLine + "\r\n# why\r\n" + tail)));
-        Assert.That(options.OverriddenKeys, Is.Empty);
         SupprocomSecretsNotice notice = options.Notices.Single(item => item.Code == "OverriddenLineRemoved");
         Assert.That(notice.Message, Does.Contain("db:password").IgnoreCase.And.Contain(Env).And.Not.Contain(Secret));
-        Assert.That(Start()["Db:Password"], Is.EqualTo(Secret));
+        SupprocomSecretsOptions next = Removing();
+        Assert.That(Start(next)["Db:Password"], Is.EqualTo(Secret));
+        Assert.That(next.Notices.Where(item => item.Code == "KeysOverriddenByProvider"), Is.Empty);
         Assert.That(app["Db:Password"], Is.EqualTo(Secret));
     }
 
@@ -394,8 +394,7 @@ public sealed class SaveSecretTests
         // The development file still has its line, so the running app says what the next start says.
         SupprocomSecretsOptions next = RemovingOptionsForDevelopment();
         Assert.That(Start(next)["Db:Password"], Is.EqualTo(Secret));
-        Assert.That(next.OverriddenKeys, Is.EqualTo(new[] { "Db:Password" }));
-        Assert.That(options.OverriddenKeys, Is.EqualTo(next.OverriddenKeys));
+        Assert.That(next.Notices.Single(item => item.Code == "KeysOverriddenByProvider").Keys, Is.EqualTo(new[] { "Db:Password" }));
     }
 
     [Test]
@@ -427,7 +426,9 @@ public sealed class SaveSecretTests
 
         Assert.That(Bytes(), Is.EqualTo(before));
         Assert.That(File.ReadAllBytes(DevelopmentEnv), Is.EqualTo(development));
-        Assert.That(options.OverriddenKeys, Is.EqualTo(new[] { "Db:Password" }));
+        SupprocomSecretsOptions next = RemovingOptionsForDevelopment();
+        Start(next);
+        Assert.That(next.Notices.Single(item => item.Code == "KeysOverriddenByProvider").Keys, Is.EqualTo(new[] { "Db:Password" }));
     }
 
     private string DevelopmentEnv => Path.Combine(_app, ".dev.env");
@@ -527,6 +528,7 @@ public sealed class SaveSecretTests
     {
         Write(Pointer);
         _store.Values["Db:Password"] = "stored";
+        Start();
         var file = new SupprocomSecretFileStore(Options());
         const string start = NothingSaved + "The app reads 'Db:Password' from 'vault'. Change it there, or use ";
         SupprocomSecretsException save = Refused("KeyComesFromProvider", () => file.SetAsync("Db:Password", Secret));
@@ -573,6 +575,7 @@ public sealed class SaveSecretTests
     {
         Write(Pointer);
         var app = new ConfigurationManager();
+        app.AddSupprocomSecretsProvider(_store);
         app.AddSupprocomSecrets(Options());
         await app.SaveSecretAsync("Db:Password", Secret);
         Assert.That(app["Db:Password"], Is.EqualTo(Secret));
@@ -655,10 +658,7 @@ public sealed class SaveSecretTests
             Assert.That(process.ExitCode, Is.Zero, await errors[index]);
         }
 
-        SupprocomSecretsOptions options = Options();
-        options.ProviderAdapters.Clear();
-        options.ProviderAdapters.Add(new FolderStore(values));
-        IConfiguration next = Start(options);
+        IConfiguration next = Start(Options(), new FolderStore(values));
         foreach (string name in new[] { "One", "Two" })
         {
             for (int index = 0; index < SecondProcess.Saves; index++)
@@ -821,12 +821,11 @@ public sealed class SaveSecretTests
     {
         var options = new SupprocomSecretsOptions { OnNotice = _ => { }, EnvironmentName = "Production" };
         options.File.Directory = _app;
-        options.ProviderAdapters.Add(_store);
         return options;
     }
 
-    private IConfigurationRoot Start(SupprocomSecretsOptions? options = null) =>
-        new ConfigurationBuilder().AddSupprocomSecrets(options ?? Options()).Build();
+    private IConfigurationRoot Start(SupprocomSecretsOptions? options = null, ISecretStoreProvider? provider = null) =>
+        new ConfigurationBuilder().AddSupprocomSecretsProvider(provider ?? _store).AddSupprocomSecrets(options ?? Options()).Build();
 
     /// <summary>The error of a call, which must not show a value anywhere.</summary>
     private static SupprocomSecretsException Refused(string code, Func<Task> call)
