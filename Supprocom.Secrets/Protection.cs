@@ -140,7 +140,7 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
     /// could take away. Only a file system that can neither link nor rename without replacing lets two processes both be
     /// first: see <see cref="SecretFolder.AddIfFree"/>.
     /// </summary>
-    private static async Task<bool> InstallAsync(string path, byte[] key, CancellationToken cancellationToken)
+    internal static async Task<bool> InstallAsync(string path, byte[] key, CancellationToken cancellationToken)
     {
         // Only a root folder has no folder of its own.
         string directory = Path.GetDirectoryName(path)
@@ -170,6 +170,33 @@ public sealed class FileInstallationKeyStore : IInstallationKeyStore
             throw new SupprocomSecretsException(
                 SecretFileRuntime.CodeOf("InstallationKeyCreationFailed", exception),
                 $"Unable to create installation key '{path}' ({exception.GetType().Name}).",
+                exception);
+        }
+    }
+
+    /// <summary>
+    /// Writes a complete key file and atomically replaces the key at <paramref name="path"/>, flushing the folder so
+    /// the disk has the new key before callers encrypt any value with it.
+    /// </summary>
+    internal static async Task ReplaceKeyAsync(string path, byte[] key, CancellationToken cancellationToken)
+    {
+        string directory = Path.GetDirectoryName(path)
+            ?? throw new SupprocomSecretsException("InstallationKeyUnavailable", $"'{path}' is a folder, not a key file.");
+        try
+        {
+            string highest = CreatePrivateDirectory(directory);
+            using SecretFolder folder = SecretFolder.Open(directory);
+            using SecretFile temporary = await WriteKeyAsync(folder, key, cancellationToken).ConfigureAwait(false);
+            folder.Replace(temporary, Path.GetFileName(path));
+            folder.FlushExisting();
+            SecretFolder.FlushAbove(highest);
+            FlushedKeys.TryAdd(path, true);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SupprocomSecretsException(
+                SecretFileRuntime.CodeOf("InstallationKeyCreationFailed", exception),
+                $"Unable to replace installation key '{path}' ({exception.GetType().Name}).",
                 exception);
         }
     }
