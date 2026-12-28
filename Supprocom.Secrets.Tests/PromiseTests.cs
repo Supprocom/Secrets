@@ -1205,7 +1205,7 @@ public sealed class PromiseTests
         options.File.Protection = SecretFileProtection.None;
         var store = new SupprocomSecretFileStore(options);
         await store.SetAsync("Other", "made-up");
-        Assert.That(ReadableByAll(store.Notices), Is.Empty);
+        Assert.That(ReadableByAll(options.Notices), Is.Empty);
     }
 
     [TestCase("plain")]
@@ -2613,8 +2613,8 @@ public sealed class PromiseTests
         IConfiguration configuration = Start(options);
         Assert.That(configuration["Db:Password"], Is.EqualTo("from-store"));
         Assert.That(configuration["Mail:Port"], Is.EqualTo("25"));
-        Assert.That(options.OverriddenKeys, Is.EqualTo(new[] { "Db:Password" }));
         SupprocomSecretsNotice notice = options.Notices.Single(item => item.Code == "KeysOverriddenByProvider");
+        Assert.That(notice.Keys, Is.EqualTo(new[] { "Db:Password" }));
         Assert.That(notice.Message, Does.Contain("Db:Password").And.Not.Contain("old").And.Not.Contain("from-store"));
 
         var store = new SupprocomSecretFileStore(options);
@@ -2678,8 +2678,7 @@ public sealed class PromiseTests
     public void AStoreThatCannotBeUsedStopsTheStartAndNamesTheCause(SecretStoreFailure failure, string code)
     {
         Write("SUPPROCOM_SECRET_SOURCE=test-store://vault\nDb__Password=" + Secret + "\n");
-        var options = Options(new TestStoreProvider(() => throw new SecretStoreException(failure, "the cause.")));
-        var exception = Assert.Throws<SupprocomSecretsException>(() => Start(options))!;
+        var exception = Assert.Throws<SupprocomSecretsException>(() => Start(Options(), new TestStoreProvider(() => throw new SecretStoreException(failure, "the cause."))))!;
         Assert.That(exception.Code, Is.EqualTo(code));
         Assert.That(exception.Message, Is.EqualTo("'vault' can't be used: the cause."));
     }
@@ -2690,14 +2689,14 @@ public sealed class PromiseTests
         Write("SUPPROCOM_SECRET_SOURCE=test-store://vault\n");
         using var release = new ManualResetEventSlim();
         TestStoreProvider Blocking() => new(() => { release.Wait(); return []; });
-        var options = Options(Blocking());
+        var options = Options();
         options.ProviderLoadTimeout = TimeSpan.FromMilliseconds(50);
-        Assert.That(Code(() => Start(options)), Is.EqualTo("ProviderTimeout"));
+        Assert.That(Code(() => Start(options, Blocking())), Is.EqualTo("ProviderTimeout"));
         foreach (TimeSpan refused in new[] { TimeSpan.Zero, TimeSpan.FromSeconds(-5) })
         {
-            options = Options(Blocking());
+            options = Options();
             options.ProviderLoadTimeout = refused;
-            Assert.That(Code(() => Start(options)), Is.EqualTo("InvalidProviderTimeout"));
+            Assert.That(Code(() => Start(options, Blocking())), Is.EqualTo("InvalidProviderTimeout"));
         }
 
         release.Set();
@@ -2949,17 +2948,14 @@ public sealed class PromiseTests
     }
 
     [Test]
-    public async Task AnAdapterRegisteredWithTheCallIsKnownToLaterSavesOfItsFolderOnly([Values] bool inTheOptions)
+    public async Task AnAdapterRegisteredWithTheCallIsKnownToLaterSavesOfItsFolderOnly()
     {
         const string source = "SUPPROCOM_SECRET_SOURCE=test-store://vault\n";
         Write(source);
         var adapter = new TestStoreProvider(() => new() { ["Db:Password"] = "from-store" });
         var builder = new ConfigurationBuilder();
         SupprocomSecretsOptions atTheStart = WithoutAdapter(_app);
-        if (inTheOptions)
-            atTheStart.ProviderAdapters.Add(adapter);
-        else
-            builder.AddSupprocomSecretsProvider(adapter);
+        builder.AddSupprocomSecretsProvider(adapter);
         builder.AddSupprocomSecrets(atTheStart).Build();
 
         var store = new SupprocomSecretFileStore(WithoutAdapter(_app + Path.DirectorySeparatorChar));
@@ -2987,6 +2983,7 @@ public sealed class PromiseTests
     public void AnErrorWhileSavingSaysFirstThatNothingWasSaved()
     {
         Write("SUPPROCOM_SECRET_SOURCE=test-store://vault\nDb__Password=old\n");
+        Start();
         var store = new SupprocomSecretFileStore(Options());
         var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => store.SetAsync("Db:Password", "x"))!;
         Assert.That(refused.Message, Is.EqualTo(NothingSaved + "The app reads 'Db:Password' from 'vault'. Change it there, or use SaveSecretAsync on the app's configuration."));
@@ -3122,6 +3119,7 @@ public sealed class PromiseTests
         Variable("DOTNET_ENVIRONMENT", "Development");
         Write("Port=1\n");
         File.WriteAllText(Path.Combine(_app, ".dev.env"), "SUPPROCOM_SECRET_SOURCE=test-store://vault\n");
+        Start();
         var store = new SupprocomSecretFileStore(Options());
         foreach (Func<Task> save in new Func<Task>[] { () => store.SetAsync("Db:Password", "x"), () => store.DeleteAsync("Db:Password") })
         {
@@ -3270,16 +3268,18 @@ public sealed class PromiseTests
         Environment.SetEnvironmentVariable(name, value);
     }
 
-    private SupprocomSecretsOptions Options(ISecretStoreProvider? provider = null)
+    private SupprocomSecretsOptions Options()
     {
         var options = new SupprocomSecretsOptions { OnNotice = _ => { } };
         options.File.Directory = _app;
-        options.ProviderAdapters.Add(provider ?? new TestStoreProvider(() => new() { ["Db:Password"] = "from-store" }));
         return options;
     }
 
-    private IConfiguration Start(SupprocomSecretsOptions? options = null) =>
-        new ConfigurationBuilder().AddSupprocomSecrets(options ?? Options()).Build();
+    private IConfiguration Start(SupprocomSecretsOptions? options = null, ISecretStoreProvider? provider = null) =>
+        new ConfigurationBuilder()
+            .AddSupprocomSecretsProvider(provider ?? new TestStoreProvider(() => new() { ["Db:Password"] = "from-store" }))
+            .AddSupprocomSecrets(options ?? Options())
+            .Build();
 
     private static string Code(Action action) =>
         Assert.Throws<SupprocomSecretsException>(() => action())!.Code;
