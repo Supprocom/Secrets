@@ -7,7 +7,11 @@ namespace Supprocom.Secrets;
 internal static class ProviderResolver
 {
     internal const string InstalledManifestName = "supprocom-secrets.installed.json";
+    internal const string OldManifestName = "supprocom-secrets.providers.json";
     private const int ManifestVersion = 1;
+
+    /// <summary>The app's folder. The tests replace it.</summary>
+    internal static Func<string> AppFolder { get; set; } = () => AppContext.BaseDirectory;
 
     public static ISecretStoreProvider Resolve(
         Uri source,
@@ -18,7 +22,7 @@ internal static class ProviderResolver
         // last the folder for adapters that were added after the build.
         return manualProviders.FirstOrDefault(provider =>
                 provider.Scheme.Equals(source.Scheme, StringComparison.OrdinalIgnoreCase))
-            ?? LoadFromManifest(Path.Combine(AppContext.BaseDirectory, InstalledManifestName), source.Scheme, LoadFromApp)
+            ?? LoadFromManifest(Path.Combine(AppFolder(), InstalledManifestName), source.Scheme, LoadFromApp)
             ?? InstalledProviders.Load(options.InstalledProvidersDirectory, source.Scheme)
             ?? throw new SupprocomSecretsException(
                 "ProviderAdapterMissing",
