@@ -73,7 +73,7 @@ public sealed class HeadlineTests
             <Project Sdk="Microsoft.NET.Sdk.Web">
               <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><PublishDir>{_app}/</PublishDir></PropertyGroup>
               <ItemGroup>
-                <PackageReference Include="Supprocom.Secrets.AzureKeyVault" Version="{version}" />
+                <PackageReference Include="Supprocom.Secrets.AzureKeyVault" Version="{PackageAcceptanceTests.VersionOf("Supprocom.Secrets.AzureKeyVault")}" />
                 <PackageReference Include="Test.Store" Version="1.0.0" />
               </ItemGroup>
             </Project>
@@ -98,8 +98,10 @@ public sealed class HeadlineTests
             """);
         Write("plain/Program.cs", """
             using Microsoft.Extensions.Configuration;
-            var configuration = new ConfigurationBuilder().AddSupprocomSecrets(options =>
-                options.InstalledProvidersDirectory = Environment.GetEnvironmentVariable("ADAPTERS") is { Length: > 0 } folder ? folder : null).Build();
+            var configuration = new ConfigurationBuilder().AddSupprocomSecrets(new()
+            {
+                InstalledProvidersDirectory = Environment.GetEnvironmentVariable("ADAPTERS") is { Length: > 0 } folder ? folder : null
+            }).Build();
             Console.WriteLine($"password={configuration["Db:Password"]}");
             """);
         Write("folder/Folder.csproj", $"""
