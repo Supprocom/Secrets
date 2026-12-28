@@ -368,8 +368,22 @@ internal sealed class InstallationKeys(
         if (await ReadConfiguredAsync(create: true, cancellationToken).ConfigureAwait(false) is { } configured)
             return configured;
         if (currentId is not null && OwnKey(currentId) is { } known)
-            return await ReadOwnAsync(known, cancellationToken).ConfigureAwait(false);
+        {
+            try
+            {
+                return await ReadOwnAsync(known, cancellationToken).ConfigureAwait(false);
+            }
+            catch (SupprocomSecretsException exception) when (CouldNotBeRead(exception) && Path.GetDirectoryName(known) is { } keyFolder && !CanCreate(keyFolder))
+            {
+                return await ReadOrCreateNewKeyAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
 
+        return await ReadOrCreateNewKeyAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<byte[]> ReadOrCreateNewKeyAsync(CancellationToken cancellationToken)
+    {
         if (HasOldKey && !CanRetireOldKey)
             return await FileStore(OldPath).ReadExistingKeyToWriteWithAsync(cancellationToken).ConfigureAwait(false);
 
