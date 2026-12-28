@@ -82,6 +82,19 @@ public sealed class OldProviderManifestTests
     }
 
     [Test]
+    public void ADanglingOldListLinkStopsTheStart()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("Creating a link needs extra rights on Windows.");
+        File.CreateSymbolicLink(Path.Combine(_appFolder, OldListName), Path.Combine(_appFolder, "missing.json"));
+        WriteEnv(withStore: false);
+
+        SupprocomSecretsException exception = Assert.Throws<SupprocomSecretsException>(() => Start())!;
+
+        Assert.That(exception.Code, Is.EqualTo("ProviderManifestUnsupported"));
+    }
+
+    [Test]
     public void TheCallStillWorks()
     {
         WriteEnv(withStore: true);

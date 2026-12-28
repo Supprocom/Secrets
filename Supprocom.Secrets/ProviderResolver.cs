@@ -16,7 +16,7 @@ internal static class ProviderResolver
     internal static void RejectOldManifest()
     {
         string path = Path.GetFullPath(Path.Combine(AppFolder(), OldManifestName));
-        if (File.Exists(path))
+        if (File.Exists(path) || Directory.Exists(path) || new FileInfo(path).LinkTarget is not null)
         {
             throw new SupprocomSecretsException(
                 "ProviderManifestUnsupported",
