@@ -55,7 +55,8 @@ public sealed class ChangeKeyDamageTests
         File.WriteAllText(DevEnv, "B=two\n");
         SupprocomSecretsOptions options = Options(keyPath);
         Start(options);
-        byte[] key = File.ReadAllBytes(keyPath ? KeyPath : Directory.GetFiles(Path.Combine(_root, "data"), "*.key", SearchOption.AllDirectories).Single());
+        string id = EnvValueCipher.KeyIdOf("A", File.ReadAllText(Env).Split('"')[1]);
+        byte[] key = File.ReadAllBytes(keyPath ? KeyPath : Directory.GetFiles(Path.Combine(_root, "data"), $"{id}.key", SearchOption.AllDirectories).Single());
 
         string encrypted = EnvValueCipher.Encrypt("OLD", "old", key);
         string tampered = encrypted[..^6] + (encrypted[^6] == 'A' ? 'B' : 'A') + encrypted[^5..];
