@@ -102,10 +102,10 @@ internal static partial class SecretDocumentParser
                 if (result.OldBlock is not null)
                     throw EnvGrammar.Error("DuplicateLocalOptions", path, index, $"{OldBlockKey} is already set.");
 
-                LocalOptionsRead block = ReadLocalOptions(line[(equalsIndex + 1)..], lines, index, path);
-                result.OldBlock = FlattenJsonObject(block.Json, path, OldBlockKey);
-                result.OldBlockLines = (index, block.FinalLine);
-                index = block.FinalLine;
+                (JsonElement block, int finalLine) = ReadLocalOptions(line[(equalsIndex + 1)..], lines, index, path);
+                result.OldBlock = FlattenJsonElement(block, path, OldBlockKey);
+                result.OldBlockLines = (index, finalLine);
+                index = finalLine;
                 continue;
             }
 
@@ -307,7 +307,7 @@ internal static partial class SecretDocumentParser
     }
 
     [GuardBoundary]
-    private static LocalOptionsRead ReadLocalOptions(
+    private static (JsonElement Block, int FinalLine) ReadLocalOptions(
         string firstValue,
         string[] lines,
         int startLine,
@@ -321,80 +321,22 @@ internal static partial class SecretDocumentParser
                 $"SUPPROCOM_LOCAL_OPTIONS in '{path}' at line {startLine + 1} must start with a JSON object.");
         }
 
-        var builder = new StringBuilder(first);
-        for (int line = startLine + 1; line < lines.Length; line++)
-        {
-            builder.Append('\n');
-            builder.Append(lines[line]);
-        }
-
-        string tail = builder.ToString();
-        byte[] bytes = Encoding.UTF8.GetBytes(tail);
-        var reader = new Utf8JsonReader(
-            bytes,
-            isFinalBlock: true,
-            new JsonReaderState(JsonReaderOptions));
-
-        bool rootStarted = false;
-        int depth = 0;
-        long consumed = -1;
-
+        byte[] bytes = Encoding.UTF8.GetBytes(string.Join('\n', lines.Skip(startLine + 1).Prepend(first)));
+        var reader = new Utf8JsonReader(bytes, isFinalBlock: true, new JsonReaderState(JsonReaderOptions));
+        JsonElement block;
         try
         {
-            while (reader.Read())
-            {
-                if (reader.TokenType == JsonTokenType.StartObject)
-                {
-                    if (!rootStarted)
-                    {
-                        rootStarted = true;
-                        if (depth != 0)
-                            throw Error("InvalidLocalOptions", "The local-options JSON root is not an object.");
-                    }
-
-                    depth++;
-                }
-                else if (reader.TokenType == JsonTokenType.StartArray)
-                {
-                    if (!rootStarted)
-                        throw Error("InvalidLocalOptions", "The local-options JSON root is not an object.");
-
-                    depth++;
-                }
-                else if (reader.TokenType is JsonTokenType.EndObject or JsonTokenType.EndArray)
-                {
-                    depth--;
-                    if (depth < 0)
-                        throw Error("InvalidLocalOptions", "The local-options JSON object is malformed.");
-
-                    if (rootStarted && depth == 0)
-                    {
-                        if (reader.TokenType != JsonTokenType.EndObject)
-                            throw Error("InvalidLocalOptions", "SUPPROCOM_LOCAL_OPTIONS must contain a JSON object.");
-
-                        consumed = reader.BytesConsumed;
-                        break;
-                    }
-                }
-            }
+            block = JsonElement.ParseValue(ref reader);
         }
         catch (JsonException exception)
         {
             throw JsonError("InvalidLocalOptions", path, startLine, exception);
         }
 
-        if (!rootStarted || consumed < 0)
-        {
-            throw Error(
-                "InvalidLocalOptions",
-                $"SUPPROCOM_LOCAL_OPTIONS in '{path}' at line {startLine + 1} has no complete JSON object.");
-        }
+        int consumed = checked((int)reader.BytesConsumed);
+        ValidateLocalOptionsSuffix(Encoding.UTF8.GetString(bytes.AsSpan(consumed)), path, startLine);
 
-        string json = Encoding.UTF8.GetString(bytes.AsSpan(0, checked((int)consumed)));
-        string suffix = Encoding.UTF8.GetString(bytes.AsSpan(checked((int)consumed)));
-        ValidateLocalOptionsSuffix(suffix, path, startLine);
-
-        return new LocalOptionsRead(json, startLine + json.Count(character => character == '\n'));
+        return (block, startLine + bytes.AsSpan(0, consumed).Count((byte)'\n'));
     }
 
     private static void ValidateLocalOptionsSuffix(string suffix, string path, int startLine)
@@ -569,6 +511,4 @@ internal static partial class SecretDocumentParser
 
     private static SupprocomSecretsException Error(string code, string message) =>
         new(code, message);
-
-    private readonly record struct LocalOptionsRead(string Json, int FinalLine);
 }
