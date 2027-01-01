@@ -166,7 +166,7 @@ public sealed class HeadlineTests
         Assert.That(Start().StandardOutput, Does.Contain("password=from-file port=25"));
 
         File.WriteAllText(Env, "SUPPROCOM_SECRET_SOURCE=test-store://vault\n" + File.ReadAllText(Env));
-        PackageAcceptanceTests.ProcessResult switched = Start();
+        TestProcess.ProcessResult switched = Start();
         Assert.That(switched.StandardOutput, Does.Contain("password=from-store port=25"));
         Assert.That(switched.StandardError, Does.Contain("also sets Db:Password"));
 
@@ -198,7 +198,7 @@ public sealed class HeadlineTests
 
         string text = File.ReadAllText(Env);
         Assert.That(text, Does.StartWith("# Settings of a new installation\n").And.Not.Contain(Secret).And.Not.Contain("by hand"));
-        PackageAcceptanceTests.ProcessResult copied = StartOnAnotherMachine();
+        TestProcess.ProcessResult copied = StartOnAnotherMachine();
         Assert.That(copied.ExitCode, Is.Not.Zero);
         Assert.That(copied.CombinedOutput, Does.Contain("this program doesn't have that key").And.Not.Contain(Secret));
 
@@ -280,7 +280,7 @@ public sealed class HeadlineTests
         // GitHub's machine has sudo, and its Ubuntu restricts user namespaces.
         if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
         {
-            PackageAcceptanceTests.RunProcess("sudo", $"-n chown nobody \"{file}\"", _root, expectedExitCode: 0);
+            TestProcess.Run("sudo", $"-n chown nobody \"{file}\"", _root, expectedExitCode: 0);
             AssertRefused("SecretProviders", "it belongs to another account");
             return;
         }
@@ -292,7 +292,7 @@ public sealed class HeadlineTests
     /// Starts the app where a file of root's lies over one of its files. In a user namespace root isn't known, so the app
     /// sees a file of another account, while its own files stay its own. Outside, nothing changes, and no sudo is needed.
     /// </summary>
-    private PackageAcceptanceTests.ProcessResult StartPlainOverFileOfRoot(string adapters, string file)
+    private TestProcess.ProcessResult StartPlainOverFileOfRoot(string adapters, string file)
     {
         // A library of the installed .NET runtime: any file of root's would do.
         string rootsFile = typeof(object).Assembly.Location;
@@ -303,9 +303,9 @@ public sealed class HeadlineTests
             shift 4
             exec unshare -U --map-user="$user" --map-group="$group" "$@"
             """);
-        string user = PackageAcceptanceTests.RunProcess("id", "-u", _root, expectedExitCode: 0).StandardOutput.Trim();
-        string group = PackageAcceptanceTests.RunProcess("id", "-g", _root, expectedExitCode: 0).StandardOutput.Trim();
-        return PackageAcceptanceTests.RunProcess(
+        string user = TestProcess.Run("id", "-u", _root, expectedExitCode: 0).StandardOutput.Trim();
+        string group = TestProcess.Run("id", "-g", _root, expectedExitCode: 0).StandardOutput.Trim();
+        return TestProcess.Run(
             "unshare",
             $"-U -m --map-root-user sh \"{Path.Combine(_root, "namespace.sh")}\" \"{rootsFile}\" \"{file}\" {user} {group} dotnet App.dll",
             Plain,
@@ -332,21 +332,21 @@ public sealed class HeadlineTests
     private void LetOthersWrite(string path)
     {
         if (OperatingSystem.IsWindows())
-            PackageAcceptanceTests.RunProcess("icacls", $"\"{path}\" /grant *S-1-5-32-545:M", _root, expectedExitCode: 0);
+            TestProcess.Run("icacls", $"\"{path}\" /grant *S-1-5-32-545:M", _root, expectedExitCode: 0);
         else
             File.SetUnixFileMode(path, File.GetUnixFileMode(path) | UnixFileMode.GroupWrite);
     }
 
     private void AssertRefused(string folder, string reason) => AssertRefused(StartPlain(folder), reason);
 
-    private static void AssertRefused(PackageAcceptanceTests.ProcessResult result, string reason)
+    private static void AssertRefused(TestProcess.ProcessResult result, string reason)
     {
         Assert.That(result.ExitCode, Is.Not.Zero);
         Assert.That(result.CombinedOutput, Does.Contain(reason).And.Not.Contain("password="));
     }
 
-    private PackageAcceptanceTests.ProcessResult StartPlain(string adapters, string source = "test-store://vault") =>
-        PackageAcceptanceTests.RunProcess("dotnet", "App.dll", Plain, environment: PlainVariables(adapters, source));
+    private TestProcess.ProcessResult StartPlain(string adapters, string source = "test-store://vault") =>
+        TestProcess.Run("dotnet", "App.dll", Plain, environment: PlainVariables(adapters, source));
 
     private Dictionary<string, string> PlainVariables(string adapters, string source) => new()
     {
@@ -356,7 +356,7 @@ public sealed class HeadlineTests
         ["ADAPTERS"] = adapters
     };
 
-    private PackageAcceptanceTests.ProcessResult StartOnAnotherMachine()
+    private TestProcess.ProcessResult StartOnAnotherMachine()
     {
         if (!OperatingSystem.IsWindows())
             return Start(expectedExitCode: null, home: "elsewhere");
@@ -378,8 +378,8 @@ public sealed class HeadlineTests
 
     private string Template => Path.Combine(_app, "Environment", ".env.template");
 
-    private PackageAcceptanceTests.ProcessResult Start(string arguments = "", int? expectedExitCode = 0, string home = "home", string source = "") =>
-        PackageAcceptanceTests.RunProcess("dotnet", $"App.dll {arguments}", _app, expectedExitCode, new Dictionary<string, string>
+    private TestProcess.ProcessResult Start(string arguments = "", int? expectedExitCode = 0, string home = "home", string source = "") =>
+        TestProcess.Run("dotnet", $"App.dll {arguments}", _app, expectedExitCode, new Dictionary<string, string>
         {
             ["XDG_DATA_HOME"] = Path.Combine(_root, home), // The account's data folder on Linux.
             ["TEST_STORE"] = Path.Combine(_root, "stores"),
@@ -390,7 +390,7 @@ public sealed class HeadlineTests
         });
 
     private void Run(string file, string arguments) =>
-        PackageAcceptanceTests.RunProcess(file, arguments, _root, expectedExitCode: 0, PackageAcceptanceTests.NuGetEnvironment(_root));
+        TestProcess.Run(file, arguments, _root, expectedExitCode: 0, PackageAcceptanceTests.NuGetEnvironment(_root));
 
     private void Write(string path, string text) => PackageAcceptanceTests.Write(Path.Combine(_root, path), text);
 

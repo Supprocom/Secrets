@@ -121,7 +121,7 @@ public sealed class SystemServiceTests
             return exitCode;
             """);
 
-        PackageAcceptanceTests.RunProcess(
+        TestProcess.Run(
             "dotnet",
             $"publish \"{projectPath}\" -c Release --nologo -o \"{publish}\" -p:UseAppHost=false",
             root,
@@ -155,7 +155,7 @@ public sealed class SystemServiceTests
             string[] properties = [$"User={name}", $"WorkingDirectory={app}", $"Environment=HOME={home}"];
             string[] command = [dotnet, $"{app}/ServiceProbe.dll", app];
 
-            PackageAcceptanceTests.ProcessResult first = RunSystemd(properties, command, expectedExitCode: 0);
+            TestProcess.ProcessResult first = RunSystemd(properties, command, expectedExitCode: 0);
             Assert.That(first.StandardOutput, Does.Contain("VALUE=mail.test"), first.CombinedOutput);
 
             string keysDir = $"{home}/.local/share/Supprocom.Secrets/keys";
@@ -168,7 +168,7 @@ public sealed class SystemServiceTests
                 Is.EqualTo(UnixFileMode.UserRead | UnixFileMode.UserWrite),
                 keyFile);
 
-            PackageAcceptanceTests.ProcessResult second = RunSystemd(properties, command, expectedExitCode: 0);
+            TestProcess.ProcessResult second = RunSystemd(properties, command, expectedExitCode: 0);
             Assert.That(second.StandardOutput, Does.Contain("VALUE=mail.test"), second.CombinedOutput);
             Assert.That(second.StandardOutput, Does.Not.Contain("NOTICE=KeyCreated"), second.CombinedOutput);
         }
@@ -204,10 +204,10 @@ public sealed class SystemServiceTests
                 app
             ];
 
-            PackageAcceptanceTests.ProcessResult first = RunSystemd(properties, command, expectedExitCode: 0);
+            TestProcess.ProcessResult first = RunSystemd(properties, command, expectedExitCode: 0);
             Assert.That(first.StandardOutput, Does.Contain("VALUE=mail.test"), first.CombinedOutput);
 
-            PackageAcceptanceTests.ProcessResult second = RunSystemd(properties, command, expectedExitCode: 0);
+            TestProcess.ProcessResult second = RunSystemd(properties, command, expectedExitCode: 0);
             Assert.That(second.StandardOutput, Does.Contain("VALUE=mail.test"), second.CombinedOutput);
 
             string keysDir = $"{stateDir}/Supprocom.Secrets/keys";
@@ -240,7 +240,7 @@ public sealed class SystemServiceTests
             string[] command = [dotnet, $"{app}/ServiceProbe.dll", app];
             string[] withoutState = [$"User={name}", $"WorkingDirectory={app}", $"Environment=HOME={app}"];
 
-            PackageAcceptanceTests.ProcessResult first = RunSystemd(withoutState, command);
+            TestProcess.ProcessResult first = RunSystemd(withoutState, command);
             Assert.That(first.ExitCode, Is.EqualTo(2), first.CombinedOutput);
             Assert.That(first.StandardOutput, Does.Contain("ERROR=KeyLocationInAppFolder|"), first.CombinedOutput);
 
@@ -248,7 +248,7 @@ public sealed class SystemServiceTests
             Assert.That(envAfterFailure, Is.EqualTo(PlainEnv));
 
             string[] withState = [$"User={name}", $"WorkingDirectory={app}", $"Environment=HOME={app}", $"StateDirectory={name}"];
-            PackageAcceptanceTests.ProcessResult second = RunSystemd(withState, command, expectedExitCode: 0);
+            TestProcess.ProcessResult second = RunSystemd(withState, command, expectedExitCode: 0);
             Assert.That(second.StandardOutput, Does.Contain("VALUE=mail.test"), second.CombinedOutput);
         }
         finally
@@ -281,7 +281,7 @@ public sealed class SystemServiceTests
                 expectedExitCode: 0).StandardOutput.Trim();
             HashSet<string> existingRootKeys = ListKeysLinux(rootKeysDir);
 
-            PackageAcceptanceTests.ProcessResult asRoot = RunArgs(
+            TestProcess.ProcessResult asRoot = RunArgs(
                 "sudo",
                 ["-n", "-H", dotnet, $"{app}/ServiceProbe.dll", app],
                 expectedExitCode: 0);
@@ -300,7 +300,7 @@ public sealed class SystemServiceTests
             string[] command = [dotnet, $"{app}/ServiceProbe.dll", app];
 
             string userKeysDir = $"{home}/.local/share/Supprocom.Secrets/keys";
-            PackageAcceptanceTests.ProcessResult denied = RunSystemd(properties, command);
+            TestProcess.ProcessResult denied = RunSystemd(properties, command);
             Assert.That(denied.ExitCode, Is.EqualTo(2), denied.CombinedOutput);
             Assert.That(denied.StandardOutput, Does.Contain("ERROR=InstallationKeyUnavailable|"), denied.CombinedOutput);
             Assert.That(denied.StandardOutput, Does.Contain($"{keyId}.key"), denied.CombinedOutput);
@@ -313,7 +313,7 @@ public sealed class SystemServiceTests
             RunArgs("sudo", ["-n", "chmod", "700", userKeysDir], expectedExitCode: 0);
             RunArgs("sudo", ["-n", "chmod", "600", userKeyPath], expectedExitCode: 0);
 
-            PackageAcceptanceTests.ProcessResult recovered = RunSystemd(properties, command, expectedExitCode: 0);
+            TestProcess.ProcessResult recovered = RunSystemd(properties, command, expectedExitCode: 0);
             Assert.That(recovered.StandardOutput, Does.Contain("VALUE=mail.test"), recovered.CombinedOutput);
         }
         finally
@@ -498,7 +498,7 @@ public sealed class SystemServiceTests
     private static void WritePlainEnvLinux(string app) =>
         RunArgs("sudo", ["-n", "/bin/sh", "-c", "printf 'Mail__Host=mail.test\\n' > \"$1/.env\"", "_", app], expectedExitCode: 0);
 
-    private static PackageAcceptanceTests.ProcessResult RunSystemd(
+    private static TestProcess.ProcessResult RunSystemd(
         string[] properties,
         string[] command,
         int? expectedExitCode = null)
@@ -516,7 +516,7 @@ public sealed class SystemServiceTests
 
     private static HashSet<string> ListKeysLinux(string directory)
     {
-        PackageAcceptanceTests.ProcessResult result = RunArgs(
+        TestProcess.ProcessResult result = RunArgs(
             "sudo",
             ["-n", "find", "-L", directory, "-maxdepth", "1", "-name", "*.key"]);
         if (result.ExitCode != 0)
@@ -540,7 +540,7 @@ public sealed class SystemServiceTests
             Thread.Sleep(250);
         }
 
-        PackageAcceptanceTests.ProcessResult query = RunArgs("schtasks", ["/Query", "/TN", name, "/V", "/FO", "LIST"]);
+        TestProcess.ProcessResult query = RunArgs("schtasks", ["/Query", "/TN", name, "/V", "/FO", "LIST"]);
         Assert.Fail($"Scheduled task '{name}' did not write '{resultFile}' within {timeout.TotalSeconds:0} seconds.{Environment.NewLine}{query.CombinedOutput}");
         return string.Empty;
     }
@@ -554,7 +554,7 @@ public sealed class SystemServiceTests
             CopyDirectory(directory, Path.Combine(destinationDir, Path.GetFileName(directory)));
     }
 
-    private static PackageAcceptanceTests.ProcessResult RunArgs(
+    private static TestProcess.ProcessResult RunArgs(
         string fileName,
         IReadOnlyList<string> arguments,
         string? workingDirectory = null,
@@ -597,7 +597,7 @@ public sealed class SystemServiceTests
                 $"'{fileName} {string.Join(' ', arguments)}' ended, but its output is still open after {allowed.TotalSeconds:0.###} seconds.");
         }
 
-        var result = new PackageAcceptanceTests.ProcessResult(process.ExitCode, output.Result, error.Result);
+        var result = new TestProcess.ProcessResult(process.ExitCode, output.Result, error.Result);
         if (expectedExitCode.HasValue)
             Assert.That(result.ExitCode, Is.EqualTo(expectedExitCode.Value), result.CombinedOutput);
         return result;

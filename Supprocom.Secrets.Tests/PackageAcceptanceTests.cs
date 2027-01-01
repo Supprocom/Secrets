@@ -29,7 +29,7 @@ public sealed class PackageAcceptanceTests
         string solution = Path.Combine(work.Path, "Packages.slnx");
         WriteSolution(solution, [.. new[] { "Supprocom.Secrets", "Supprocom.Secrets.AzureKeyVault" }
             .Select(project => Path.Combine(FindRepositoryRoot(), project, $"{project}.csproj"))]);
-        RunProcess("dotnet", $"pack \"{solution}\" -c Release --nologo -o \"{feed}\"", FindRepositoryRoot(), expectedExitCode: 0);
+        TestProcess.Run("dotnet", $"pack \"{solution}\" -c Release --nologo -o \"{feed}\"", FindRepositoryRoot(), expectedExitCode: 0);
         return feed;
     });
 
@@ -37,7 +37,7 @@ public sealed class PackageAcceptanceTests
         Atomic = "atomic-update", Ambiguous = "ambiguous";
 
     // The apps lie side by side, so that one restore and one build serve them all.
-    private static readonly Lazy<(TemporaryDirectory Root, ProcessResult Restore, ProcessResult Build)> Apps = new(() =>
+    private static readonly Lazy<(TemporaryDirectory Root, TestProcess.ProcessResult Restore, TestProcess.ProcessResult Build)> Apps = new(() =>
     {
         var root = new TemporaryDirectory();
         WriteNuGetConfig(root.Path);
@@ -56,11 +56,11 @@ public sealed class PackageAcceptanceTests
         WriteSolution(Path.Combine(root.Path, "Restore.slnx"), [.. built, Project(Ambiguous)]);
         WriteSolution(Path.Combine(root.Path, "Build.slnx"), built);
         WriteSolution(Path.Combine(root.Path, "Publish.slnx"), [Project(Overlay), Project(Replacement)]);
-        ProcessResult restore = Dotnet(root.Path, "restore Restore.slnx --configfile NuGet.config --nologo");
+        TestProcess.ProcessResult restore = Dotnet(root.Path, "restore Restore.slnx --configfile NuGet.config --nologo");
         return (root, restore, Dotnet(root.Path, "build Build.slnx --no-restore --nologo"));
     });
 
-    private static readonly Lazy<(TemporaryDirectory Root, ProcessResult Restore)> OlderApps = new(() =>
+    private static readonly Lazy<(TemporaryDirectory Root, TestProcess.ProcessResult Restore)> OlderApps = new(() =>
     {
         var root = new TemporaryDirectory();
         WriteNuGetConfig(root.Path);
@@ -96,7 +96,7 @@ public sealed class PackageAcceptanceTests
         if (OperatingSystem.IsWindows())
             Assert.Ignore("Needs a shell that leaves a program behind.");
         var exception = Assert.Throws<TimeoutException>(() =>
-            RunProcess("sh", "-c \"sleep 20 & echo started\"", Path.GetTempPath(), limit: TimeSpan.FromSeconds(5)));
+            TestProcess.Run("sh", "-c \"sleep 20 & echo started\"", Path.GetTempPath(), limit: TimeSpan.FromSeconds(5)));
         Assert.That(exception!.Message, Does.Contain("its output is still open"));
     }
 
@@ -128,7 +128,7 @@ public sealed class PackageAcceptanceTests
         using (Stream nuspecStream = nuspec.Open())
             metadata = XDocument.Load(nuspecStream);
 
-        string expectedCommit = RunProcess("git", "rev-parse HEAD", repository).StandardOutput.Trim();
+        string expectedCommit = TestProcess.Run("git", "rev-parse HEAD", repository).StandardOutput.Trim();
         string? packageCommit = metadata
             .Descendants()
             .Single(element => element.Name.LocalName.Equals("repository", StringComparison.OrdinalIgnoreCase))
@@ -141,7 +141,7 @@ public sealed class PackageAcceptanceTests
     [TestCase("Supprocom.Secrets.AzureKeyVault")]
     public void AnAppForAnOlderDotNetIsToldSoAtRestore(string package)
     {
-        ProcessResult restore = OlderApps.Value.Restore;
+        TestProcess.ProcessResult restore = OlderApps.Value.Restore;
         Assert.That(restore.ExitCode, Is.Not.EqualTo(0));
         // Only this app's lines count: the adapter's app also hears about the core package.
         string own = string.Join('\n', restore.CombinedOutput.Split('\n').Where(line => line.Contains($"Older.{package}.csproj", StringComparison.Ordinal)));
@@ -161,7 +161,7 @@ public sealed class PackageAcceptanceTests
         Assert.That(File.Exists(Path.Combine(debugEnvironment, ".dev.env")), Is.False);
         Assert.That(File.Exists(Path.Combine(debugEnvironment, ".env.development")), Is.False);
 
-        ProcessResult publish = Dotnet(root, "publish Publish.slnx -c Debug --no-build --nologo -p:UseAppHost=false");
+        TestProcess.ProcessResult publish = Dotnet(root, "publish Publish.slnx -c Debug --no-build --nologo -p:UseAppHost=false");
         Assert.That(publish.ExitCode, Is.EqualTo(0), publish.CombinedOutput);
         string publishDirectory = Path.Combine(root, "overlay-publish");
         string publishEnvironment = Path.Combine(publishDirectory, "Environment");
@@ -171,7 +171,7 @@ public sealed class PackageAcceptanceTests
         Assert.That(File.Exists(Path.Combine(publishEnvironment, ".dev.env")), Is.False);
         Assert.That(File.Exists(Path.Combine(publishEnvironment, ".env.development")), Is.False);
 
-        ProcessResult run = RunProcess(
+        TestProcess.ProcessResult run = TestProcess.Run(
             "dotnet",
             "Consumer.dll",
             publishDirectory,
@@ -184,13 +184,13 @@ public sealed class PackageAcceptanceTests
         string baseTemplate = Path.Combine(consumer, "Environment", ".env.template");
         Write(baseTemplate, "Smoke__Base=changed\n");
         File.SetLastWriteTimeUtc(baseTemplate, DateTime.UtcNow.AddSeconds(2));
-        ProcessResult again = Dotnet(consumer, $"publish overlay.csproj -c Debug --no-restore --nologo -p:UseAppHost=false", root);
+        TestProcess.ProcessResult again = Dotnet(consumer, $"publish overlay.csproj -c Debug --no-restore --nologo -p:UseAppHost=false", root);
         Assert.That(again.ExitCode, Is.EqualTo(0), again.CombinedOutput);
         Assert.That(File.ReadAllText(Path.Combine(publishEnvironment, ".env.template")), Is.EqualTo("Smoke__Base=changed\n"));
         Assert.That(File.ReadAllText(Path.Combine(publishEnvironment, ".env")), Is.EqualTo(activeBeforeTemplateUpdate));
 
         string replacementPublish = Path.Combine(root, "replacement-publish");
-        ProcessResult replacementRun = RunProcess(
+        TestProcess.ProcessResult replacementRun = TestProcess.Run(
             "dotnet",
             "Consumer.dll",
             replacementPublish,
@@ -199,7 +199,7 @@ public sealed class PackageAcceptanceTests
         Assert.That(File.Exists(Path.Combine(replacementPublish, "Environment", ".env.development")), Is.True);
         Assert.That(File.Exists(Path.Combine(replacementPublish, "Environment", ".dev.env.template")), Is.False);
 
-        ProcessResult failedBuild = Dotnet(Path.Combine(root, "ambiguous-consumer"), "build ambiguous.csproj --no-restore --nologo", root);
+        TestProcess.ProcessResult failedBuild = Dotnet(Path.Combine(root, "ambiguous-consumer"), "build ambiguous.csproj --no-restore --nologo", root);
         Assert.That(failedBuild.ExitCode, Is.Not.EqualTo(0));
         Assert.That(failedBuild.CombinedOutput, Does.Contain(".dev.env.template"));
         Assert.That(failedBuild.CombinedOutput, Does.Contain(".env.development.template"));
@@ -211,7 +211,7 @@ public sealed class PackageAcceptanceTests
         string consumer = Path.Combine(BuiltApps(), "protection-consumer");
 
         string output = Path.Combine(consumer, "bin", "Debug", "net10.0");
-        ProcessResult run = RunProcess(
+        TestProcess.ProcessResult run = TestProcess.Run(
             "dotnet",
             "Consumer.dll",
             output,
@@ -232,7 +232,7 @@ public sealed class PackageAcceptanceTests
     {
         string consumer = Path.Combine(BuiltApps(), "atomic-update-consumer");
 
-        ProcessResult run = RunProcess(
+        TestProcess.ProcessResult run = TestProcess.Run(
             "dotnet",
             "Consumer.dll",
             Path.Combine(consumer, "bin", "Debug", "net10.0"),
@@ -404,13 +404,13 @@ public sealed class PackageAcceptanceTests
     internal static void WriteSolution(string path, string[] projects) =>
         Write(path, $"<Solution>{string.Concat(projects.Select(project => $"<Project Path=\"{project}\" />"))}</Solution>");
 
-    private static ProcessResult Dotnet(string directory, string arguments, string? packagesRoot = null) =>
-        RunProcess("dotnet", arguments, directory, environment: NuGetEnvironment(packagesRoot ?? directory));
+    private static TestProcess.ProcessResult Dotnet(string directory, string arguments, string? packagesRoot = null) =>
+        TestProcess.Run("dotnet", arguments, directory, environment: NuGetEnvironment(packagesRoot ?? directory));
 
     // Each test that needs the apps shows the output when the restore or the build failed.
     private static string BuiltApps()
     {
-        (TemporaryDirectory root, ProcessResult restore, ProcessResult build) = Apps.Value;
+        (TemporaryDirectory root, TestProcess.ProcessResult restore, TestProcess.ProcessResult build) = Apps.Value;
         Assert.That(restore.ExitCode, Is.EqualTo(0), restore.CombinedOutput);
         Assert.That(build.ExitCode, Is.EqualTo(0), build.CombinedOutput);
         return root.Path;
@@ -442,74 +442,15 @@ public sealed class PackageAcceptanceTests
         return string.Empty;
     }
 
-    private static readonly TimeSpan ProcessLimit = TimeSpan.FromMinutes(10);
+    internal static TestProcess.ProcessResult RunProcess(
+        string fileName, string arguments, string workingDirectory, int? expectedExitCode = null,
+        IReadOnlyDictionary<string, string>? environment = null) =>
+        TestProcess.Run(fileName, arguments, workingDirectory, expectedExitCode, environment);
 
-    internal static ProcessResult RunProcess(
-        string fileName,
-        string arguments,
-        string workingDirectory,
-        int? expectedExitCode = null,
-        IReadOnlyDictionary<string, string>? environment = null,
-        TimeSpan? limit = null)
-    {
-        TimeSpan allowed = limit ?? ProcessLimit;
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = fileName,
-            Arguments = arguments,
-            WorkingDirectory = workingDirectory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        // A build's helper processes must end with it: what stays behind keeps the redirected output open.
-        startInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
-        startInfo.Environment["UseSharedCompilation"] = "false";
-        if (environment is not null)
-        {
-            foreach (KeyValuePair<string, string> item in environment)
-                startInfo.Environment[item.Key] = item.Value;
-        }
-
-        using var process = new Process { StartInfo = startInfo };
-        Assert.That(process.Start(), Is.True, $"Unable to start {fileName}.");
-        Task<string> output = process.StandardOutput.ReadToEndAsync();
-        Task<string> error = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit(allowed))
-        {
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException)
-            {
-            }
-
-            Assert.Fail($"Process '{fileName} {arguments}' didn't finish within {allowed.TotalMinutes} minutes.");
-        }
-
-        if (!Task.WaitAll([output, error], allowed))
-        {
-            throw new TimeoutException(
-                $"'{fileName} {arguments}' ended, but its output is still open after {allowed.TotalMinutes} minutes: a program that it started holds it.");
-        }
-
-        var result = new ProcessResult(process.ExitCode, output.Result, error.Result);
-        if (expectedExitCode.HasValue)
-            Assert.That(result.ExitCode, Is.EqualTo(expectedExitCode.Value), result.CombinedOutput);
-        return result;
-    }
-
-    internal static void Write(string path, string contents, Encoding? encoding = null)
+    internal static void Write(string path, string contents)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, contents, encoding ?? new UTF8Encoding(false));
-    }
-
-    internal sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError)
-    {
-        public string CombinedOutput => StandardOutput + Environment.NewLine + StandardError;
+        File.WriteAllText(path, contents);
     }
 
     private sealed class TemporaryDirectory : IDisposable
