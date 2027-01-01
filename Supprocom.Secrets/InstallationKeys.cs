@@ -56,9 +56,36 @@ internal sealed class InstallationKeys(
     private bool HasConfiguredKey =>
         options.InstallationKeyStore is not null || options.InstallationKeyPath is not null || KeyFromVariable() is not null;
 
+    // Up to 0.2.6, the array of an app's own key store was cleared after use. A store that returned it again gave 32 zero
+    // bytes as the key, and everybody knows those.
+    private static readonly string ClearedKeyId = EnvValueCipher.KeyId(new byte[FileInstallationKeyStore.KeySize]);
+
+    private bool AppHasItsOwnStore => options.InstallationKeyStore is not (null or FileInstallationKeyStore);
+
+    /// <summary>
+    /// Whether this is the ID of a key that was cleared before its use. Its values are read where plain ones are, and
+    /// saved with the app's key. Only an app with its own key store can have them.
+    /// </summary>
+    internal bool IsClearedKey(string? keyId) => AppHasItsOwnStore && keyId == ClearedKeyId;
+
+    /// <summary>The text of a file that was encrypted as a whole with a cleared key; <see langword="null"/> for any other.</summary>
+    internal string? OpenWithClearedKey(byte[] content, string path) =>
+        AppHasItsOwnStore ? SecretFileProtectionCodec.DecryptWithClearedKey(content, path) : null;
+
+    internal void WarnAboutClearedKey() => warn(new SupprocomSecretsNotice(
+        "KeyWasNotSecret",
+        $"ANYBODY WITH A COPY OF THE SETTINGS IN '{environmentDirectory}' CAN READ THEM. An error in an earlier version of this package encrypted them with a key that isn't secret. " +
+        "Change the passwords in them, and delete old copies."));
+
     /// <summary>The key with this ID. It says that there's none only when every place could be looked at.</summary>
     public async Task<byte[]> ReadAsync(string keyId, CancellationToken cancellationToken)
     {
+        if (IsClearedKey(keyId))
+        {
+            WarnAboutClearedKey();
+            return new byte[FileInstallationKeyStore.KeySize];
+        }
+
         SupprocomSecretsException? unread = null; // A key that is there, or may be, and couldn't be read.
         SupprocomSecretsException? failure = null; // Any other reason.
         SupprocomSecretsException? configuredFailure = null;
@@ -111,6 +138,12 @@ internal sealed class InstallationKeys(
     /// <summary>Opens a file that 0.1.x encrypted as a whole. It doesn't name its key, so each known key is tried.</summary>
     public async Task<string> OpenOldFileAsync(byte[] content, string path, CancellationToken cancellationToken)
     {
+        if (OpenWithClearedKey(content, path) is { } readable)
+        {
+            WarnAboutClearedKey();
+            return readable;
+        }
+
         SupprocomSecretsException? unread = null; // A key, or a folder of keys, that couldn't be looked at.
         SupprocomSecretsException? failure = null; // Any other reason.
         List<Func<Task<byte[]?>>> candidates = [.. ChosenCandidates(cancellationToken)];
@@ -533,12 +566,13 @@ internal sealed class InstallationKeys(
         if (options.InstallationKeyPath is { } keyPath)
         {
             string fullPath = Path.GetFullPath(keyPath);
-            byte[]? loadedOldKey = currentOldKey is null && SecretFolder.HasFile(fullPath)
+            // The files may use another key than the one at the path. Both are kept: something else may still need either.
+            byte[]? replacedKey = SecretFolder.HasFile(fullPath)
                 ? await FileStore(fullPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false)
                 : null;
             try
             {
-                byte[]? oldKeyToCopy = currentOldKey ?? loadedOldKey;
+                byte[]? oldKeyToCopy = currentOldKey ?? replacedKey;
                 string? oldId = oldKeyToCopy is not null ? EnvValueCipher.KeyId(oldKeyToCopy) : currentOldId;
                 string keyFolder = Disk.FolderOf(fullPath);
 
@@ -561,6 +595,8 @@ internal sealed class InstallationKeys(
                     try
                     {
                         await FileInstallationKeyStore.InstallAsync(oldCopyPath, oldKeyToCopy, cancellationToken).ConfigureAwait(false);
+                        if (replacedKey is not null && EnvValueCipher.KeyId(replacedKey) is var replacedId && replacedId != oldId)
+                            await FileInstallationKeyStore.InstallAsync($"{fullPath}.{replacedId}", replacedKey, cancellationToken).ConfigureAwait(false);
                     }
                     catch (SupprocomSecretsException exception) when (exception.Code == "InstallationKeyCreationDenied")
                     {
@@ -588,8 +624,8 @@ internal sealed class InstallationKeys(
             }
             finally
             {
-                if (loadedOldKey is not null)
-                    CryptographicOperations.ZeroMemory(loadedOldKey);
+                if (replacedKey is not null)
+                    CryptographicOperations.ZeroMemory(replacedKey);
             }
         }
 
@@ -602,23 +638,32 @@ internal sealed class InstallationKeys(
 
     /// <summary>
     /// Re-encrypts every value (active and commented) whose key is in <paramref name="keysById"/>, and optionally
-    /// encrypts plain non-empty values, using <paramref name="newKey"/>.
+    /// encrypts plain non-empty values, using <paramref name="newKey"/>. A damaged value throws, unless
+    /// <paramref name="damagedStays"/> leaves it as it is.
     /// </summary>
     internal static string ReencryptDocumentText(
         string text,
         string path,
         IReadOnlyDictionary<string, byte[]> keysById,
         byte[] newKey,
-        bool encryptPlainValues)
+        bool encryptPlainValues,
+        bool damagedStays = false)
     {
         return SecretDocumentEditor.Transform(text, path, (name, value) =>
         {
             if (EnvValueCipher.IsEncrypted(value))
             {
-                string id = EnvValueCipher.KeyIdOf(name, value);
-                return keysById.TryGetValue(id, out byte[]? oldKey)
-                    ? EnvValueCipher.Encrypt(name, EnvValueCipher.Decrypt(name, value, oldKey), newKey)
-                    : null;
+                try
+                {
+                    string id = EnvValueCipher.KeyIdOf(name, value);
+                    return keysById.TryGetValue(id, out byte[]? oldKey)
+                        ? EnvValueCipher.Encrypt(name, EnvValueCipher.Decrypt(name, value, oldKey), newKey)
+                        : null;
+                }
+                catch (SupprocomSecretsException) when (damagedStays)
+                {
+                    return null;
+                }
             }
 
             return encryptPlainValues && value.Length != 0
@@ -713,9 +758,11 @@ internal sealed class InstallationKeys(
         {
             if (create && store is FileInstallationKeyStore file)
                 return await file.GetOrCreateKeyToWriteWithAsync(cancellationToken).ConfigureAwait(false);
-            return create
+            byte[]? stored = create
                 ? await store.GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false)
                 : await store.ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
+            // The callers clear their key after use, and the store may return the same array again. It may also have none.
+            return stored?.ToArray();
         }
 
         if (KeyFromVariable() is { } key)

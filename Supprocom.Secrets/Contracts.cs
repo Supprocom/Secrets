@@ -38,6 +38,7 @@ public interface ISecretStoreProvider
         CancellationToken cancellationToken = default);
 }
 
+/// <summary>An app's own place for its key. The package copies the array it gets, so a store may return the same one each time.</summary>
 public interface IInstallationKeyStore
 {
     Task<byte[]> GetOrCreateKeyAsync(CancellationToken cancellationToken = default);

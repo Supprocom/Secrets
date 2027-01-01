@@ -430,7 +430,9 @@ internal sealed class SecretFileRuntime
 
             foreach (RotationDocument doc in documents)
             {
-                string updatedText = InstallationKeys.ReencryptDocumentText(doc.Text, doc.Path, keysById, createdKey, encryptPlainValues: true);
+                // Every value in use was opened above, so what can't be opened here is a comment.
+                string updatedText = InstallationKeys.ReencryptDocumentText(
+                    doc.Text, doc.Path, keysById, createdKey, encryptPlainValues: true, damagedStays: true);
                 BeforeChangeKeyStepHook?.Invoke($"write-file:{doc.FileName}");
                 byte[] updatedBytes = Encoding.UTF8.GetBytes(updatedText);
                 if (doc.IsActive)
@@ -853,7 +855,9 @@ internal sealed class SecretFileRuntime
             if (!foundKeyToConvert)
                 return (false, false);
 
-            string updatedText = InstallationKeys.ReencryptDocumentText(text, targetPath, keysById, primaryKey, encryptPlainValues: false);
+            // A damaged value in use still stops the start, when the file is read for its settings.
+            string updatedText = InstallationKeys.ReencryptDocumentText(
+                text, targetPath, keysById, primaryKey, encryptPlainValues: false, damagedStays: true);
             if (updatedText == text)
                 return (false, false);
             if (!folder.CanCreateFile())
@@ -1151,7 +1155,7 @@ internal sealed class SecretFileRuntime
         {
             // Asked first, so that a folder that can't be written doesn't get a new key on every start.
             bool canWrite = held.Folder.CanCreateFile();
-            if (!canWrite && !file.CanStayAsItIs && file.WasPlain)
+            if (!canWrite && !file.CanStayAsItIs && (file.WasPlain || file.HasClearedKey))
             {
                 throw new SupprocomSecretsException(
                     "EnvFileNotEncrypted",
@@ -1744,14 +1748,16 @@ internal sealed class SecretFileRuntime
             }
         }
 
-        bool everyValueIsRight = protect ? plainValues == 0 && !wrongPrimaryKey : keyId is null;
+        bool clearedKey = protect && (_keys.IsClearedKey(keyId) || _keys.OpenWithClearedKey(content, path) is not null);
+        bool everyValueIsRight = protect ? plainValues == 0 && !wrongPrimaryKey && !clearedKey : keyId is null;
         return new OpenedFile(document, protect, true, keep is not null || modern != text || !everyValueIsRight)
         {
             SealedValues = sealedValues,
             KeyId = keyId,
             Keep = keep,
             WasPlain = !encrypted && keep is null && plainValues != 0,
-            CanStayAsItIs = legacy || (keep is null && (!protect || plainValues == 0))
+            HasClearedKey = clearedKey,
+            CanStayAsItIs = !clearedKey && (legacy || (keep is null && (!protect || plainValues == 0)))
         };
     }
 
@@ -1903,14 +1909,26 @@ internal sealed class SecretFileRuntime
                 (content, rights) = await ReadWithRightsAsync(file, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
             }
 
-            if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content) || !Utf8.IsValid(content))
+            string? readable = _keys.OpenWithClearedKey(content, name);
+            if (readable is not null)
+            {
+                _keys.WarnAboutClearedKey();
+                content = Encoding.UTF8.GetBytes(readable);
+            }
+            else if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content) || !Utf8.IsValid(content))
+            {
                 continue;
+            }
+
             rights.CloseToOthers();
             // A kept copy that has just become a link is replaced, not followed.
             await InstallAsync(folder, name, SecretFileProtectionCodec.Encrypt(content, key), rights, null, null, "EnvFileWriteFailed", cancellationToken)
                 .ConfigureAwait(false);
-            _options.Notify(new SupprocomSecretsNotice(
-                "KeptCopyEncrypted", $"'{Path.Combine(DirectoryPath, name)}' held settings in plain text and is encrypted now. ReadKeptCopyAsync reads it."));
+            if (readable is null)
+            {
+                _options.Notify(new SupprocomSecretsNotice(
+                    "KeptCopyEncrypted", $"'{Path.Combine(DirectoryPath, name)}' held settings in plain text and is encrypted now. ReadKeptCopyAsync reads it."));
+            }
         }
     }
 
@@ -1924,7 +1942,8 @@ internal sealed class SecretFileRuntime
         if (file is null)
             return false;
         byte[] content = Guard("KeptCopyReadFailed", path, file.ReadAll);
-        return content.Length != 0 && content[0] != SecretFileProtectionCodec.Version && Utf8.IsValid(content);
+        return _keys.OpenWithClearedKey(content, path) is not null ||
+            (content.Length != 0 && content[0] != SecretFileProtectionCodec.Version && Utf8.IsValid(content));
     });
 
     private IEnumerable<string> KeptCopies(SecretFolder folder) => folder.Exists
@@ -2376,6 +2395,9 @@ internal sealed class SecretFileRuntime
 
         /// <summary>Whether the file existed with settings, all of them in plain text.</summary>
         public bool WasPlain { get; init; }
+
+        /// <summary>Whether the file must be encrypted again, because everybody knows the key that encrypted it.</summary>
+        public bool HasClearedKey { get; init; }
 
         /// <summary>Whether the app may start when saving fails, as on a read-only disk: nothing is less safe than before.</summary>
         public bool CanStayAsItIs { get; init; }

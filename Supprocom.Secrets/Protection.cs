@@ -536,6 +536,21 @@ internal static class SecretFileProtectionCodec
         }
     }
 
+    /// <summary>The text of a file that was encrypted with a cleared key, 32 zero bytes; <see langword="null"/> for any other.</summary>
+    public static string? DecryptWithClearedKey(ReadOnlySpan<byte> content, string path)
+    {
+        if (!IsEnvelope(content))
+            return null;
+        try
+        {
+            return Decrypt(content, new byte[FileInstallationKeyStore.KeySize], path);
+        }
+        catch (SupprocomSecretsException)
+        {
+            return null;
+        }
+    }
+
     private static void ValidateKey(ReadOnlySpan<byte> key)
     {
         if (key.Length != FileInstallationKeyStore.KeySize)
