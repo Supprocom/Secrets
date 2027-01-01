@@ -6,60 +6,22 @@ using NUnit.Framework;
 namespace Supprocom.Secrets.Tests;
 
 [TestFixture]
-[NonParallelizable]
-public sealed class ChangeKeyCrashTests
+public sealed class ChangeKeyCrashTests : AppFixture
 {
-    private readonly Dictionary<string, string?> _variables = [];
-    private Func<string> _previousDataFolder = null!;
-    private string _root = "";
-    private string _app = "";
-    private string _data = "";
-
-    [SetUp]
-    public void SetUp()
-    {
-        _root = Directory.CreateTempSubdirectory("supprocom-changekey-crash-").FullName;
-        _app = Directory.CreateDirectory(Path.Combine(_root, "app")).FullName;
-        _data = Directory.CreateDirectory(Path.Combine(_root, "data")).FullName;
-        InstallationKeys.ContainerMarkers = [];
-        _previousDataFolder = InstallationKeys.DataFolder;
-        InstallationKeys.DataFolder = () => _data;
-        Variable("XDG_DATA_HOME", _data);
-        foreach (string name in new[] { "ASPNETCORE_ENVIRONMENT", "DOTNET_ENVIRONMENT", "DOTNET_RUNNING_IN_CONTAINER", "KUBERNETES_SERVICE_HOST", "STATE_DIRECTORY", SecretDocumentParser.SourceKey, InstallationKeys.Variable })
-            Variable(name, null);
-    }
-
-    [TearDown]
-    public void TearDown()
-    {
-        SecretFileRuntime.BeforeChangeKeyStepHook = null;
-        Disk.FlushedHook = null;
-        Disk.ErrorHook = null;
-        InstallationKeys.DataFolder = _previousDataFolder;
-        InstallationKeys.ContainerMarkers = ["/.dockerenv", "/run/.containerenv"];
-        foreach ((string name, string? value) in _variables)
-            Environment.SetEnvironmentVariable(name, value);
-        _variables.Clear();
-        if (Directory.Exists(_root))
-            Directory.Delete(_root, recursive: true);
-    }
-
     // Row 4: crash between rewriting .env and rewriting .dev.env.
     [Test]
     public async Task ACrashBetweenTwoFilesLosesNothing()
     {
         Variable("DOTNET_ENVIRONMENT", "Development");
-        string env = Path.Combine(_app, ".env");
-        string devEnv = Path.Combine(_app, ".dev.env");
-        string oldId = SetupSharedKeyFiles(_app, _data, keyPath: null, env, devEnv);
+        string oldId = SetupSharedKeyFiles(_app, Machine, keyPath: null, Env, DevEnv);
 
         KeyChangeProcess.ProcessOutcome outcome;
-        using (Process child = KeyChangeProcess.StartKillAt(_app, _data, keyPath: null, step: "write-file:.dev.env"))
+        using (Process child = KeyChangeProcess.StartKillAt(_app, Machine, keyPath: null, step: "write-file:.dev.env"))
             outcome = await WaitAndEnsureStoppedAsync(child, TimeSpan.FromSeconds(60));
         Assert.That(outcome.ExitCode, Is.Not.Zero, $"Expected killed process. stdout={outcome.StandardOutput} stderr={outcome.StandardError}");
 
-        Assert.That(SingleKeyId(env), Is.Not.EqualTo(oldId), ".env should already use the new key.");
-        Assert.That(SingleKeyId(devEnv), Is.EqualTo(oldId), ".dev.env should still use the old key.");
+        Assert.That(SingleKeyId(Env), Is.Not.EqualTo(oldId), ".env should already use the new key.");
+        Assert.That(SingleKeyId(DevEnv), Is.EqualTo(oldId), ".dev.env should still use the old key.");
 
         IConfiguration recovered = Start(Options());
         Assert.That(recovered["A"], Is.EqualTo("one"));
@@ -67,8 +29,8 @@ public sealed class ChangeKeyCrashTests
 
         await new SupprocomSecretFileStore(Options()).ChangeKeyAsync();
 
-        string finalEnvId = SingleKeyId(env);
-        string finalDevId = SingleKeyId(devEnv);
+        string finalEnvId = SingleKeyId(Env);
+        string finalDevId = SingleKeyId(DevEnv);
         Assert.That(finalEnvId, Is.EqualTo(finalDevId));
         Assert.That(finalEnvId, Is.Not.EqualTo(oldId));
 
@@ -147,17 +109,16 @@ public sealed class ChangeKeyCrashTests
     [Test]
     public async Task AnotherProcessSavesDuringTheChange()
     {
-        string env = Path.Combine(_app, ".env");
-        File.WriteAllText(env, "Initial=yes\n");
+        File.WriteAllText(Env, "Initial=yes\n");
         SupprocomSecretsOptions options = Options(environmentName: "Production");
         IConfiguration first = Start(options);
         Assert.That(first["Initial"], Is.EqualTo("yes"));
-        string oldId = SingleKeyId(env);
+        string oldId = SingleKeyId(Env);
 
         string goFile = Path.Combine(_root, "go");
         string lastKeyId = oldId;
         KeyChangeProcess.ProcessOutcome outcome;
-        using (Process child = KeyChangeProcess.StartSaveLoop(_app, _data, goFile, count: 100, prefix: "S"))
+        using (Process child = KeyChangeProcess.StartSaveLoop(_app, Machine, goFile, count: 100, prefix: "S"))
         {
             try
             {
@@ -166,14 +127,14 @@ public sealed class ChangeKeyCrashTests
                 for (int i = 0; i < 10; i++)
                 {
                     await store.ChangeKeyAsync();
-                    lastKeyId = SingleKeyId(env);
+                    lastKeyId = SingleKeyId(Env);
                 }
 
                 outcome = await KeyChangeProcess.WaitAsync(child, TimeSpan.FromMinutes(3));
             }
             finally
             {
-                StopIfRunning(child);
+                Stop(child);
             }
         }
 
@@ -185,7 +146,7 @@ public sealed class ChangeKeyCrashTests
         for (int i = 0; i < 100; i++)
             Assert.That(final[$"S{i}"], Is.EqualTo($"val-{i}"), $"Missing or wrong value for S{i}.");
 
-        string[] encryptedLines = [.. File.ReadAllLines(env).Where(line => line.Contains("encrypted:v1:", StringComparison.Ordinal))];
+        string[] encryptedLines = [.. File.ReadAllLines(Env).Where(line => line.Contains("encrypted:v1:", StringComparison.Ordinal))];
         Assert.That(encryptedLines.Length, Is.GreaterThanOrEqualTo(101));
         foreach (string line in encryptedLines)
         {
@@ -200,9 +161,7 @@ public sealed class ChangeKeyCrashTests
     public void AFullDiskOrAClosedFolderChangesNothing()
     {
         Variable("DOTNET_ENVIRONMENT", "Development");
-        string env = Path.Combine(_app, ".env");
-        string devEnv = Path.Combine(_app, ".dev.env");
-        string oldId = SetupSharedKeyFiles(_app, _data, keyPath: null, env, devEnv);
+        string oldId = SetupSharedKeyFiles(_app, Machine, keyPath: null, Env, DevEnv);
 
         if (!OperatingSystem.IsWindows())
         {
@@ -218,8 +177,8 @@ public sealed class ChangeKeyCrashTests
             }
 
             AssertReadableAndClean("Disk.ErrorHook");
-            Assert.That(SingleKeyId(env), Is.EqualTo(oldId));
-            Assert.That(SingleKeyId(devEnv), Is.EqualTo(oldId));
+            Assert.That(SingleKeyId(Env), Is.EqualTo(oldId));
+            Assert.That(SingleKeyId(DevEnv), Is.EqualTo(oldId));
         }
 
         string[] failureSteps = ["write-key", "write-file:.env", "write-file:.dev.env"];
@@ -243,8 +202,8 @@ public sealed class ChangeKeyCrashTests
             AssertReadableAndClean(failingStep);
             if (failingStep is "write-key" or "write-file:.env")
             {
-                Assert.That(SingleKeyId(env), Is.EqualTo(oldId), failingStep);
-                Assert.That(SingleKeyId(devEnv), Is.EqualTo(oldId), failingStep);
+                Assert.That(SingleKeyId(Env), Is.EqualTo(oldId), failingStep);
+                Assert.That(SingleKeyId(DevEnv), Is.EqualTo(oldId), failingStep);
             }
         }
     }
@@ -253,18 +212,17 @@ public sealed class ChangeKeyCrashTests
     [Test]
     public async Task TheNewKeyIsOnTheDiskFirst([Values("data-folder", "key-path")] string place)
     {
-        string env = Path.Combine(_app, ".env");
-        File.WriteAllText(env, "A=one\n");
+        File.WriteAllText(Env, "A=one\n");
         string? keyPath = place == "key-path"
             ? Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "keys")).FullName, "app.key")
             : null;
         string keyDir = keyPath is not null
             ? Path.GetDirectoryName(keyPath)!
-            : Path.Combine(_data, "Supprocom.Secrets", "keys");
+            : KeyFolder;
 
         IConfiguration initial = Start(Options(keyPath: keyPath));
         Assert.That(initial["A"], Is.EqualTo("one"));
-        string oldId = SingleKeyId(env);
+        string oldId = SingleKeyId(Env);
 
         string normalizedKeyDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(keyDir));
         string normalizedAppDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_app));
@@ -273,7 +231,7 @@ public sealed class ChangeKeyCrashTests
         Disk.FlushedHook = folder =>
         {
             string normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
-            string envState = SingleKeyId(env) == oldId ? "old" : "new";
+            string envState = SingleKeyId(Env) == oldId ? "old" : "new";
             if (string.Equals(normalized, normalizedKeyDir, pathComparison))
                 events.Add($"key:{envState}");
             else if (string.Equals(normalized, normalizedAppDir, pathComparison))
@@ -294,7 +252,7 @@ public sealed class ChangeKeyCrashTests
         Assert.That(keyBeforeEnv, Is.GreaterThanOrEqualTo(0), $"Expected key folder flush while .env still held the old key. Events: [{string.Join(", ", events)}]");
         Assert.That(envWithNewKey, Is.GreaterThanOrEqualTo(0), $"Expected app folder flush after .env held the new key. Events: [{string.Join(", ", events)}]");
         Assert.That(keyBeforeEnv, Is.LessThan(envWithNewKey), $"Key folder must be flushed before .env is flushed with the new key. Events: [{string.Join(", ", events)}]");
-        Assert.That(SingleKeyId(env), Is.Not.EqualTo(oldId));
+        Assert.That(SingleKeyId(Env), Is.Not.EqualTo(oldId));
         Assert.That(Start(Options(keyPath: keyPath))["A"], Is.EqualTo("one"));
     }
 
@@ -323,26 +281,17 @@ public sealed class ChangeKeyCrashTests
         Assert.That(readable["A"], Is.EqualTo("one"), context);
         Assert.That(readable["B"], Is.EqualTo("two"), context);
         Assert.That(Directory.GetFiles(_app, "*.tmp", SearchOption.AllDirectories), Is.Empty, context);
-        Assert.That(Directory.GetFiles(_data, "*.tmp", SearchOption.AllDirectories), Is.Empty, context);
+        Assert.That(Directory.GetFiles(Machine, "*.tmp", SearchOption.AllDirectories), Is.Empty, context);
     }
 
     private SupprocomSecretsOptions Options(string? directory = null, string? keyPath = null, string? environmentName = "Development")
     {
-        var options = new SupprocomSecretsOptions
-        {
-            OnNotice = _ => { },
-            EnvironmentName = environmentName
-        };
-        options.File.Directory = directory ?? _app;
+        SupprocomSecretsOptions options = OptionsFor(directory ?? _app);
+        options.EnvironmentName = environmentName;
         options.File.Protection = SecretFileProtection.InstallationBoundAesGcm;
         options.File.InstallationKeyPath = keyPath;
         return options;
     }
-
-    private static IConfiguration Start(SupprocomSecretsOptions options) =>
-        new ConfigurationBuilder()
-            .AddSupprocomSecrets(options)
-            .Build();
 
     private static string SingleKeyId(string path)
     {
@@ -362,26 +311,7 @@ public sealed class ChangeKeyCrashTests
         }
         finally
         {
-            StopIfRunning(process);
+            Stop(process);
         }
-    }
-
-    private static void StopIfRunning(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-                process.Kill(entireProcessTree: true);
-        }
-        catch (InvalidOperationException)
-        {
-            // The process exited between the check and Kill.
-        }
-    }
-
-    private void Variable(string name, string? value)
-    {
-        _variables.TryAdd(name, Environment.GetEnvironmentVariable(name));
-        Environment.SetEnvironmentVariable(name, value);
     }
 }

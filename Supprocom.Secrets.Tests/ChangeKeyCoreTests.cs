@@ -7,71 +7,10 @@ using NUnit.Framework;
 namespace Supprocom.Secrets.Tests;
 
 [TestFixture]
-[NonParallelizable]
-public sealed class ChangeKeyCoreTests
+public sealed class ChangeKeyCoreTests : AppFixture
 {
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private static readonly Regex EncryptedValuePattern = new(@"encrypted:v1:([0-9a-f]{8}):[A-Za-z0-9+/=]+", RegexOptions.Compiled);
-
-    private readonly Dictionary<string, string?> _variables = [];
-    private string _root = "";
-    private string _app = "";
-    private string _data = "";
-    private string[] _previousContainerMarkers = [];
-    private Func<string>? _previousDataFolder;
-
-    private string Env => Path.Combine(_app, ".env");
-
-    private string DevEnv => Path.Combine(_app, ".dev.env");
-
-    private string KeyDirectory => Path.Combine(_data, "Supprocom.Secrets", "keys");
-
-    [SetUp]
-    public void SetUp()
-    {
-        _root = Directory.CreateTempSubdirectory("supprocom-changekey-").FullName;
-        _app = Directory.CreateDirectory(Path.Combine(_root, "app")).FullName;
-        _data = Path.Combine(_root, "data");
-        _previousContainerMarkers = InstallationKeys.ContainerMarkers;
-        InstallationKeys.ContainerMarkers = [];
-        Variable("XDG_DATA_HOME", _data);
-        if (OperatingSystem.IsWindows())
-        {
-            _previousDataFolder = InstallationKeys.DataFolder;
-            InstallationKeys.DataFolder = () => _data;
-        }
-
-        foreach (string name in new[]
-                 {
-                     "ASPNETCORE_ENVIRONMENT",
-                     "DOTNET_ENVIRONMENT",
-                     "DOTNET_RUNNING_IN_CONTAINER",
-                     "KUBERNETES_SERVICE_HOST",
-                     "STATE_DIRECTORY",
-                     SecretDocumentParser.SourceKey,
-                     InstallationKeys.Variable,
-                     InstallationKeys.OtherVariable
-                 })
-        {
-            Variable(name, null);
-        }
-    }
-
-    [TearDown]
-    public void TearDown()
-    {
-        foreach ((string name, string? value) in _variables)
-            Environment.SetEnvironmentVariable(name, value);
-        _variables.Clear();
-        InstallationKeys.ContainerMarkers = _previousContainerMarkers;
-        if (_previousDataFolder is not null)
-        {
-            InstallationKeys.DataFolder = _previousDataFolder;
-            _previousDataFolder = null;
-        }
-
-        Directory.Delete(_root, recursive: true);
-    }
 
     [Test]
     public async Task EveryValueReadsAfterAChange()
@@ -97,7 +36,7 @@ public sealed class ChangeKeyCoreTests
         Assert.That(envIds.Concat(devIds), Has.All.EqualTo(newId));
         Assert.That(Skeleton(envAfterText), Is.EqualTo(envBeforeSkeleton));
 
-        byte[] newKey = File.ReadAllBytes(Path.Combine(KeyDirectory, $"{newId}.key"));
+        byte[] newKey = File.ReadAllBytes(Path.Combine(KeyFolder, $"{newId}.key"));
         Assert.That(EnvValueCipher.Decrypt("OLD", EncryptedValues(envAfterText)[2], newKey), Is.EqualTo("old-secret"));
 
         IConfiguration after = Start(options);
@@ -137,17 +76,17 @@ public sealed class ChangeKeyCoreTests
     [Test]
     public async Task WithoutAnEncryptedValueNoOldKeyIsUsedAgain()
     {
-        byte[] firstKey = await FileInstallationKeyStore.CreateInDirectoryAsync(KeyDirectory, CancellationToken.None);
-        byte[] secondKey = await FileInstallationKeyStore.CreateInDirectoryAsync(KeyDirectory, CancellationToken.None);
+        byte[] firstKey = await FileInstallationKeyStore.CreateInDirectoryAsync(KeyFolder, CancellationToken.None);
+        byte[] secondKey = await FileInstallationKeyStore.CreateInDirectoryAsync(KeyFolder, CancellationToken.None);
         string firstId = EnvValueCipher.KeyId(firstKey);
         string secondId = EnvValueCipher.KeyId(secondKey);
-        Assert.That(Directory.GetFiles(KeyDirectory, "*.key"), Has.Length.EqualTo(2));
+        Assert.That(Directory.GetFiles(KeyFolder, "*.key"), Has.Length.EqualTo(2));
 
         File.WriteAllText(Env, "Port=25\n");
         var options = Options(protection: SecretFileProtection.InstallationBoundAesGcm);
         Assert.That(Start(options)["Port"], Is.EqualTo("25"));
 
-        Assert.That(Directory.GetFiles(KeyDirectory, "*.key"), Has.Length.EqualTo(3));
+        Assert.That(Directory.GetFiles(KeyFolder, "*.key"), Has.Length.EqualTo(3));
         string portKeyId = KeyIdFor(StrictUtf8.GetString(File.ReadAllBytes(Env)), "Port");
         Assert.That(portKeyId, Is.Not.EqualTo(firstId).And.Not.EqualTo(secondId));
     }
@@ -159,7 +98,7 @@ public sealed class ChangeKeyCoreTests
         var options = Options(protection: SecretFileProtection.InstallationBoundAesGcm);
         Start(options);
 
-        string oldKeyPath = Directory.GetFiles(KeyDirectory, "*.key").Single();
+        string oldKeyPath = Directory.GetFiles(KeyFolder, "*.key").Single();
         byte[] envBefore = File.ReadAllBytes(Env);
 
         await new SupprocomSecretFileStore(options).ChangeKeyAsync();
@@ -218,8 +157,8 @@ public sealed class ChangeKeyCoreTests
         await new SupprocomSecretFileStore(firstOptions).ChangeKeyAsync();
 
         string newId = KeyIdFor(StrictUtf8.GetString(File.ReadAllBytes(Env)), "A");
-        string oldPath = Path.Combine(KeyDirectory, $"{oldId}.key");
-        string newPath = Path.Combine(KeyDirectory, $"{newId}.key");
+        string oldPath = Path.Combine(KeyFolder, $"{oldId}.key");
+        string newPath = Path.Combine(KeyFolder, $"{newId}.key");
         string expectedFirst =
             $"The key is now '{newPath}'. The old one, '{oldPath}', still opens old copies of the settings, so keep it as long as a backup needs it. If it has leaked, change the passwords too.";
 
@@ -235,7 +174,7 @@ public sealed class ChangeKeyCoreTests
 
         string secondNewId = KeyIdFor(StrictUtf8.GetString(File.ReadAllBytes(Env)), "A");
         Assert.That(secondNewId, Is.Not.EqualTo(newId));
-        string secondNewPath = Path.Combine(KeyDirectory, $"{secondNewId}.key");
+        string secondNewPath = Path.Combine(KeyFolder, $"{secondNewId}.key");
         string expectedSecondBase =
             $"The key is now '{secondNewPath}'. The old one, '{newPath}', still opens old copies of the settings, so keep it as long as a backup needs it. If it has leaked, change the passwords too.";
 
@@ -310,7 +249,7 @@ public sealed class ChangeKeyCoreTests
         var options = Options(environmentName: "Development", protection: SecretFileProtection.InstallationBoundAesGcm);
         Start(options);
 
-        string oldKeyPath = Directory.GetFiles(KeyDirectory, "*.key").Single();
+        string oldKeyPath = Directory.GetFiles(KeyFolder, "*.key").Single();
         byte[] oldKey = File.ReadAllBytes(oldKeyPath);
         string oldId = EnvValueCipher.KeyId(oldKey);
 
@@ -343,31 +282,16 @@ public sealed class ChangeKeyCoreTests
     private string[] KeyFiles() =>
         Directory.Exists(_root) ? Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories) : [];
 
-    private void Variable(string name, string? value)
-    {
-        _variables.TryAdd(name, Environment.GetEnvironmentVariable(name));
-        Environment.SetEnvironmentVariable(name, value);
-    }
-
     private SupprocomSecretsOptions Options(
         string? directory = null,
         string? environmentName = null,
         SecretFileProtection? protection = null)
     {
-        var options = new SupprocomSecretsOptions
-        {
-            EnvironmentName = environmentName,
-            OnNotice = _ => { }
-        };
-        options.File.Directory = directory ?? _app;
+        SupprocomSecretsOptions options = OptionsFor(directory ?? _app);
+        options.EnvironmentName = environmentName;
         options.File.Protection = protection;
         return options;
     }
-
-    private IConfiguration Start(SupprocomSecretsOptions? options = null) =>
-        new ConfigurationBuilder()
-            .AddSupprocomSecrets(options ?? Options())
-            .Build();
 
     private static string Skeleton(string text) =>
         EncryptedValuePattern.Replace(text, "encrypted:v1:<id>:<payload>");

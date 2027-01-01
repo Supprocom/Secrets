@@ -11,56 +11,11 @@ using NUnit.Framework;
 namespace Supprocom.Secrets.Tests;
 
 [TestFixture]
-[NonParallelizable]
-public sealed class ChangeKeyContainerTests
+public sealed class ChangeKeyContainerTests : AppFixture
 {
     private const UnixFileMode ReadOnlyFolderMode = UnixFileMode.UserRead | UnixFileMode.UserExecute;
     private const UnixFileMode WritableFolderMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private const UnixFileMode PrivateFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-
-    private static readonly string[] ClearedVariables =
-    [
-        "ASPNETCORE_ENVIRONMENT",
-        "DOTNET_ENVIRONMENT",
-        "DOTNET_RUNNING_IN_CONTAINER",
-        "KUBERNETES_SERVICE_HOST",
-        "STATE_DIRECTORY",
-        SecretDocumentParser.SourceKey,
-        InstallationKeys.Variable,
-        InstallationKeys.OtherVariable
-    ];
-
-    private readonly Dictionary<string, string?> _variables = [];
-    private Func<string> _previousDataFolder = InstallationKeys.DataFolder;
-    private string _root = "";
-    private string _app = "";
-    private string _data = "";
-
-    [SetUp]
-    public void SetUp()
-    {
-        _root = Directory.CreateTempSubdirectory("supprocom-changekey-container-").FullName;
-        _app = Directory.CreateDirectory(Path.Combine(_root, "app")).FullName;
-        _data = Directory.CreateDirectory(Path.Combine(_root, "data")).FullName;
-        _previousDataFolder = InstallationKeys.DataFolder;
-        InstallationKeys.DataFolder = () => _data;
-        InstallationKeys.ContainerMarkers = [];
-        Variable("XDG_DATA_HOME", _data);
-        foreach (string name in ClearedVariables)
-            Variable(name, null);
-    }
-
-    [TearDown]
-    public void TearDown()
-    {
-        foreach ((string name, string? value) in _variables)
-            Environment.SetEnvironmentVariable(name, value);
-        _variables.Clear();
-        InstallationKeys.DataFolder = _previousDataFolder;
-        InstallationKeys.ContainerMarkers = ["/.dockerenv", "/run/.containerenv"];
-        if (Directory.Exists(_root))
-            Directory.Delete(_root, recursive: true);
-    }
 
     [Test]
     public async Task AKeyPathThatCannotBeWrittenStopsFirst()
@@ -73,7 +28,7 @@ public sealed class ChangeKeyContainerTests
         string envPath = Path.Combine(_app, ".env");
         await File.WriteAllTextAsync(envPath, "A=one\n");
 
-        BuildConfiguration(Options(keyPath: keyPath));
+        Start(Options(keyPath: keyPath));
         byte[] oldKeyBytes = await File.ReadAllBytesAsync(keyPath);
         string oldId = EnvValueCipher.KeyId(oldKeyBytes);
         byte[] envBefore = await File.ReadAllBytesAsync(envPath);
@@ -121,7 +76,7 @@ public sealed class ChangeKeyContainerTests
             else
                 File.SetUnixFileMode(keyDir, ReadOnlyFolderMode);
 
-            IConfigurationRoot restarted = BuildConfiguration(Options(keyPath: keyPath));
+            IConfigurationRoot restarted = Start(Options(keyPath: keyPath));
             Assert.That(restarted["A"], Is.EqualTo("one"));
             string envAfter = await File.ReadAllTextAsync(envPath);
             Assert.That(envAfter, Does.Contain($"encrypted:v1:{newId}:"));
@@ -145,7 +100,7 @@ public sealed class ChangeKeyContainerTests
 
         string envPath = Path.Combine(_app, ".env");
         await File.WriteAllTextAsync(envPath, "A=one\n");
-        BuildConfiguration(Options());
+        Start(Options());
         byte[] envBefore = await File.ReadAllBytesAsync(envPath);
         Assert.That(Encoding.UTF8.GetString(envBefore), Does.Contain($"encrypted:v1:{keyId}:"));
 
@@ -172,7 +127,7 @@ public sealed class ChangeKeyContainerTests
             string envPath = Path.Combine(app, ".env");
             await File.WriteAllTextAsync(envPath, "A=one\n");
 
-            BuildConfiguration(Options(directory: app, keyStore: keyStore));
+            Start(Options(directory: app, keyStore: keyStore));
             byte[] envBefore = await File.ReadAllBytesAsync(envPath);
             Assert.That(Encoding.UTF8.GetString(envBefore), Does.Contain("encrypted:v1:"), name);
 
@@ -199,13 +154,13 @@ public sealed class ChangeKeyContainerTests
         string envPath = Path.Combine(_app, ".env");
         await File.WriteAllTextAsync(envPath, "A=one\n");
         KeyChangeProcess.ProcessOutcome initial = await KeyChangeProcess.RunStartReportAsync(
-            _app, _data, envName: "Production", extraEnv: KeyEnv(oldKey, null));
+            _app, Machine, envName: "Production", extraEnv: KeyEnv(oldKey, null));
         Assert.That(initial.ExitCode, Is.EqualTo(0), initial.StandardOutput + initial.StandardError);
         Assert.That(await File.ReadAllTextAsync(envPath), Does.Contain($"encrypted:v1:{oldId}:"));
 
         // 1. Round 1 (KEY=old, OTHER=new) sees that the new key is not needed yet.
         KeyChangeProcess.ProcessOutcome round1 = await KeyChangeProcess.RunStartReportAsync(
-            _app, _data, envName: "Production", extraEnv: KeyEnv(oldKey, newKey));
+            _app, Machine, envName: "Production", extraEnv: KeyEnv(oldKey, newKey));
         Assert.That(round1.ExitCode, Is.EqualTo(0), round1.StandardOutput + round1.StandardError);
         string[] round1Lines = Lines(round1.StandardOutput);
         Assert.That(round1Lines, Does.Contain("VALUE|A=one"));
@@ -214,14 +169,14 @@ public sealed class ChangeKeyContainerTests
         string readyFile = Path.Combine(_root, "round1.ready");
         string goFile = Path.Combine(_root, "round1.go");
         using Process heldRound1 = KeyChangeProcess.StartHoldSave(
-            _app, _data, readyFile, goFile, "FromRound1", "r1-val", extraEnv: KeyEnv(oldKey, newKey));
+            _app, Machine, readyFile, goFile, "FromRound1", "r1-val", extraEnv: KeyEnv(oldKey, newKey));
         try
         {
-            await WaitForReadyAsync(heldRound1, readyFile);
+            await WaitForAsync(heldRound1, readyFile);
 
             // 2. Round 2 first (KEY=new, OTHER=old) re-encrypts the file under newId.
             KeyChangeProcess.ProcessOutcome round2First = await KeyChangeProcess.RunStartReportAsync(
-                _app, _data, envName: "Production", extraEnv: KeyEnv(newKey, oldKey));
+                _app, Machine, envName: "Production", extraEnv: KeyEnv(newKey, oldKey));
             Assert.That(round2First.ExitCode, Is.EqualTo(0), round2First.StandardOutput + round2First.StandardError);
             string[] round2FirstLines = Lines(round2First.StandardOutput);
             Assert.That(round2FirstLines, Does.Contain("VALUE|A=one"));
@@ -239,12 +194,12 @@ public sealed class ChangeKeyContainerTests
         }
         finally
         {
-            KillIfRunning(heldRound1);
+            Stop(heldRound1);
         }
 
         // 4. Round 2 second (KEY=new, OTHER=old) reads the Round 1 save and re-encrypts under newId.
         KeyChangeProcess.ProcessOutcome round2Second = await KeyChangeProcess.RunStartReportAsync(
-            _app, _data, envName: "Production", extraEnv: KeyEnv(newKey, oldKey));
+            _app, Machine, envName: "Production", extraEnv: KeyEnv(newKey, oldKey));
         Assert.That(round2Second.ExitCode, Is.EqualTo(0), round2Second.StandardOutput + round2Second.StandardError);
         string[] round2SecondLines = Lines(round2Second.StandardOutput);
         Assert.That(round2SecondLines, Does.Contain("VALUE|A=one"));
@@ -256,7 +211,7 @@ public sealed class ChangeKeyContainerTests
 
         // 5. Round 2 third (KEY=new, OTHER=old) sees that the old key is no longer needed.
         KeyChangeProcess.ProcessOutcome round2Third = await KeyChangeProcess.RunStartReportAsync(
-            _app, _data, envName: "Production", extraEnv: KeyEnv(newKey, oldKey));
+            _app, Machine, envName: "Production", extraEnv: KeyEnv(newKey, oldKey));
         Assert.That(round2Third.ExitCode, Is.EqualTo(0), round2Third.StandardOutput + round2Third.StandardError);
         string[] round2ThirdLines = Lines(round2Third.StandardOutput);
         Assert.That(round2ThirdLines, Does.Contain("VALUE|A=one"));
@@ -265,7 +220,7 @@ public sealed class ChangeKeyContainerTests
 
         // 6. Round 3 (KEY=new, OTHER unset) starts cleanly with no OtherKeyNotNeeded notice.
         KeyChangeProcess.ProcessOutcome round3 = await KeyChangeProcess.RunStartReportAsync(
-            _app, _data, envName: "Production", extraEnv: KeyEnv(newKey, null));
+            _app, Machine, envName: "Production", extraEnv: KeyEnv(newKey, null));
         Assert.That(round3.ExitCode, Is.EqualTo(0), round3.StandardOutput + round3.StandardError);
         string[] round3Lines = Lines(round3.StandardOutput);
         Assert.That(round3Lines, Does.Contain("VALUE|A=one"));
@@ -286,12 +241,12 @@ public sealed class ChangeKeyContainerTests
         string envPath = Path.Combine(_app, ".env");
         await File.WriteAllTextAsync(envPath, "A=one\n");
         KeyChangeProcess.ProcessOutcome initial = await KeyChangeProcess.RunStartReportAsync(
-            _app, _data, envName: "Production", extraEnv: KeyEnv(oldKey, null));
+            _app, Machine, envName: "Production", extraEnv: KeyEnv(oldKey, null));
         Assert.That(initial.ExitCode, Is.EqualTo(0), initial.StandardOutput + initial.StandardError);
         Assert.That(await File.ReadAllTextAsync(envPath), Does.Contain($"encrypted:v1:{oldId}:"));
 
         KeyChangeProcess.ProcessOutcome rotated = await KeyChangeProcess.RunStartReportAsync(
-            _app, _data, envName: "Production", extraEnv: KeyEnv(newKey, oldKey));
+            _app, Machine, envName: "Production", extraEnv: KeyEnv(newKey, oldKey));
         Assert.That(rotated.ExitCode, Is.EqualTo(0), rotated.StandardOutput + rotated.StandardError);
         Assert.That(Lines(rotated.StandardOutput), Does.Contain("VALUE|A=one"));
         byte[] envAfter = await File.ReadAllBytesAsync(envPath);
@@ -300,7 +255,7 @@ public sealed class ChangeKeyContainerTests
         Assert.That(envAfterText, Does.Not.Contain($"encrypted:v1:{oldId}:"));
 
         KeyChangeProcess.ProcessOutcome oldInstance = await KeyChangeProcess.RunStartReportAsync(
-            _app, _data, envName: "Production", extraEnv: KeyEnv(oldKey, null));
+            _app, Machine, envName: "Production", extraEnv: KeyEnv(oldKey, null));
         Assert.That(oldInstance.ExitCode, Is.EqualTo(2), oldInstance.StandardOutput + oldInstance.StandardError);
         Assert.That(oldInstance.StandardOutput, Does.Contain("ERROR|InstallationKeyUnavailable|"));
         Assert.That(await File.ReadAllBytesAsync(envPath), Is.EqualTo(envAfter));
@@ -319,20 +274,20 @@ public sealed class ChangeKeyContainerTests
         string envPath = Path.Combine(_app, ".env");
         await File.WriteAllTextAsync(envPath, "A=one\n");
         KeyChangeProcess.ProcessOutcome initial = await KeyChangeProcess.RunStartReportAsync(
-            _app, _data, envName: "Production", extraEnv: KeyEnv(oldKey, null));
+            _app, Machine, envName: "Production", extraEnv: KeyEnv(oldKey, null));
         Assert.That(initial.ExitCode, Is.EqualTo(0), initial.StandardOutput + initial.StandardError);
         Assert.That(await File.ReadAllTextAsync(envPath), Does.Contain($"encrypted:v1:{oldId}:"));
 
         string readyFile = Path.Combine(_root, "old.ready");
         string goFile = Path.Combine(_root, "old.go");
         using Process oldProcess = KeyChangeProcess.StartHoldSave(
-            _app, _data, readyFile, goFile, "B", "must-fail", extraEnv: KeyEnv(oldKey, null));
+            _app, Machine, readyFile, goFile, "B", "must-fail", extraEnv: KeyEnv(oldKey, null));
         try
         {
-            await WaitForReadyAsync(oldProcess, readyFile);
+            await WaitForAsync(oldProcess, readyFile);
 
             KeyChangeProcess.ProcessOutcome rotated = await KeyChangeProcess.RunStartReportAsync(
-                _app, _data, envName: "Production", extraEnv: KeyEnv(newKey, oldKey));
+                _app, Machine, envName: "Production", extraEnv: KeyEnv(newKey, oldKey));
             Assert.That(rotated.ExitCode, Is.EqualTo(0), rotated.StandardOutput + rotated.StandardError);
             Assert.That(Lines(rotated.StandardOutput), Does.Contain("VALUE|A=one"));
             byte[] envAfter = await File.ReadAllBytesAsync(envPath);
@@ -348,7 +303,7 @@ public sealed class ChangeKeyContainerTests
         }
         finally
         {
-            KillIfRunning(oldProcess);
+            Stop(oldProcess);
         }
     }
 
@@ -357,25 +312,12 @@ public sealed class ChangeKeyContainerTests
         string? keyPath = null,
         IInstallationKeyStore? keyStore = null)
     {
-        var options = new SupprocomSecretsOptions
-        {
-            EnvironmentName = "Production",
-            OnNotice = _ => { }
-        };
-        options.File.Directory = directory ?? _app;
+        SupprocomSecretsOptions options = OptionsFor(directory ?? _app);
+        options.EnvironmentName = "Production";
         options.File.Protection = SecretFileProtection.InstallationBoundAesGcm;
         options.File.InstallationKeyPath = keyPath;
         options.File.InstallationKeyStore = keyStore;
         return options;
-    }
-
-    private static IConfigurationRoot BuildConfiguration(SupprocomSecretsOptions options) =>
-        new ConfigurationBuilder().AddSupprocomSecrets(options).Build();
-
-    private void Variable(string name, string? value)
-    {
-        _variables.TryAdd(name, Environment.GetEnvironmentVariable(name));
-        Environment.SetEnvironmentVariable(name, value);
     }
 
     private static Dictionary<string, string?> KeyEnv(string key, string? other) => new()
@@ -386,53 +328,6 @@ public sealed class ChangeKeyContainerTests
 
     private static string[] Lines(string text) =>
         text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-
-    private static async Task WaitForReadyAsync(Process process, string readyFile)
-    {
-        var waited = Stopwatch.StartNew();
-        while (!File.Exists(readyFile))
-        {
-            if (process.HasExited && !File.Exists(readyFile))
-            {
-                KeyChangeProcess.ProcessOutcome outcome = await KeyChangeProcess.WaitAsync(process);
-                Assert.Fail($"Held process exited before writing '{readyFile}' (exit {outcome.ExitCode}).\n{outcome.StandardOutput}\n{outcome.StandardError}");
-            }
-
-            if (waited.Elapsed > TimeSpan.FromSeconds(30))
-                Assert.Fail($"Timed out waiting for '{readyFile}'.");
-
-            await Task.Delay(10);
-        }
-    }
-
-    private static void KillIfRunning(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-                process.Kill(entireProcessTree: true);
-        }
-        catch (InvalidOperationException)
-        {
-            // The process exited between the check and the kill.
-        }
-    }
-
-    private static FileSystemAccessRule DenyOnWindows(DirectoryInfo folder, FileSystemRights right)
-    {
-        var rule = new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, right, InheritanceFlags.None, PropagationFlags.None, AccessControlType.Deny);
-        DirectorySecurity rules = folder.GetAccessControl();
-        rules.AddAccessRule(rule);
-        folder.SetAccessControl(rules);
-        return rule;
-    }
-
-    private static void RemoveRuleOnWindows(DirectoryInfo folder, FileSystemAccessRule rule)
-    {
-        DirectorySecurity rules = folder.GetAccessControl();
-        rules.RemoveAccessRule(rule);
-        folder.SetAccessControl(rules);
-    }
 
     private sealed class StaticKeyStore(byte[] key) : IInstallationKeyStore
     {
