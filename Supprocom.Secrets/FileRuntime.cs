@@ -596,11 +596,11 @@ internal sealed class SecretFileRuntime
         (byte[] originalBytes, FilePermissionSnapshot rights) =
             await FilePermissionSnapshot.ReadAsync(activePath, cancellationToken).ConfigureAwait(false);
         // What a cleared key encrypted is no secret, so it is treated like plain text and encrypted below.
-        if (_fileOptions.Protection == SecretFileProtection.InstallationBoundAesGcm &&
-            OpenWithClearedKey(originalBytes, activePath) is { } readable)
-        {
+        string? readable = _fileOptions.Protection == SecretFileProtection.InstallationBoundAesGcm
+            ? OpenWithClearedKey(originalBytes, activePath)
+            : null;
+        if (readable is not null)
             originalBytes = Encoding.UTF8.GetBytes(readable);
-        }
 
         string plaintext;
         try
@@ -622,6 +622,13 @@ internal sealed class SecretFileRuntime
             ValidateDocumentSemantics(parsed);
             await EnsureProtectedAsync(activePath, originalBytes, plaintext, rights, cancellationToken).ConfigureAwait(false);
             return new PhysicalFile(parsed, activePath, rights);
+        }
+        catch (Exception exception) when (readable is not null && (exception is IOException or UnauthorizedAccessException))
+        {
+            throw new SupprocomSecretsException(
+                "EnvFileNotEncrypted",
+                $"The values in '{activePath}' can't be encrypted again: {exception.Message} Make its folder writable for this account, and start the app again.",
+                exception);
         }
         catch (SupprocomSecretsException parseException)
         {
@@ -755,10 +762,11 @@ internal sealed class SecretFileRuntime
     }
 
     // Up to 0.1.7.1, the array of an app's own key store was cleared after use. A store that returned it again gave 32 zero
-    // bytes as the key, and everybody knows those. Null for content that another key encrypted.
+    // bytes as the key, and everybody knows those. Null for content that another key encrypted, and in an app without its
+    // own key store, which can't have such content.
     private string? OpenWithClearedKey(byte[] content, string path)
     {
-        if (!SecretFileProtectionCodec.IsEnvelope(content))
+        if (_fileOptions.InstallationKeyStore is null or FileInstallationKeyStore || !SecretFileProtectionCodec.IsEnvelope(content))
             return null;
         string text;
         try
