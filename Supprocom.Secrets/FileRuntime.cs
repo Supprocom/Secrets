@@ -1500,7 +1500,7 @@ internal sealed class SecretFileRuntime
         if (_fileOptions.InstallationKeyStore is not null)
         {
             // The callers clear their key after use, and the store may return the same array again.
-            return [.. await _fileOptions.InstallationKeyStore.GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false)];
+            return [.. await _fileOptions.InstallationKeyStore.GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false) ?? []];
         }
 
         string path = _fileOptions.InstallationKeyPath ?? Path.Combine(DirectoryPath, ".installation.key");
@@ -1518,7 +1518,7 @@ internal sealed class SecretFileRuntime
 
         if (_fileOptions.InstallationKeyStore is not null)
         {
-            return [.. await _fileOptions.InstallationKeyStore.ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false)];
+            return [.. await _fileOptions.InstallationKeyStore.ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false) ?? []];
         }
 
         return await new FileInstallationKeyStore(path).ReadExistingKeyAsync(cancellationToken)
