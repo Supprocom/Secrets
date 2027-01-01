@@ -103,7 +103,7 @@ internal static partial class SecretDocumentParser
                     throw EnvGrammar.Error("DuplicateLocalOptions", path, index, $"{OldBlockKey} is already set.");
 
                 (JsonElement block, int finalLine) = ReadLocalOptions(line[(equalsIndex + 1)..], lines, index, path);
-                result.OldBlock = FlattenJsonElement(block, path, OldBlockKey);
+                result.OldBlock = Flatten(block.EnumerateObject(), path, OldBlockKey);
                 result.OldBlockLines = (index, finalLine);
                 index = finalLine;
                 continue;
@@ -243,35 +243,6 @@ internal static partial class SecretDocumentParser
     }
 
     [GuardBoundary]
-    public static Dictionary<string, string> FlattenJsonObject(
-        string json,
-        string path,
-        string context)
-    {
-        using JsonDocument document = ParseJsonDocument(json, path, context);
-        if (document.RootElement.ValueKind != JsonValueKind.Object)
-            throw Error("InvalidJsonObject", $"{context} in '{path}' must be a JSON object.");
-
-        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        FlattenObject(document.RootElement, prefix: null, values, path, context);
-        return values;
-    }
-
-    [GuardBoundary]
-    public static Dictionary<string, string> FlattenJsonElement(
-        JsonElement element,
-        string path,
-        string context)
-    {
-        if (element.ValueKind != JsonValueKind.Object)
-            throw Error("InvalidJsonObject", $"{context} in '{path}' must be a JSON object.");
-
-        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        FlattenObject(element, prefix: null, values, path, context);
-        return values;
-    }
-
-    [GuardBoundary]
     public static bool TryParseJsonObject(
         string text,
         string path,
@@ -279,31 +250,54 @@ internal static partial class SecretDocumentParser
     {
         try
         {
-            using JsonDocument document = ParseJsonDocument(text, path, "Environment document");
-            if (document.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                element = default;
-                return false;
-            }
-
-            element = document.RootElement.Clone();
-            return true;
+            using JsonDocument document = JsonDocument.Parse(text, JsonOptions);
+            bool isObject = document.RootElement.ValueKind == JsonValueKind.Object;
+            element = isObject ? document.RootElement.Clone() : default;
+            return isObject;
         }
-        catch (SupprocomSecretsException)
+        catch (JsonException)
         {
             element = default;
             return false;
         }
     }
 
+    /// <summary>The members of a JSON object as settings under their configuration paths.</summary>
     [GuardBoundary]
-    public static JsonElement ParseJsonObjectElement(string json, string path, string context)
+    public static Dictionary<string, string> Flatten(IEnumerable<JsonProperty> properties, string path, string context)
     {
-        using JsonDocument document = ParseJsonDocument(json, path, context);
-        if (document.RootElement.ValueKind != JsonValueKind.Object)
-            throw Error("InvalidJsonObject", $"{context} in '{path}' must be a JSON object.");
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (JsonProperty property in properties)
+            Add(property.Name, property.Value);
+        return values;
 
-        return document.RootElement.Clone();
+        [GuardBoundary]
+        void Add(string key, JsonElement element)
+        {
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.Object when element.GetPropertyCount() != 0:
+                    foreach (JsonProperty property in element.EnumerateObject())
+                        Add(key.Length == 0 ? property.Name : $"{key}:{property.Name}", property.Value);
+                    return;
+                case JsonValueKind.Array when element.GetArrayLength() != 0:
+                    int index = 0;
+                    foreach (JsonElement item in element.EnumerateArray())
+                        Add($"{key}:{index++}", item);
+                    return;
+            }
+
+            // Null and an empty object or array give an empty value.
+            string value = element.ValueKind switch
+            {
+                JsonValueKind.String => element.GetString() ?? string.Empty,
+                JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => element.GetRawText(),
+                _ => string.Empty
+            };
+            string normalized = NormalizeConfigurationKey(key);
+            if (!values.TryAdd(normalized, value))
+                throw Error("FlatteningCollision", $"{context} in '{path}' contains duplicate configuration path '{normalized}'.");
+        }
     }
 
     [GuardBoundary]
@@ -330,7 +324,9 @@ internal static partial class SecretDocumentParser
         }
         catch (JsonException exception)
         {
-            throw JsonError("InvalidLocalOptions", path, startLine, exception);
+            long line = startLine + (exception.LineNumber ?? 0) + 1;
+            long column = (exception.BytePositionInLine ?? 0) + 1;
+            throw Error("InvalidLocalOptions", $"JSON in '{path}' is invalid at line {line}, column {column}.");
         }
 
         int consumed = checked((int)reader.BytesConsumed);
@@ -371,116 +367,9 @@ internal static partial class SecretDocumentParser
         }
     }
 
-    [GuardBoundary]
-    private static void FlattenObject(
-        JsonElement element,
-        string? prefix,
-        IDictionary<string, string> values,
-        string path,
-        string context)
-    {
-        if (!element.EnumerateObject().Any())
-        {
-            if (prefix is not null)
-                AddFlattened(values, prefix, string.Empty, path, context);
-            return;
-        }
-
-        foreach (JsonProperty property in element.EnumerateObject())
-            Flatten(Join(prefix, property.Name), property.Value, values, path, context);
-    }
-
-    [GuardBoundary]
-    private static void Flatten(
-        string prefix,
-        JsonElement element,
-        IDictionary<string, string> values,
-        string path,
-        string context)
-    {
-        switch (element.ValueKind)
-        {
-            case JsonValueKind.Object:
-                FlattenObject(element, prefix, values, path, context);
-                return;
-            case JsonValueKind.Array:
-            {
-                if (element.GetArrayLength() == 0)
-                {
-                    AddFlattened(values, prefix, string.Empty, path, context);
-                    return;
-                }
-
-                int index = 0;
-                foreach (JsonElement item in element.EnumerateArray())
-                    Flatten($"{prefix}:{index++}", item, values, path, context);
-
-                return;
-            }
-            case JsonValueKind.String:
-                AddFlattened(values, prefix, element.GetString() ?? string.Empty, path, context);
-                return;
-            case JsonValueKind.Number:
-            case JsonValueKind.True:
-            case JsonValueKind.False:
-                AddFlattened(values, prefix, element.GetRawText(), path, context);
-                return;
-            case JsonValueKind.Null:
-                AddFlattened(values, prefix, string.Empty, path, context);
-                return;
-            default:
-                throw Error("InvalidJsonValue", $"{context} in '{path}' contains an unsupported JSON value.");
-        }
-    }
-
-    private static void AddFlattened(
-        IDictionary<string, string> values,
-        string key,
-        string value,
-        string path,
-        string context)
-    {
-        string normalized = NormalizeConfigurationKey(key);
-        if (!values.TryAdd(normalized, value))
-        {
-            throw Error(
-                "FlatteningCollision",
-                $"{context} in '{path}' contains duplicate configuration path '{normalized}'.");
-        }
-    }
-
-    private static JsonDocument ParseJsonDocument(string text, string path, string context)
-    {
-        try
-        {
-            return JsonDocument.Parse(text, JsonOptions);
-        }
-        catch (JsonException exception)
-        {
-            throw JsonError("InvalidJson", path, 0, exception, context);
-        }
-    }
-
-    private static SupprocomSecretsException JsonError(
-        string code,
-        string path,
-        int startLine,
-        JsonException exception,
-        string context = "JSON")
-    {
-        long line = startLine + (exception.LineNumber ?? 0) + 1;
-        long column = (exception.BytePositionInLine ?? 0) + 1;
-        return Error(code, $"{context} in '{path}' is invalid at line {line}, column {column}.");
-    }
-
     /// <summary>The lines of a document, without its byte-order mark, whatever its line endings are.</summary>
-    internal static string[] SplitLines(string text) => NormalizeNewlines(text).TrimStart('\uFEFF').Split('\n');
-
-    private static string NormalizeNewlines(string text) =>
-        text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
-
-    private static string Join(string? prefix, string key) =>
-        string.IsNullOrEmpty(prefix) ? key : $"{prefix}:{key}";
+    internal static string[] SplitLines(string text) =>
+        text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').TrimStart('\uFEFF').Split('\n');
 
     internal static string NormalizeConfigurationKey(string key) =>
         key.Replace("__", ":", StringComparison.Ordinal);

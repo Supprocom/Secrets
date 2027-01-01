@@ -7,12 +7,11 @@ namespace Supprocom.Secrets;
 internal static class JsonWithCommentsImporter
 {
     [GuardBoundary]
-    public static string Import(string text, string path)
+    public static string Import(JsonElement root, string path)
     {
-        JsonElement root = SecretDocumentParser.ParseJsonObjectElement(text, path, "JsonWithCommentsOnce import");
         string? source = null;
         JsonElement? block = null;
-        var settings = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var settings = new Dictionary<string, JsonProperty>(StringComparer.Ordinal);
         foreach (JsonProperty property in root.EnumerateObject())
         {
             if (property.Name.Equals(SecretDocumentParser.SourceKey, StringComparison.OrdinalIgnoreCase))
@@ -31,17 +30,16 @@ internal static class JsonWithCommentsImporter
                     throw Error("InvalidLocalOptions", path, "needs an object as SUPPROCOM_LOCAL_OPTIONS.");
                 block = property.Value;
             }
-            else if (!settings.TryAdd(property.Name, property.Value))
+            else if (!settings.TryAdd(property.Name, property))
             {
                 throw Error("FlatteningCollision", path, $"contains duplicate configuration path '{property.Name}'.");
             }
         }
 
-        Dictionary<string, string> values = SecretDocumentParser.FlattenJsonObject(
-            JsonSerializer.Serialize(settings), path, "JSON import");
+        Dictionary<string, string> values = SecretDocumentParser.Flatten(settings.Values, path, "JSON import");
         if (block is { } old)
         {
-            foreach ((string key, string value) in SecretDocumentParser.FlattenJsonElement(old, path, SecretDocumentParser.OldBlockKey))
+            foreach ((string key, string value) in SecretDocumentParser.Flatten(old.EnumerateObject(), path, SecretDocumentParser.OldBlockKey))
                 values[key] = value;
         }
 
