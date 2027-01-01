@@ -1,5 +1,3 @@
-using System.Text.RegularExpressions;
-
 namespace Supprocom.Secrets;
 
 /// <summary>Changes single values and leaves every other character, comments and order included, as it is.</summary>
@@ -17,14 +15,15 @@ internal static class SecretDocumentEditor
     {
         if (!SecretDocumentParser.Parse(document, path).Spans.TryGetValue(name, out EnvValue span))
             return null;
-        string text = document.TrimStart('\uFEFF');
         // Each line with its own line end, numbered as the parser numbers them.
-        List<string> lines = [.. Regex.Split(text, "(?<=\n)|(?<=\r)(?!\n)")];
-        string behind = lines[span.LastLine][span.End..].TrimStart(' ', '\t');
+        List<(string Body, string Ending)> lines = SplitLinesWithEndings(document);
+        (string body, string ending) = lines[span.LastLine];
+        string behind = body[span.End..].TrimStart(' ', '\t');
         lines.RemoveRange(span.FirstLine, span.LastLine - span.FirstLine + 1);
         if (behind.StartsWith('#'))
-            lines.Insert(span.FirstLine, behind);
-        return document[..^text.Length] + string.Concat(lines);
+            lines.Insert(span.FirstLine, (behind, ending));
+        // Not Join: every byte-order mark stays.
+        return document[..^document.TrimStart('\uFEFF').Length] + string.Concat(lines.Select(line => line.Body + line.Ending));
     }
 
     /// <summary>Sets or removes several values in one pass. New names go to the end, in the order given.</summary>
