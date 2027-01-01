@@ -139,6 +139,14 @@ public sealed class OwnKeyStoreTests
         Assert.That((await Store(new SameArrayStore([.. _key])).LoadAsync())["Mail:Password"], Is.EqualTo(Secret));
     }
 
+    [Test]
+    public void AStoreWithoutAKeyIsNamedAsTheReason()
+    {
+        File.WriteAllText(Env, $"Mail__Password={Secret}\n");
+        var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => Store(new SameArrayStore(null!)).LoadAsync())!;
+        Assert.That(refused.Code, Is.EqualTo("InvalidInstallationKey"));
+    }
+
     private async Task AssertSavedWithTheKeyAsync(SameArrayStore store)
     {
         Assert.That(SecretFileProtectionCodec.Decrypt(File.ReadAllBytes(Env), _key, Env), Does.Contain(Secret));
