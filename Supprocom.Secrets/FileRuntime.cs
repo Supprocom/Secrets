@@ -352,15 +352,18 @@ internal sealed class SecretFileRuntime
                         $"Active file '{activePath}' is already plaintext.");
                 }
 
-                byte[] key = await GetExistingInstallationKeyAsync(cancellationToken).ConfigureAwait(false);
-                string plaintext;
-                try
+                string? plaintext = OpenWithClearedKey(envelope, activePath);
+                if (plaintext is null)
                 {
-                    plaintext = SecretFileProtectionCodec.Decrypt(envelope, key, activePath);
-                }
-                finally
-                {
-                    CryptographicOperations.ZeroMemory(key);
+                    byte[] key = await GetExistingInstallationKeyAsync(cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        plaintext = SecretFileProtectionCodec.Decrypt(envelope, key, activePath);
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(key);
+                    }
                 }
 
                 await WritePlaintextAtomicAsync(activePath, plaintext, rights, cancellationToken)
@@ -592,6 +595,13 @@ internal sealed class SecretFileRuntime
 
         (byte[] originalBytes, FilePermissionSnapshot rights) =
             await FilePermissionSnapshot.ReadAsync(activePath, cancellationToken).ConfigureAwait(false);
+        // What a cleared key encrypted is no secret, so it is treated like plain text and encrypted below.
+        if (_fileOptions.Protection == SecretFileProtection.InstallationBoundAesGcm &&
+            OpenWithClearedKey(originalBytes, activePath) is { } readable)
+        {
+            originalBytes = Encoding.UTF8.GetBytes(readable);
+        }
+
         string plaintext;
         try
         {
@@ -742,6 +752,28 @@ internal sealed class SecretFileRuntime
         {
             DeleteTemporaryFile(temporary);
         }
+    }
+
+    // Up to 0.1.7.1, the array of an app's own key store was cleared after use. A store that returned it again gave 32 zero
+    // bytes as the key, and everybody knows those. Null for content that another key encrypted.
+    private string? OpenWithClearedKey(byte[] content, string path)
+    {
+        if (!SecretFileProtectionCodec.IsEnvelope(content))
+            return null;
+        string text;
+        try
+        {
+            text = SecretFileProtectionCodec.Decrypt(content, new byte[32], path);
+        }
+        catch (SupprocomSecretsException)
+        {
+            return null;
+        }
+
+        SecretFile.Report(
+            $"Supprocom.Secrets: ANYBODY WITH A COPY OF THE SETTINGS IN '{DirectoryPath}' CAN READ THEM. An error in an earlier " +
+            "version of this package encrypted them with a key that isn't secret. Change the passwords in them, and delete old copies.");
+        return text;
     }
 
     private async Task<string> ReadPlaintextAsync(
@@ -1184,7 +1216,9 @@ internal sealed class SecretFileRuntime
     {
         bool isLink = new FileInfo(path).LinkTarget is not null;
         byte[] content = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
-        if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content))
+        if (OpenWithClearedKey(content, path) is { } readable)
+            content = Encoding.UTF8.GetBytes(readable);
+        else if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content))
             return;
 
         // What a link leads to may be any file of this account, so it is never changed.
@@ -1456,7 +1490,10 @@ internal sealed class SecretFileRuntime
     private async Task<byte[]> GetInstallationKeyAsync(CancellationToken cancellationToken)
     {
         if (_fileOptions.InstallationKeyStore is not null)
-            return await _fileOptions.InstallationKeyStore.GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false);
+        {
+            // The callers clear their key after use, and the store may return the same array again.
+            return [.. await _fileOptions.InstallationKeyStore.GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false)];
+        }
 
         string path = _fileOptions.InstallationKeyPath ?? Path.Combine(DirectoryPath, ".installation.key");
         if (!string.Equals(_cachedKeyPath, path, StringComparison.Ordinal))
@@ -1473,8 +1510,7 @@ internal sealed class SecretFileRuntime
 
         if (_fileOptions.InstallationKeyStore is not null)
         {
-            return await _fileOptions.InstallationKeyStore.ReadExistingKeyAsync(cancellationToken)
-                .ConfigureAwait(false);
+            return [.. await _fileOptions.InstallationKeyStore.ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false)];
         }
 
         return await new FileInstallationKeyStore(path).ReadExistingKeyAsync(cancellationToken)
