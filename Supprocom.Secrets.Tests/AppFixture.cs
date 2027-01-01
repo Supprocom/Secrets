@@ -207,9 +207,7 @@ public abstract class AppFixture
     private static void MakeWritable(string folder)
     {
         const UnixFileMode all = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-        UnixFileMode mode = File.GetUnixFileMode(folder);
-        if ((mode & all) != all)
-            File.SetUnixFileMode(folder, mode | all);
+        File.SetUnixFileMode(folder, File.GetUnixFileMode(folder) | all);
         foreach (string child in Directory.GetDirectories(folder))
         {
             if (new DirectoryInfo(child).LinkTarget is null)
