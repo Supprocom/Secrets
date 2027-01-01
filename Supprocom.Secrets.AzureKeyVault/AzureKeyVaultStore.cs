@@ -211,9 +211,9 @@ internal sealed partial class AzureKeyVaultStore(SecretClient client, int parall
     private static SecretStoreException Explain(RequestFailedException exception, string? secret, string what, bool change)
     {
         string answer = $"{exception.Status}{(exception.ErrorCode is { } code ? $" {code}" : "")}";
-        if (change && ConflictOf(exception) is "ObjectIsBeingDeleted" or "ObjectIsBeingRecovered")
+        if (change && ConflictOf(exception) is ("ObjectIsBeingDeleted" or "ObjectIsBeingRecovered") and { } conflict)
         {
-            string doing = ConflictOf(exception) == "ObjectIsBeingDeleted" ? "deleting" : "restoring";
+            string doing = conflict == "ObjectIsBeingDeleted" ? "deleting" : "restoring";
             return new(SecretStoreFailure.Rejected, $"Azure is still {doing} {what}. Try again in a moment.", exception);
         }
 
