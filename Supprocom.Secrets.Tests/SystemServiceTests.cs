@@ -58,32 +58,14 @@ public sealed class SystemServiceTests
             using Microsoft.Extensions.Configuration;
             using Supprocom.Secrets;
 
-            string? settingsDir = null;
-            string? outPath = null;
-            bool seed = false;
-            for (int i = 0; i < args.Length; i++)
-            {
-                if (args[i] == "--seed")
-                    seed = true;
-                else if (args[i] == "--out" && i + 1 < args.Length)
-                    outPath = args[++i];
-                else if (settingsDir is null)
-                    settingsDir = args[i];
-            }
-
-            settingsDir ??= Environment.GetEnvironmentVariable("SETTINGS_DIR");
-            if (string.IsNullOrWhiteSpace(settingsDir))
-            {
-                Console.Error.WriteLine("Missing settings directory.");
-                return 1;
-            }
-
-            if (seed)
+            string settingsDir = args[0];
+            string? outPath = args is [_, "--out", var path] ? path : null;
+            if (args.Contains("--seed"))
             {
                 Directory.CreateDirectory(settingsDir);
                 string envPath = Path.Combine(settingsDir, ".env");
                 if (!File.Exists(envPath))
-                    File.WriteAllText(envPath, "Mail__Host=mail.test\n", new UTF8Encoding(false));
+                    File.WriteAllText(envPath, "Mail__Host=mail.test\n");
             }
 
             var notices = new List<SupprocomSecretsNotice>();
@@ -112,10 +94,8 @@ public sealed class SystemServiceTests
             Console.Write(text);
             if (outPath is not null)
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
-                string temp = outPath + ".tmp";
-                File.WriteAllText(temp, text, new UTF8Encoding(false));
-                File.Move(temp, outPath, overwrite: true);
+                File.WriteAllText(outPath + ".tmp", text);
+                File.Move(outPath + ".tmp", outPath, overwrite: true);
             }
 
             return exitCode;
@@ -139,190 +119,109 @@ public sealed class SystemServiceTests
     [Test]
     public void AServiceWithItsOwnAccount()
     {
-        RequireSystemdAndSudo();
-        string publishDir = ProbeApp.Value.PublishDirectory;
-        string dotnet = ResolveDotnet();
-        string name = NewName();
-        string app = $"/opt/{name}";
-        string home = $"/var/lib/{name}";
-        try
-        {
-            CopyAppToLinux(publishDir, app, worldReadable: false);
-            RunArgs("sudo", ["-n", "useradd", "--system", "--home-dir", home, "--create-home", "--shell", "/usr/sbin/nologin", name], expectedExitCode: 0);
-            WritePlainEnvLinux(app);
-            RunArgs("sudo", ["-n", "chown", "-R", $"{name}:{name}", app, home], expectedExitCode: 0);
+        using var service = new LinuxService();
+        service.CreateAccount(service.State);
 
-            string[] properties = [$"User={name}", $"WorkingDirectory={app}", $"Environment=HOME={home}"];
-            string[] command = [dotnet, $"{app}/ServiceProbe.dll", app];
+        TestProcess.ProcessResult first = service.Start(expectedExitCode: 0);
+        Assert.That(first.StandardOutput, Does.Contain("VALUE=mail.test"), first.CombinedOutput);
 
-            TestProcess.ProcessResult first = RunSystemd(properties, command, expectedExitCode: 0);
-            Assert.That(first.StandardOutput, Does.Contain("VALUE=mail.test"), first.CombinedOutput);
+        string keysDir = $"{service.Home}/.local/share/Supprocom.Secrets/keys";
+        HashSet<string> keys = LinuxService.Keys(keysDir);
+        Assert.That(keys, Has.Count.EqualTo(1), $"Expected one key in '{keysDir}'.");
+        string keyFile = keys.Single();
+        string modeText = Sudo("stat", "-c", "%a", keyFile).StandardOutput.Trim();
+        Assert.That(
+            (UnixFileMode)Convert.ToInt32(modeText, 8),
+            Is.EqualTo(UnixFileMode.UserRead | UnixFileMode.UserWrite),
+            keyFile);
 
-            string keysDir = $"{home}/.local/share/Supprocom.Secrets/keys";
-            HashSet<string> keys = ListKeysLinux(keysDir);
-            Assert.That(keys, Has.Count.EqualTo(1), $"Expected one key in '{keysDir}'.");
-            string keyFile = keys.Single();
-            string modeText = RunArgs("sudo", ["-n", "stat", "-c", "%a", keyFile], expectedExitCode: 0).StandardOutput.Trim();
-            Assert.That(
-                (UnixFileMode)Convert.ToInt32(modeText, 8),
-                Is.EqualTo(UnixFileMode.UserRead | UnixFileMode.UserWrite),
-                keyFile);
-
-            TestProcess.ProcessResult second = RunSystemd(properties, command, expectedExitCode: 0);
-            Assert.That(second.StandardOutput, Does.Contain("VALUE=mail.test"), second.CombinedOutput);
-            Assert.That(second.StandardOutput, Does.Not.Contain("NOTICE=KeyCreated"), second.CombinedOutput);
-        }
-        finally
-        {
-            TryRunArgs("sudo", ["-n", "userdel", "-r", name]);
-            TryRunArgs("sudo", ["-n", "rm", "-rf", app, home]);
-        }
+        TestProcess.ProcessResult second = service.Start(expectedExitCode: 0);
+        Assert.That(second.StandardOutput, Does.Contain("VALUE=mail.test"), second.CombinedOutput);
+        Assert.That(second.StandardOutput, Does.Not.Contain("NOTICE=KeyCreated"), second.CombinedOutput);
     }
 
     [Test]
     public void AServiceWithoutALastingAccount()
     {
-        RequireSystemdAndSudo();
-        string publishDir = ProbeApp.Value.PublishDirectory;
-        string dotnet = ResolveDotnet();
-        string name = NewName();
-        string app = $"/opt/{name}";
-        string stateDir = $"/var/lib/{name}";
-        string privateStateDir = $"/var/lib/private/{name}";
-        try
-        {
-            CopyAppToLinux(publishDir, app, worldReadable: true);
+        using var service = new LinuxService();
+        service.Install(worldReadable: true);
 
-            string[] properties = ["DynamicUser=yes", $"StateDirectory={name}", $"WorkingDirectory={app}"];
-            string[] command =
-            [
-                "/bin/sh",
-                "-c",
-                "mkdir -p \"$STATE_DIRECTORY/settings\" && exec \"$1\" \"$2/ServiceProbe.dll\" \"$STATE_DIRECTORY/settings\" --seed",
-                "_",
-                dotnet,
-                app
-            ];
+        string[] properties = ["DynamicUser=yes", $"StateDirectory={service.Name}", $"WorkingDirectory={service.App}"];
+        string[] command =
+        [
+            "/bin/sh",
+            "-c",
+            "mkdir -p \"$STATE_DIRECTORY/settings\" && exec \"$1\" \"$2/ServiceProbe.dll\" \"$STATE_DIRECTORY/settings\" --seed",
+            "_",
+            service.Dotnet,
+            service.App
+        ];
 
-            TestProcess.ProcessResult first = RunSystemd(properties, command, expectedExitCode: 0);
-            Assert.That(first.StandardOutput, Does.Contain("VALUE=mail.test"), first.CombinedOutput);
+        TestProcess.ProcessResult first = RunSystemd(properties, command, expectedExitCode: 0);
+        Assert.That(first.StandardOutput, Does.Contain("VALUE=mail.test"), first.CombinedOutput);
 
-            TestProcess.ProcessResult second = RunSystemd(properties, command, expectedExitCode: 0);
-            Assert.That(second.StandardOutput, Does.Contain("VALUE=mail.test"), second.CombinedOutput);
+        TestProcess.ProcessResult second = RunSystemd(properties, command, expectedExitCode: 0);
+        Assert.That(second.StandardOutput, Does.Contain("VALUE=mail.test"), second.CombinedOutput);
 
-            string keysDir = $"{stateDir}/Supprocom.Secrets/keys";
-            HashSet<string> keys = ListKeysLinux(keysDir);
-            Assert.That(keys, Has.Count.EqualTo(1), $"Expected one key in '{keysDir}'.");
-        }
-        finally
-        {
-            TryRunArgs("sudo", ["-n", "rm", "-rf", app, stateDir, privateStateDir]);
-        }
+        string keysDir = $"{service.State}/Supprocom.Secrets/keys";
+        Assert.That(LinuxService.Keys(keysDir), Has.Count.EqualTo(1), $"Expected one key in '{keysDir}'.");
     }
 
     [Test]
     public void AHomeInsideTheAppsFolder()
     {
-        RequireSystemdAndSudo();
-        string publishDir = ProbeApp.Value.PublishDirectory;
-        string dotnet = ResolveDotnet();
-        string name = NewName();
-        string app = $"/opt/{name}";
-        string stateDir = $"/var/lib/{name}";
-        string privateStateDir = $"/var/lib/private/{name}";
-        try
-        {
-            CopyAppToLinux(publishDir, app, worldReadable: false);
-            RunArgs("sudo", ["-n", "useradd", "--system", "--home-dir", app, "--no-create-home", "--shell", "/usr/sbin/nologin", name], expectedExitCode: 0);
-            WritePlainEnvLinux(app);
-            RunArgs("sudo", ["-n", "chown", "-R", $"{name}:{name}", app], expectedExitCode: 0);
+        using var service = new LinuxService();
+        service.CreateAccount(service.App);
 
-            string[] command = [dotnet, $"{app}/ServiceProbe.dll", app];
-            string[] withoutState = [$"User={name}", $"WorkingDirectory={app}", $"Environment=HOME={app}"];
+        TestProcess.ProcessResult first = service.Start(expectedExitCode: null);
+        Assert.That(first.ExitCode, Is.EqualTo(2), first.CombinedOutput);
+        Assert.That(first.StandardOutput, Does.Contain("ERROR=KeyLocationInAppFolder|"), first.CombinedOutput);
 
-            TestProcess.ProcessResult first = RunSystemd(withoutState, command);
-            Assert.That(first.ExitCode, Is.EqualTo(2), first.CombinedOutput);
-            Assert.That(first.StandardOutput, Does.Contain("ERROR=KeyLocationInAppFolder|"), first.CombinedOutput);
+        string envAfterFailure = Sudo("cat", $"{service.App}/.env").StandardOutput;
+        Assert.That(envAfterFailure, Is.EqualTo(PlainEnv));
 
-            string envAfterFailure = RunArgs("sudo", ["-n", "cat", $"{app}/.env"], expectedExitCode: 0).StandardOutput;
-            Assert.That(envAfterFailure, Is.EqualTo(PlainEnv));
-
-            string[] withState = [$"User={name}", $"WorkingDirectory={app}", $"Environment=HOME={app}", $"StateDirectory={name}"];
-            TestProcess.ProcessResult second = RunSystemd(withState, command, expectedExitCode: 0);
-            Assert.That(second.StandardOutput, Does.Contain("VALUE=mail.test"), second.CombinedOutput);
-        }
-        finally
-        {
-            TryRunArgs("sudo", ["-n", "userdel", name]);
-            TryRunArgs("sudo", ["-n", "rm", "-rf", app, stateDir, privateStateDir]);
-        }
+        TestProcess.ProcessResult second = service.Start(0, $"StateDirectory={service.Name}");
+        Assert.That(second.StandardOutput, Does.Contain("VALUE=mail.test"), second.CombinedOutput);
     }
 
     [Test]
     public void AnAdministratorWasFirst()
     {
-        RequireSystemdAndSudo();
-        string publishDir = ProbeApp.Value.PublishDirectory;
-        string dotnet = ResolveDotnet();
-        string name = NewName();
-        string app = $"/opt/{name}";
-        string home = $"/var/lib/{name}";
-        string? createdRootKey = null;
-        try
-        {
-            CopyAppToLinux(publishDir, app, worldReadable: false);
-            RunArgs("sudo", ["-n", "useradd", "--system", "--home-dir", home, "--create-home", "--shell", "/usr/sbin/nologin", name], expectedExitCode: 0);
-            WritePlainEnvLinux(app);
-            RunArgs("sudo", ["-n", "chown", "-R", $"{name}:{name}", app, home], expectedExitCode: 0);
+        using var service = new LinuxService();
+        service.CreateAccount(service.State);
 
-            string rootKeysDir = RunArgs(
-                "sudo",
-                ["-n", "-H", "/bin/sh", "-c", "printf '%s' \"${XDG_DATA_HOME:-$HOME/.local/share}/Supprocom.Secrets/keys\""],
-                expectedExitCode: 0).StandardOutput.Trim();
-            HashSet<string> existingRootKeys = ListKeysLinux(rootKeysDir);
+        string rootKeysDir = Sudo("-H", "/bin/sh", "-c", "printf '%s' \"${XDG_DATA_HOME:-$HOME/.local/share}/Supprocom.Secrets/keys\"")
+            .StandardOutput.Trim();
+        HashSet<string> existingRootKeys = LinuxService.Keys(rootKeysDir);
 
-            TestProcess.ProcessResult asRoot = RunArgs(
-                "sudo",
-                ["-n", "-H", dotnet, $"{app}/ServiceProbe.dll", app],
-                expectedExitCode: 0);
-            Assert.That(asRoot.StandardOutput, Does.Contain("VALUE=mail.test"), asRoot.CombinedOutput);
-            RunArgs("sudo", ["-n", "chown", $"{name}:{name}", $"{app}/.env"], expectedExitCode: 0);
+        TestProcess.ProcessResult asRoot = Sudo("-H", service.Dotnet, $"{service.App}/ServiceProbe.dll", service.App);
+        Assert.That(asRoot.StandardOutput, Does.Contain("VALUE=mail.test"), asRoot.CombinedOutput);
+        Sudo("chown", $"{service.Name}:{service.Name}", $"{service.App}/.env");
 
-            string envText = RunArgs("sudo", ["-n", "cat", $"{app}/.env"], expectedExitCode: 0).StandardOutput;
-            Match match = Regex.Match(envText, @"encrypted:v1:([0-9a-f]{8}):");
-            Assert.That(match.Success, Is.True, $"Expected encrypted value in .env, got:{Environment.NewLine}{envText}");
-            string keyId = match.Groups[1].Value;
-            string rootKeyPath = $"{rootKeysDir}/{keyId}.key";
-            if (!existingRootKeys.Contains(rootKeyPath))
-                createdRootKey = rootKeyPath;
+        string envText = Sudo("cat", $"{service.App}/.env").StandardOutput;
+        Match match = Regex.Match(envText, @"encrypted:v1:([0-9a-f]{8}):");
+        Assert.That(match.Success, Is.True, $"Expected encrypted value in .env, got:{Environment.NewLine}{envText}");
+        string keyId = match.Groups[1].Value;
+        string rootKeyPath = $"{rootKeysDir}/{keyId}.key";
+        if (!existingRootKeys.Contains(rootKeyPath))
+            service.CreatedRootKey = rootKeyPath;
 
-            string[] properties = [$"User={name}", $"WorkingDirectory={app}", $"Environment=HOME={home}"];
-            string[] command = [dotnet, $"{app}/ServiceProbe.dll", app];
+        string userKeysDir = $"{service.Home}/.local/share/Supprocom.Secrets/keys";
+        TestProcess.ProcessResult denied = service.Start(expectedExitCode: null);
+        Assert.That(denied.ExitCode, Is.EqualTo(2), denied.CombinedOutput);
+        Assert.That(denied.StandardOutput, Does.Contain("ERROR=InstallationKeyUnavailable|"), denied.CombinedOutput);
+        Assert.That(denied.StandardOutput, Does.Contain($"{keyId}.key"), denied.CombinedOutput);
+        Assert.That(denied.StandardOutput, Does.Contain(userKeysDir), denied.CombinedOutput);
 
-            string userKeysDir = $"{home}/.local/share/Supprocom.Secrets/keys";
-            TestProcess.ProcessResult denied = RunSystemd(properties, command);
-            Assert.That(denied.ExitCode, Is.EqualTo(2), denied.CombinedOutput);
-            Assert.That(denied.StandardOutput, Does.Contain("ERROR=InstallationKeyUnavailable|"), denied.CombinedOutput);
-            Assert.That(denied.StandardOutput, Does.Contain($"{keyId}.key"), denied.CombinedOutput);
-            Assert.That(denied.StandardOutput, Does.Contain(userKeysDir), denied.CombinedOutput);
+        string userKeyPath = $"{userKeysDir}/{keyId}.key";
+        Sudo("mkdir", "-p", userKeysDir);
+        Sudo("cp", rootKeyPath, userKeyPath);
+        Sudo("chown", "-R", $"{service.Name}:{service.Name}", $"{service.Home}/.local");
+        Sudo("chmod", "700", userKeysDir);
+        Sudo("chmod", "600", userKeyPath);
 
-            string userKeyPath = $"{userKeysDir}/{keyId}.key";
-            RunArgs("sudo", ["-n", "mkdir", "-p", userKeysDir], expectedExitCode: 0);
-            RunArgs("sudo", ["-n", "cp", rootKeyPath, userKeyPath], expectedExitCode: 0);
-            RunArgs("sudo", ["-n", "chown", "-R", $"{name}:{name}", $"{home}/.local"], expectedExitCode: 0);
-            RunArgs("sudo", ["-n", "chmod", "700", userKeysDir], expectedExitCode: 0);
-            RunArgs("sudo", ["-n", "chmod", "600", userKeyPath], expectedExitCode: 0);
-
-            TestProcess.ProcessResult recovered = RunSystemd(properties, command, expectedExitCode: 0);
-            Assert.That(recovered.StandardOutput, Does.Contain("VALUE=mail.test"), recovered.CombinedOutput);
-        }
-        finally
-        {
-            if (createdRootKey is not null)
-                TryRunArgs("sudo", ["-n", "rm", "-f", createdRootKey]);
-            TryRunArgs("sudo", ["-n", "userdel", "-r", name]);
-            TryRunArgs("sudo", ["-n", "rm", "-rf", app, home]);
-        }
+        TestProcess.ProcessResult recovered = service.Start(expectedExitCode: 0);
+        Assert.That(recovered.StandardOutput, Does.Contain("VALUE=mail.test"), recovered.CombinedOutput);
     }
 
     [Test]
@@ -371,10 +270,7 @@ public sealed class SystemServiceTests
 
             string taskCommand = $"\"{dotnet}\" \"{Path.Combine(app, "ServiceProbe.dll")}\" \"{app}\" --out \"{resultFile}\"";
             taskCreated = true;
-            RunArgs(
-                "schtasks",
-                ["/Create", "/TN", name, "/TR", taskCommand, "/SC", "ONCE", "/ST", "00:00", "/RU", @"NT AUTHORITY\LocalService", "/F"],
-                expectedExitCode: 0);
+            Run("schtasks", "/Create", "/TN", name, "/TR", taskCommand, "/SC", "ONCE", "/ST", "00:00", "/RU", @"NT AUTHORITY\LocalService", "/F");
 
             string first = RunScheduledTask(name, resultFile);
             Assert.That(first, Does.Contain("VALUE=mail.test"), first);
@@ -389,7 +285,7 @@ public sealed class SystemServiceTests
             Assert.That(createdKeys, Has.Length.EqualTo(1), localServiceKeysDir);
 
             userCreated = true;
-            RunArgs("net", ["user", ordinaryUser, password, "/add"], expectedExitCode: 0);
+            Run("net", "user", ordinaryUser, password, "/add");
             Assert.That(LogonUser(ordinaryUser, ".", password, 3, 0, out SafeAccessTokenHandle token), Is.True, new Win32Exception().Message);
             using (token)
             {
@@ -404,9 +300,9 @@ public sealed class SystemServiceTests
         finally
         {
             if (taskCreated)
-                TryRunArgs("schtasks", ["/Delete", "/TN", name, "/F"]);
+                TryRun("schtasks", "/Delete", "/TN", name, "/F");
             if (userCreated)
-                TryRunArgs("net", ["user", ordinaryUser, "/delete"]);
+                TryRun("net", "user", ordinaryUser, "/delete");
             TryDeleteDirectory(app);
             if (Directory.Exists(localServiceKeysDir))
             {
@@ -429,35 +325,7 @@ public sealed class SystemServiceTests
     {
         try
         {
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = "sudo",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            startInfo.ArgumentList.Add("-n");
-            startInfo.ArgumentList.Add("true");
-            using var process = new Process { StartInfo = startInfo };
-            if (!process.Start())
-                return false;
-            _ = process.StandardOutput.ReadToEndAsync();
-            _ = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(TimeSpan.FromSeconds(5)))
-            {
-                try
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch (InvalidOperationException)
-                {
-                }
-
-                return false;
-            }
-
-            return process.ExitCode == 0;
+            return TestProcess.Run("sudo", ["-n", "true"], Path.GetTempPath(), limit: TimeSpan.FromSeconds(5)).ExitCode == 0;
         }
         catch (Exception)
         {
@@ -487,50 +355,22 @@ public sealed class SystemServiceTests
         return name;
     }
 
-    private static void CopyAppToLinux(string publishDir, string app, bool worldReadable)
+    private static TestProcess.ProcessResult Run(string fileName, params string[] arguments) =>
+        TestProcess.Run(fileName, arguments, Path.GetTempPath(), expectedExitCode: 0, limit: TimeSpan.FromMinutes(1));
+
+    private static TestProcess.ProcessResult Sudo(params string[] arguments) => Run("sudo", ["-n", .. arguments]);
+
+    private static TestProcess.ProcessResult RunSystemd(string[] properties, string[] command, int? expectedExitCode)
     {
-        RunArgs("sudo", ["-n", "mkdir", "-p", app], expectedExitCode: 0);
-        RunArgs("sudo", ["-n", "cp", "-r", $"{publishDir}/.", app], expectedExitCode: 0);
-        if (worldReadable)
-            RunArgs("sudo", ["-n", "chmod", "-R", "a+rX", app], expectedExitCode: 0);
-    }
-
-    private static void WritePlainEnvLinux(string app) =>
-        RunArgs("sudo", ["-n", "/bin/sh", "-c", "printf 'Mail__Host=mail.test\\n' > \"$1/.env\"", "_", app], expectedExitCode: 0);
-
-    private static TestProcess.ProcessResult RunSystemd(
-        string[] properties,
-        string[] command,
-        int? expectedExitCode = null)
-    {
-        List<string> args = ["-n", "systemd-run", "--wait", "--pipe", "--collect"];
-        foreach (string property in properties)
-        {
-            args.Add("-p");
-            args.Add(property);
-        }
-
-        args.AddRange(command);
-        return RunArgs("sudo", args, expectedExitCode: expectedExitCode);
-    }
-
-    private static HashSet<string> ListKeysLinux(string directory)
-    {
-        TestProcess.ProcessResult result = RunArgs(
-            "sudo",
-            ["-n", "find", "-L", directory, "-maxdepth", "1", "-name", "*.key"]);
-        if (result.ExitCode != 0)
-            return [];
-        return result.StandardOutput
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .ToHashSet(StringComparer.Ordinal);
+        string[] arguments = ["-n", "systemd-run", "--wait", "--pipe", "--collect", .. properties.SelectMany(p => new[] { "-p", p }), .. command];
+        return TestProcess.Run("sudo", arguments, Path.GetTempPath(), expectedExitCode, limit: TimeSpan.FromMinutes(1));
     }
 
     private static string RunScheduledTask(string name, string resultFile)
     {
         if (File.Exists(resultFile))
             File.Delete(resultFile);
-        RunArgs("schtasks", ["/Run", "/TN", name], expectedExitCode: 0);
+        Run("schtasks", "/Run", "/TN", name);
         var elapsed = Stopwatch.StartNew();
         TimeSpan timeout = TimeSpan.FromMinutes(1);
         while (elapsed.Elapsed < timeout)
@@ -540,74 +380,26 @@ public sealed class SystemServiceTests
             Thread.Sleep(250);
         }
 
-        TestProcess.ProcessResult query = RunArgs("schtasks", ["/Query", "/TN", name, "/V", "/FO", "LIST"]);
+        TestProcess.ProcessResult query = TestProcess.Run("schtasks", ["/Query", "/TN", name, "/V", "/FO", "LIST"], Path.GetTempPath());
         Assert.Fail($"Scheduled task '{name}' did not write '{resultFile}' within {timeout.TotalSeconds:0} seconds.{Environment.NewLine}{query.CombinedOutput}");
         return string.Empty;
     }
 
     private static void CopyDirectory(string sourceDir, string destinationDir)
     {
-        Directory.CreateDirectory(destinationDir);
-        foreach (string file in Directory.GetFiles(sourceDir))
-            File.Copy(file, Path.Combine(destinationDir, Path.GetFileName(file)), overwrite: true);
-        foreach (string directory in Directory.GetDirectories(sourceDir))
-            CopyDirectory(directory, Path.Combine(destinationDir, Path.GetFileName(directory)));
+        foreach (string file in Directory.GetFiles(sourceDir, "*", SearchOption.AllDirectories))
+        {
+            string copy = Path.Combine(destinationDir, Path.GetRelativePath(sourceDir, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
+            File.Copy(file, copy, overwrite: true);
+        }
     }
 
-    private static TestProcess.ProcessResult RunArgs(
-        string fileName,
-        IReadOnlyList<string> arguments,
-        string? workingDirectory = null,
-        int? expectedExitCode = null,
-        TimeSpan? limit = null)
-    {
-        TimeSpan allowed = limit ?? TimeSpan.FromMinutes(1);
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = fileName,
-            WorkingDirectory = workingDirectory ?? Path.GetTempPath(),
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        foreach (string argument in arguments)
-            startInfo.ArgumentList.Add(argument);
-
-        using var process = new Process { StartInfo = startInfo };
-        Assert.That(process.Start(), Is.True, $"Unable to start {fileName}.");
-        Task<string> output = process.StandardOutput.ReadToEndAsync();
-        Task<string> error = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit(allowed))
-        {
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException)
-            {
-            }
-
-            Assert.Fail($"Process '{fileName} {string.Join(' ', arguments)}' didn't finish within {allowed.TotalSeconds:0.###} seconds.");
-        }
-
-        if (!Task.WaitAll([output, error], allowed))
-        {
-            throw new TimeoutException(
-                $"'{fileName} {string.Join(' ', arguments)}' ended, but its output is still open after {allowed.TotalSeconds:0.###} seconds.");
-        }
-
-        var result = new TestProcess.ProcessResult(process.ExitCode, output.Result, error.Result);
-        if (expectedExitCode.HasValue)
-            Assert.That(result.ExitCode, Is.EqualTo(expectedExitCode.Value), result.CombinedOutput);
-        return result;
-    }
-
-    private static void TryRunArgs(string fileName, IReadOnlyList<string> arguments)
+    private static void TryRun(string fileName, params string[] arguments)
     {
         try
         {
-            RunArgs(fileName, arguments, limit: TimeSpan.FromSeconds(15));
+            TestProcess.Run(fileName, arguments, Path.GetTempPath(), limit: TimeSpan.FromSeconds(15));
         }
         catch (Exception)
         {
@@ -634,8 +426,8 @@ public sealed class SystemServiceTests
         }
         catch (UnauthorizedAccessException)
         {
-            TryRunArgs("takeown", ["/F", path, "/A"]);
-            TryRunArgs("icacls", [path, "/grant", "*S-1-5-32-544:F"]);
+            TryRun("takeown", "/F", path, "/A");
+            TryRun("icacls", path, "/grant", "*S-1-5-32-544:F");
             try
             {
                 File.Delete(path);
@@ -646,6 +438,84 @@ public sealed class SystemServiceTests
         }
         catch (Exception)
         {
+        }
+    }
+
+    /// <summary>
+    /// A published app and perhaps an account for one test on this machine. Disposing removes all that the test made.
+    /// </summary>
+    private sealed class LinuxService : IDisposable
+    {
+        private readonly string _published;
+        private string[]? _removeAccount;
+
+        public LinuxService()
+        {
+            RequireSystemdAndSudo();
+            _published = ProbeApp.Value.PublishDirectory;
+            Dotnet = ResolveDotnet();
+            Name = NewName();
+            Home = State;
+        }
+
+        public string Dotnet { get; }
+
+        public string Name { get; }
+
+        public string App => $"/opt/{Name}";
+
+        public string State => $"/var/lib/{Name}";
+
+        public string Home { get; private set; }
+
+        public string? CreatedRootKey { get; set; }
+
+        public void Install(bool worldReadable)
+        {
+            Sudo("mkdir", "-p", App);
+            Sudo("cp", "-r", $"{_published}/.", App);
+            if (worldReadable)
+                Sudo("chmod", "-R", "a+rX", App);
+        }
+
+        /// <summary>Installs the app with a plain .env for a new account, whose home may be the app's folder.</summary>
+        public void CreateAccount(string home)
+        {
+            Install(worldReadable: false);
+            Home = home;
+            bool inApp = home == App;
+            // Set before the account is made, so that a useradd that failed halfway is cleaned up too.
+            _removeAccount = inApp ? ["userdel", Name] : ["userdel", "-r", Name];
+            Sudo("useradd", "--system", "--home-dir", home, inApp ? "--no-create-home" : "--create-home", "--shell", "/usr/sbin/nologin", Name);
+            Sudo("/bin/sh", "-c", "printf 'Mail__Host=mail.test\\n' > \"$1/.env\"", "_", App);
+            Sudo(["chown", "-R", $"{Name}:{Name}", .. inApp ? [App] : new[] { App, home }]);
+        }
+
+        /// <summary>Starts the app under the account, with these properties as well.</summary>
+        public TestProcess.ProcessResult Start(int? expectedExitCode, params string[] properties) =>
+            RunSystemd(
+                [$"User={Name}", $"WorkingDirectory={App}", $"Environment=HOME={Home}", .. properties],
+                [Dotnet, $"{App}/ServiceProbe.dll", App],
+                expectedExitCode);
+
+        public static HashSet<string> Keys(string folder)
+        {
+            TestProcess.ProcessResult result = TestProcess.Run(
+                "sudo", ["-n", "find", "-L", folder, "-maxdepth", "1", "-name", "*.key"], Path.GetTempPath(), limit: TimeSpan.FromMinutes(1));
+            if (result.ExitCode != 0)
+                return [];
+            return result.StandardOutput
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToHashSet(StringComparer.Ordinal);
+        }
+
+        public void Dispose()
+        {
+            if (CreatedRootKey is not null)
+                TryRun("sudo", "-n", "rm", "-f", CreatedRootKey);
+            if (_removeAccount is not null)
+                TryRun("sudo", ["-n", .. _removeAccount]);
+            TryRun("sudo", "-n", "rm", "-rf", App, State, $"/var/lib/private/{Name}");
         }
     }
 
