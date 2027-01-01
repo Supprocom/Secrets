@@ -112,9 +112,9 @@ public sealed class OwnKeyStoreTests
 
     private void AssertSavedWithTheKey(SameArrayStore store)
     {
-        Assert.That(store.Key, Is.EqualTo(_key), "the store's own array");
         string text = Encoding.UTF8.GetString(File.ReadAllBytes(Env));
         Assert.That(text, Does.Contain($"encrypted:v1:{EnvValueCipher.KeyId(_key)}:").And.Not.Contain(EnvValueCipher.KeyId(ClearedKey)));
+        Assert.That(store.Key, Is.EqualTo(_key), "the store's own array");
         // A restart: the store reads its key again.
         Assert.That(Start(new SameArrayStore([.. _key]))["Mail:Password"], Is.EqualTo(Secret));
     }
