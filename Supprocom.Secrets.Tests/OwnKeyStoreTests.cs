@@ -58,6 +58,15 @@ public sealed class OwnKeyStoreTests
     }
 
     [Test]
+    public void AStoreWithoutAKeyLeavesItToThePackage()
+    {
+        File.WriteAllText(Env, $"Mail__Password={Secret}\n");
+        for (int start = 1; start <= 2; start++)
+            Assert.That(new ConfigurationBuilder().AddSupprocomSecrets(Options(new EmptyStore())).Build()["Mail:Password"], Is.EqualTo(Secret));
+        Assert.That(File.ReadAllText(Env), Does.Contain("encrypted:v1:").And.Not.Contain(Secret));
+    }
+
+    [Test]
     public void ALineTypedIntoAnEncryptedFileIsEncryptedWithTheStoresKey()
     {
         File.WriteAllText(Env, "Mail__Host=mail.test\n");
@@ -186,6 +195,13 @@ public sealed class OwnKeyStoreTests
     }
 
     private IConfiguration Start(SameArrayStore store) => new ConfigurationBuilder().AddSupprocomSecrets(Options(store)).Build();
+
+    private sealed class EmptyStore : IInstallationKeyStore
+    {
+        public Task<byte[]> GetOrCreateKeyAsync(CancellationToken cancellationToken = default) => Task.FromResult<byte[]>(null!);
+
+        public Task<byte[]> ReadExistingKeyAsync(CancellationToken cancellationToken = default) => Task.FromResult<byte[]>(null!);
+    }
 
     private sealed class SameArrayStore(byte[] key) : IInstallationKeyStore
     {
