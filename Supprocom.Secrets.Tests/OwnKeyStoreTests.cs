@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using NUnit.Framework;
@@ -83,6 +84,59 @@ public sealed class OwnKeyStoreTests
         File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt($"Mail__Password={Secret}\n", ClearedKey));
         await Store(new SameArrayStore([.. _key])).UnprotectAsync();
         Assert.That(File.ReadAllText(Env), Is.EqualTo($"Mail__Password={Secret}\n"));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ThePackagesOwnKeyStoreRefusesAClearedKey(bool setAsStore)
+    {
+        string path = Path.Combine(_app, "given.key");
+        File.WriteAllBytes(path, _key);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        byte[] before = SecretFileProtectionCodec.Encrypt($"Mail__Password={Secret}\n", ClearedKey);
+        File.WriteAllBytes(Env, before);
+
+        var store = new SupprocomSecretFileStore(new SupprocomSecretFileOptions
+        {
+            Directory = _app,
+            Protection = SecretFileProtection.InstallationBoundAesGcm,
+            InstallationKeyPath = path,
+            InstallationKeyStore = setAsStore ? new FileInstallationKeyStore(path) : null
+        });
+        foreach (Func<Task> open in new Func<Task>[] { () => store.LoadAsync(), () => store.UnprotectAsync() })
+        {
+            var refused = Assert.ThrowsAsync<SupprocomSecretsException>(() => open())!;
+            Assert.That(refused.Code, Is.EqualTo("ProtectedDocumentAuthentication"));
+        }
+
+        Assert.That(File.ReadAllBytes(Env), Is.EqualTo(before));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    [Platform(Exclude = "Win", Reason = "Rights of a folder are Linux's here.")]
+    [UnsupportedOSPlatform("windows")]
+    public async Task WherePlainTextIsRefusedAClearedKeyIsToo(bool clearedKey)
+    {
+        string line = $"Mail__Password={Secret}\n";
+        File.WriteAllBytes(Env, clearedKey ? SecretFileProtectionCodec.Encrypt(line, ClearedKey) : Encoding.UTF8.GetBytes(line));
+        UnixFileMode mode = File.GetUnixFileMode(_app);
+        File.SetUnixFileMode(_app, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            var refused = Assert.CatchAsync(() => Store(new SameArrayStore([.. _key])).LoadAsync())!;
+            Assert.That(refused.Message, Does.Contain(_app));
+            if (clearedKey)
+                Assert.That(refused.Message, Does.Contain("Make its folder writable"));
+        }
+        finally
+        {
+            File.SetUnixFileMode(_app, mode);
+        }
+
+        // After that, the app starts.
+        Assert.That((await Store(new SameArrayStore([.. _key])).LoadAsync())["Mail:Password"], Is.EqualTo(Secret));
     }
 
     private async Task AssertSavedWithTheKeyAsync(SameArrayStore store)
