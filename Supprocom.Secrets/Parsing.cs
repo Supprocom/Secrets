@@ -5,17 +5,11 @@ using UnnecessaryGuardGuard;
 
 namespace Supprocom.Secrets;
 
-internal sealed class ParsedSecretDocument
+internal sealed class ParsedSecretDocument(string path, string rawText)
 {
-    public ParsedSecretDocument(string path, string rawText)
-    {
-        Path = path;
-        RawText = rawText;
-    }
+    public string Path { get; } = path;
 
-    public string Path { get; }
-
-    public string RawText { get; }
+    public string RawText { get; } = rawText;
 
     public Dictionary<string, string> Values { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -56,9 +50,6 @@ internal static partial class SecretDocumentParser
 
     public static ParsedSecretDocument Parse(string text, string path, bool legacy = false)
     {
-        ArgumentNullException.ThrowIfNull(text);
-        ArgumentNullException.ThrowIfNull(path);
-
         string[] lines = SplitLines(text);
         var result = new ParsedSecretDocument(path, text);
 
