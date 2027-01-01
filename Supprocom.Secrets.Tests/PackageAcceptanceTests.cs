@@ -1,7 +1,5 @@
-using System.Diagnostics;
 using System.IO.Compression;
 using System.Reflection;
-using System.Text;
 using System.Xml.Linq;
 using NUnit.Framework;
 
@@ -11,8 +9,7 @@ namespace Supprocom.Secrets.Tests;
 [Parallelizable(ParallelScope.All)]
 public sealed class PackageAcceptanceTests
 {
-    internal static string PackageVersion { get; } = typeof(SupprocomSecretsOptions).Assembly
-        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion.Split('+')[0];
+    internal static string PackageVersion => VersionOf("Supprocom.Secrets");
 
     internal static string VersionOf(string package) =>
         (package == "Supprocom.Secrets.AzureKeyVault"
@@ -33,8 +30,9 @@ public sealed class PackageAcceptanceTests
         return feed;
     });
 
-    private const string Overlay = "overlay", Replacement = "replacement", Protection = "protection",
-        Atomic = "atomic-update", Ambiguous = "ambiguous";
+    private const string Overlay = "overlay", Replacement = "replacement", Management = "management", Ambiguous = "ambiguous";
+
+    private static readonly string[] ActiveFiles = [".env", ".dev.env", ".env.development"];
 
     // The apps lie side by side, so that one restore and one build serve them all.
     private static readonly Lazy<(TemporaryDirectory Root, TestProcess.ProcessResult Restore, TestProcess.ProcessResult Build)> Apps = new(() =>
@@ -49,10 +47,9 @@ public sealed class PackageAcceptanceTests
         CreateConsumer(root.Path, Ambiguous);
         Write(Path.Combine(root.Path, "ambiguous-consumer", "Environment", ".dev.env.template"), "Smoke__Overlay=overlay\n");
         Write(Path.Combine(root.Path, "ambiguous-consumer", "Environment", ".env.development.template"), "Smoke__Mode=replacement\n");
-        CreateProtectionConsumer(root.Path);
-        CreateAtomicUpdateConsumer(root.Path);
+        CreateManagementConsumer(root.Path);
 
-        string[] built = [Project(Overlay), Project(Replacement), Project(Protection), Project(Atomic)];
+        string[] built = [Project(Overlay), Project(Replacement), Project(Management)];
         WriteSolution(Path.Combine(root.Path, "Restore.slnx"), [.. built, Project(Ambiguous)]);
         WriteSolution(Path.Combine(root.Path, "Build.slnx"), built);
         WriteSolution(Path.Combine(root.Path, "Publish.slnx"), [Project(Overlay), Project(Replacement)]);
@@ -104,23 +101,19 @@ public sealed class PackageAcceptanceTests
     public void PackedArtifactIsSourceMappedAndContainsOnlyPortableBuildAssets()
     {
         string repository = FindRepositoryRoot();
-        string packagePath = GetPackagePath();
+        string packagePath = Path.Combine(Feed.Value, $"Supprocom.Secrets.{PackageVersion}.nupkg");
 
         using FileStream stream = File.OpenRead(packagePath);
         using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
         string[] entryNames = archive.Entries.Select(entry => entry.FullName).ToArray();
-        Assert.That(entryNames, Does.Contain("lib/net10.0/Supprocom.Secrets.dll"));
-        Assert.That(entryNames, Does.Contain("buildTransitive/net10.0/Supprocom.Secrets.props"));
-        Assert.That(entryNames, Does.Contain("buildTransitive/net10.0/Supprocom.Secrets.targets"));
         Assert.That(
-            entryNames.Any(name => Path.GetFileName(name).Equals(".env", StringComparison.OrdinalIgnoreCase)),
-            Is.False);
-        Assert.That(
-            entryNames.Any(name => Path.GetFileName(name).Equals(".dev.env", StringComparison.OrdinalIgnoreCase)),
-            Is.False);
-        Assert.That(
-            entryNames.Any(name => Path.GetFileName(name).Equals(".env.development", StringComparison.OrdinalIgnoreCase)),
-            Is.False);
+            entryNames,
+            Does.Contain("lib/net10.0/Supprocom.Secrets.dll")
+                .And.Contain("buildTransitive/net10.0/Supprocom.Secrets.props")
+                .And.Contain("buildTransitive/net10.0/Supprocom.Secrets.targets"));
+        string[] fileNames = [.. entryNames.Select(entry => Path.GetFileName(entry))];
+        foreach (string name in ActiveFiles)
+            Assert.That(fileNames, Has.None.EqualTo(name).IgnoreCase);
 
         ZipArchiveEntry nuspec = archive.Entries.Single(
             entry => entry.FullName.Equals("Supprocom.Secrets.nuspec", StringComparison.OrdinalIgnoreCase));
@@ -157,9 +150,7 @@ public sealed class PackageAcceptanceTests
         string debugEnvironment = Path.Combine(consumer, "bin", "Debug", "net10.0", "Environment");
         Assert.That(File.ReadAllText(Path.Combine(debugEnvironment, ".env.template")), Is.EqualTo("Smoke__Base=base\n"));
         Assert.That(File.ReadAllText(Path.Combine(debugEnvironment, ".dev.env.template")), Is.EqualTo("Smoke__Overlay=overlay\n"));
-        Assert.That(File.Exists(Path.Combine(debugEnvironment, ".env")), Is.False);
-        Assert.That(File.Exists(Path.Combine(debugEnvironment, ".dev.env")), Is.False);
-        Assert.That(File.Exists(Path.Combine(debugEnvironment, ".env.development")), Is.False);
+        AssertNoActiveFile(debugEnvironment);
 
         TestProcess.ProcessResult publish = Dotnet(root, "publish Publish.slnx -c Debug --no-build --nologo -p:UseAppHost=false");
         Assert.That(publish.ExitCode, Is.EqualTo(0), publish.CombinedOutput);
@@ -167,15 +158,9 @@ public sealed class PackageAcceptanceTests
         string publishEnvironment = Path.Combine(publishDirectory, "Environment");
         Assert.That(File.Exists(Path.Combine(publishEnvironment, ".env.template")), Is.True);
         Assert.That(File.Exists(Path.Combine(publishEnvironment, ".dev.env.template")), Is.True);
-        Assert.That(File.Exists(Path.Combine(publishEnvironment, ".env")), Is.False);
-        Assert.That(File.Exists(Path.Combine(publishEnvironment, ".dev.env")), Is.False);
-        Assert.That(File.Exists(Path.Combine(publishEnvironment, ".env.development")), Is.False);
+        AssertNoActiveFile(publishEnvironment);
 
-        TestProcess.ProcessResult run = TestProcess.Run(
-            "dotnet",
-            "Consumer.dll",
-            publishDirectory,
-            environment: new Dictionary<string, string> { ["DOTNET_ENVIRONMENT"] = "Development" });
+        TestProcess.ProcessResult run = RunInDevelopment(publishDirectory);
         Assert.That(run.StandardOutput, Does.Contain("base|overlay"));
         Assert.That(File.Exists(Path.Combine(publishEnvironment, ".env")), Is.True);
         Assert.That(File.Exists(Path.Combine(publishEnvironment, ".dev.env")), Is.True);
@@ -190,11 +175,7 @@ public sealed class PackageAcceptanceTests
         Assert.That(File.ReadAllText(Path.Combine(publishEnvironment, ".env")), Is.EqualTo(activeBeforeTemplateUpdate));
 
         string replacementPublish = Path.Combine(root, "replacement-publish");
-        TestProcess.ProcessResult replacementRun = TestProcess.Run(
-            "dotnet",
-            "Consumer.dll",
-            replacementPublish,
-            environment: new Dictionary<string, string> { ["DOTNET_ENVIRONMENT"] = "Development" });
+        TestProcess.ProcessResult replacementRun = RunInDevelopment(replacementPublish);
         Assert.That(replacementRun.StandardOutput, Does.Contain("replacement"));
         Assert.That(File.Exists(Path.Combine(replacementPublish, "Environment", ".env.development")), Is.True);
         Assert.That(File.Exists(Path.Combine(replacementPublish, "Environment", ".dev.env.template")), Is.False);
@@ -206,11 +187,11 @@ public sealed class PackageAcceptanceTests
     }
 
     [Test]
-    public void FreshPackageReferenceProtectionManagementRunsWithoutProjectReferences()
+    public void FreshPackageReferenceProtectionAndAtomicUpdateRunWithoutProjectReferences()
     {
-        string consumer = Path.Combine(BuiltApps(), "protection-consumer");
-
+        string consumer = Path.Combine(BuiltApps(), "management-consumer");
         string output = Path.Combine(consumer, "bin", "Debug", "net10.0");
+
         TestProcess.ProcessResult run = TestProcess.Run(
             "dotnet",
             "Consumer.dll",
@@ -220,6 +201,9 @@ public sealed class PackageAcceptanceTests
         Assert.That(
             run.StandardOutput,
             Does.Contain("Protected|Plaintext|Protected|https://sharpclaw.example.test"));
+        Assert.That(
+            run.StandardOutput,
+            Does.Contain("keep|/canonical/module|false|Protected|/canonical/module|false"));
 
         string environment = Path.Combine(output, "Environment");
         Assert.That(File.ReadAllBytes(Path.Combine(environment, ".installation.key")), Has.Length.EqualTo(32));
@@ -227,26 +211,10 @@ public sealed class PackageAcceptanceTests
         Assert.That(Directory.GetFiles(environment, ".pre-supprocom-import-*"), Has.Length.EqualTo(1));
     }
 
-    [Test]
-    public void FreshPackageReferenceAtomicDocumentUpdateRunsWithoutProjectReferences()
+    private static void CreateManagementConsumer(string root)
     {
-        string consumer = Path.Combine(BuiltApps(), "atomic-update-consumer");
-
-        TestProcess.ProcessResult run = TestProcess.Run(
-            "dotnet",
-            "Consumer.dll",
-            Path.Combine(consumer, "bin", "Debug", "net10.0"),
-            expectedExitCode: 0,
-            environment: NuGetEnvironment(Path.GetDirectoryName(consumer)!));
-        Assert.That(
-            run.StandardOutput,
-            Does.Contain("keep|/canonical/module|false|Protected|/canonical/module|false"));
-    }
-
-    private static void CreateProtectionConsumer(string root)
-    {
-        string directory = Path.Combine(root, "protection-consumer");
-        WriteProject(Path.Combine(directory, "protection.csproj"), "Supprocom.Secrets", "Microsoft.Extensions.Configuration");
+        string directory = Path.Combine(root, "management-consumer");
+        WriteProject(Path.Combine(directory, "management.csproj"), "Supprocom.Secrets", "Microsoft.Extensions.Configuration");
         Write(
             Path.Combine(directory, "Program.cs"),
             """
@@ -283,35 +251,23 @@ public sealed class PackageAcceptanceTests
                 .Build();
             SecretFileProtectionState after = await manager.GetStateAsync();
             Console.WriteLine($"{before}|{unlocked}|{after}|{configuration["Api:Endpoint"]}");
-            """,
-            encoding: new UTF8Encoding(false));
-    }
 
-    private static void CreateAtomicUpdateConsumer(string root)
-    {
-        string directory = Path.Combine(root, "atomic-update-consumer");
-        WriteProject(Path.Combine(directory, "atomic-update.csproj"), "Supprocom.Secrets");
-        Write(
-            Path.Combine(directory, "Program.cs"),
-            """
-            using Supprocom.Secrets;
-
-            string environment = Path.Combine(AppContext.BaseDirectory, "Environment");
-            Directory.CreateDirectory(environment);
+            string updated = Path.Combine(AppContext.BaseDirectory, "Updated");
+            Directory.CreateDirectory(updated);
             File.WriteAllText(
-                Path.Combine(environment, ".env"),
+                Path.Combine(updated, ".env"),
                 "Unrelated=keep\nExternalModules__0__Path=/existing/module\nExternalModules__0__Enabled=true\n");
 
-            var options = new SupprocomSecretsOptions
+            var updateOptions = new SupprocomSecretsOptions
             {
                 File =
                 {
-                    Directory = environment,
+                    Directory = updated,
                     Protection = SecretFileProtection.InstallationBoundAesGcm,
-                    InstallationKeyPath = Path.Combine(environment, "installation.key")
+                    InstallationKeyPath = Path.Combine(updated, "installation.key")
                 }
             };
-            var updater = new SupprocomSecretFileStore(options);
+            var updater = new SupprocomSecretFileStore(updateOptions);
             await updater.UpdateDocumentAsync(snapshot =>
             {
                 int index = 0;
@@ -336,15 +292,14 @@ public sealed class PackageAcceptanceTests
                     .ToArray();
             });
 
-            var values = await new SupprocomSecretFileStore(options).LoadAsync();
-            var restarted = new SupprocomSecretFileStore(options);
+            var values = await new SupprocomSecretFileStore(updateOptions).LoadAsync();
+            var restarted = new SupprocomSecretFileStore(updateOptions);
             var restartedValues = await restarted.LoadAsync();
             Console.WriteLine(
                 $"{values["Unrelated"]}|{values["ExternalModules:1:Path"]}|{values["ExternalModules:1:Enabled"]}|" +
                 $"{await restarted.GetStateAsync()}|{restartedValues["ExternalModules:1:Path"]}|" +
                 $"{restartedValues["ExternalModules:1:Enabled"]}");
-            """,
-            encoding: new UTF8Encoding(false));
+            """);
     }
 
     private static void CreateConsumer(string root, string name, bool publish = false)
@@ -368,11 +323,19 @@ public sealed class PackageAcceptanceTests
                 .AddSupprocomSecrets()
                 .Build();
             Console.WriteLine($"{configuration["Smoke:Base"]}|{configuration["Smoke:Overlay"]}|{configuration["Smoke:Mode"]}");
-            """,
-            encoding: new UTF8Encoding(false));
+            """);
     }
 
     private static string Project(string name) => $"{name}-consumer/{name}.csproj";
+
+    private static void AssertNoActiveFile(string directory)
+    {
+        foreach (string name in ActiveFiles)
+            Assert.That(File.Exists(Path.Combine(directory, name)), Is.False, name);
+    }
+
+    private static TestProcess.ProcessResult RunInDevelopment(string directory) =>
+        TestProcess.Run("dotnet", "Consumer.dll", directory, environment: new Dictionary<string, string> { ["DOTNET_ENVIRONMENT"] = "Development" });
 
     /// <summary>An app with these packages. Its program is Consumer.dll, whatever the project is called.</summary>
     private static void WriteProject(string path, params string[] packages) =>
@@ -424,9 +387,6 @@ public sealed class PackageAcceptanceTests
             ["NUGET_FALLBACK_PACKAGES"] = Environment.GetEnvironmentVariable("NUGET_PACKAGES") ??
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages")
         };
-
-    private static string GetPackagePath() =>
-        Path.Combine(Feed.Value, $"Supprocom.Secrets.{PackageVersion}.nupkg");
 
     internal static string FindRepositoryRoot()
     {
