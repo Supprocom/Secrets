@@ -116,14 +116,9 @@ public static class SupprocomSecretsConfigurationExtensions
     }
 }
 
-internal sealed class SupprocomSecretsConfigurationSource : IConfigurationSource
+internal sealed class SupprocomSecretsConfigurationSource(SupprocomSecretsOptions options) : IConfigurationSource
 {
-    public SupprocomSecretsConfigurationSource(SupprocomSecretsOptions options)
-    {
-        Options = options;
-    }
-
-    public SupprocomSecretsOptions Options { get; }
+    public SupprocomSecretsOptions Options { get; } = options;
 
     public IConfigurationProvider Build(IConfigurationBuilder builder) =>
         new SupprocomSecretsConfigurationProvider(
@@ -131,21 +126,12 @@ internal sealed class SupprocomSecretsConfigurationSource : IConfigurationSource
             SupprocomSecretsConfigurationExtensions.GetManualProviders(builder));
 }
 
-internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvider
+internal sealed class SupprocomSecretsConfigurationProvider(
+    SupprocomSecretsOptions options,
+    IReadOnlyList<ISecretStoreProvider> manualProviders) : ConfigurationProvider
 {
-    private readonly SupprocomSecretsOptions _options;
-    private readonly IReadOnlyList<ISecretStoreProvider> _manualProviders;
-
     /// <summary>One save at a time, so that what the app shows is what was saved last.</summary>
     private readonly SemaphoreSlim _oneSave = new(1, 1);
-
-    public SupprocomSecretsConfigurationProvider(
-        SupprocomSecretsOptions options,
-        IReadOnlyList<ISecretStoreProvider> manualProviders)
-    {
-        _options = options;
-        _manualProviders = manualProviders;
-    }
 
     public override void Load()
     {
@@ -174,35 +160,35 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
     private async Task<IDictionary<string, string?>> LoadDataAsync(CancellationToken cancellationToken)
     {
         ProviderResolver.RejectOldManifest();
-        var runtime = new SecretFileRuntime(_options);
-        runtime.Remember(_manualProviders);
+        var runtime = new SecretFileRuntime(options);
+        runtime.Remember(manualProviders);
         FileLoadResult local = await runtime.LoadAsync(cancellationToken).ConfigureAwait(false);
-        Uri? source = ProviderRuntime.SelectSource(_options, local.SourceDirective);
-        if (source is null && !local.AnyFile && !_options.File.Optional)
+        Uri? source = ProviderRuntime.SelectSource(options, local.SourceDirective);
+        if (source is null && !local.AnyFile && !options.File.Optional)
         {
             throw new SupprocomSecretsException(
                 "EnvFileMissing",
-                $"There is no '{Path.Combine(runtime.DirectoryPath, _options.File.ActiveName)}'. Create it, set the {SecretDocumentParser.SourceKey} variable to use a provider, or set File.Optional when the app may run without settings.");
+                $"There is no '{Path.Combine(runtime.DirectoryPath, options.File.ActiveName)}'. Create it, set the {SecretDocumentParser.SourceKey} variable to use a provider, or set File.Optional when the app may run without settings.");
         }
 
         var data = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         foreach ((string key, string value) in local.Values)
             data[key] = value;
 
-        _options.ProviderKeys = null;
+        options.ProviderKeys = null;
         if (source is not null)
         {
             (IReadOnlyDictionary<string, string> provided, IReadOnlyDictionary<string, string> disabled) = await ProviderRuntime
-                .LoadAsync(source, _options, _manualProviders, cancellationToken)
+                .LoadAsync(source, options, manualProviders, cancellationToken)
                 .ConfigureAwait(false);
-            _options.ProviderKeys = provided.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            string[] overridden = [.. local.Values.Keys.Where(_options.ProviderKeys.Contains).Order(StringComparer.OrdinalIgnoreCase)];
+            options.ProviderKeys = provided.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            string[] overridden = [.. local.Values.Keys.Where(options.ProviderKeys.Contains).Order(StringComparer.OrdinalIgnoreCase)];
             foreach ((string key, string value) in provided)
                 data[key] = value;
             if (disabled.Count != 0)
             {
                 string[] fromFile = [.. disabled.Keys.Where(local.Values.ContainsKey).Order(StringComparer.OrdinalIgnoreCase)];
-                _options.Notify(new SupprocomSecretsNotice(
+                options.Notify(new SupprocomSecretsNotice(
                     "ProviderSecretsDisabled",
                     $"Disabled in '{ProviderResolver.SafeLabel(source)}', so the app doesn't get them from there: {ProviderRuntime.Describe(disabled)}." +
                     (fromFile.Length == 0 ? "" : $" THE APP USES THE VALUE IN THE ENVIRONMENT FILE FOR: {string.Join(", ", fromFile)}.")) { Keys = [.. disabled.Keys] });
@@ -210,13 +196,13 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
 
             if (overridden.Length != 0)
             {
-                _options.Notify(new SupprocomSecretsNotice(
+                options.Notify(new SupprocomSecretsNotice(
                     "KeysOverriddenByProvider",
                     $"The environment file also sets {string.Join(", ", overridden)}, but the app uses the values from '{ProviderResolver.SafeLabel(source)}'.") { Keys = overridden });
             }
         }
 
-        if (!_options.FileOverridesProcessEnvironment)
+        if (!options.FileOverridesProcessEnvironment)
             ApplyProcessVariables(data);
 
         return data;
@@ -238,7 +224,7 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
         CancellationToken cancellationToken)
     {
         string name = SecretDocumentParser.NormalizeConfigurationKey(key.Trim());
-        var runtime = new SecretFileRuntime(_options);
+        var runtime = new SecretFileRuntime(options);
         StoreRoute? route;
         bool removeLine = false;
         await _oneSave.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -274,7 +260,7 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
         // The variable counts also in an app that doesn't put the variables into its configuration.
         string? chosen = configuration[setting] ?? Environment.GetEnvironmentVariable(setting);
         if (chosen is null)
-            return _options.RemoveOverriddenLineOnSave;
+            return options.RemoveOverriddenLineOnSave;
         return bool.TryParse(chosen, out bool remove)
             ? remove
             : throw new SupprocomSecretsException("InvalidRemoveOverriddenLine", $"Set {setting} to true or false.");
@@ -304,7 +290,7 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
                 $"'{name}' was saved in '{store}', but its old line is still in '{runtime.SettingsFile}': {why}");
         }
 
-        _options.NotifyAgain(new SupprocomSecretsNotice(
+        options.NotifyAgain(new SupprocomSecretsNotice(
             "OverriddenLineRemoved",
             $"The old line of '{name}' was removed from '{runtime.SettingsFile}', because the value is saved in '{store}'.") { Keys = [name] });
     }
@@ -319,7 +305,7 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
             if (runtime.EnvironmentRefusal(wanted, [name]) is { } refusal)
                 throw refusal;
         }
-        else if (!_options.FileOverridesProcessEnvironment && ProcessVariables().TryGetValue(name, out var variable))
+        else if (!options.FileOverridesProcessEnvironment && ProcessVariables().TryGetValue(name, out var variable))
         {
             throw new SupprocomSecretsException(
                 "KeyComesFromEnvironment",
@@ -343,7 +329,7 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
     private async Task SaveIntoStoreAsync(
         StoreRoute route, string name, string value, Action inPlace, CancellationToken cancellationToken)
     {
-        using var session = new ProviderSession(route.Source, _options, _manualProviders, cancellationToken);
+        using var session = new ProviderSession(route.Source, options, manualProviders, cancellationToken);
         ProvidedSettings provided = await session.LoadAsync().ConfigureAwait(false);
         // Saving makes a new version, which would switch on again what somebody switched off.
         if (provided.Disabled.FirstOrDefault(item => item.Key.Equals(name, StringComparison.OrdinalIgnoreCase)) is { Value: { } disabled })
@@ -366,8 +352,8 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
         }
 
         inPlace();
-        if (_options.ProviderKeys is { } known)
-            _options.ProviderKeys = known.Append(stored).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (options.ProviderKeys is { } known)
+            options.ProviderKeys = known.Append(stored).ToHashSet(StringComparer.OrdinalIgnoreCase);
         Show(name, value);
     }
 
@@ -382,7 +368,7 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
         }
 
         // The store is opened first, so that one that can't be used is noticed before anything changes.
-        using var session = new ProviderSession(route.Source, _options, _manualProviders, cancellationToken);
+        using var session = new ProviderSession(route.Source, options, manualProviders, cancellationToken);
         ProvidedSettings provided = await session.LoadAsync().ConfigureAwait(false);
         string? stored = StoredName(provided.Values.Keys, name) ?? StoredName(provided.Disabled.Keys, name);
 
@@ -403,8 +389,8 @@ internal sealed class SupprocomSecretsConfigurationProvider : ConfigurationProvi
         }
 
         inPlace();
-        if (_options.ProviderKeys is { } known)
-            _options.ProviderKeys = known.Where(item => !item.Equals(name, StringComparison.OrdinalIgnoreCase)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (options.ProviderKeys is { } known)
+            options.ProviderKeys = known.Where(item => !item.Equals(name, StringComparison.OrdinalIgnoreCase)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         Show(name, value: null);
     }
 
