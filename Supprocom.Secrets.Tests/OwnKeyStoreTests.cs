@@ -87,8 +87,8 @@ public sealed class OwnKeyStoreTests
 
     private async Task AssertSavedWithTheKeyAsync(SameArrayStore store)
     {
-        Assert.That(store.Key, Is.EqualTo(_key), "the store's own array");
         Assert.That(SecretFileProtectionCodec.Decrypt(File.ReadAllBytes(Env), _key, Env), Does.Contain(Secret));
+        Assert.That(store.Key, Is.EqualTo(_key), "the store's own array");
         // A restart: the store reads its key again.
         Assert.That((await Store(new SameArrayStore([.. _key])).LoadAsync())["Mail:Password"], Is.EqualTo(Secret));
     }
