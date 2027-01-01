@@ -13,46 +13,9 @@ namespace Supprocom.Secrets.Tests;
 
 /// <summary>What the project page promises, as a user of the package would see it.</summary>
 [TestFixture]
-[NonParallelizable]
-public sealed class PromiseTests
+public sealed class PromiseTests : AppFixture
 {
     private const string Secret = "made-up-secret-value";
-    private readonly Dictionary<string, string?> _variables = [];
-    private string _root = "";
-    private string _app = "";
-
-    [SetUp]
-    public void CreateInstalledApp()
-    {
-        _root = Directory.CreateTempSubdirectory("supprocom-promise-").FullName;
-        _app = Directory.CreateDirectory(Path.Combine(_root, "app")).FullName;
-        InstallationKeys.ContainerMarkers = [];
-        Variable("XDG_DATA_HOME", Path.Combine(_root, "this-machine"));
-        foreach (string name in new[] { "ASPNETCORE_ENVIRONMENT", "DOTNET_ENVIRONMENT", "DOTNET_RUNNING_IN_CONTAINER", "KUBERNETES_SERVICE_HOST", "STATE_DIRECTORY", SecretDocumentParser.SourceKey, InstallationKeys.Variable })
-            Variable(name, null);
-    }
-
-    [TearDown]
-    public void Delete()
-    {
-        foreach ((string name, string? value) in _variables)
-            Environment.SetEnvironmentVariable(name, value);
-        _variables.Clear();
-        InstallationKeys.ContainerMarkers = ["/.dockerenv", "/run/.containerenv"];
-        Disk.FlushedHook = null;
-        Disk.ErrorHook = null;
-        Disk.SyncedHook = null;
-        Disk.BeforeNewNameHook = null;
-        Disk.CreatedHook = null;
-        Disk.BeforeRightsHook = null;
-        SecretFolder.StatxIsMissing = false;
-        SecretFolder.HardLinksAreMissing = false;
-        SecretFolder.RenameAlwaysReplaces = false;
-        Disk.BeforeRenameHook = null;
-        if (!OperatingSystem.IsWindows())
-            File.SetUnixFileMode(_app, (UnixFileMode)0b111_111_101);
-        Directory.Delete(_root, recursive: true);
-    }
 
     // 1. A copy that leaks is useless elsewhere.
 
@@ -882,7 +845,7 @@ public sealed class PromiseTests
         OnlyWhereModesStopThisAccount();
         SupprocomSecretsOptions Recovering() => WithRecovery(Options());
         Start(Recovering());
-        SetMode(OwnKeys, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        SetMode(KeyFolder, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         try
         {
             var options = Recovering();
@@ -892,7 +855,7 @@ public sealed class PromiseTests
         }
         finally
         {
-            SetMode(OwnKeys, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            SetMode(KeyFolder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
     }
 
@@ -924,7 +887,7 @@ public sealed class PromiseTests
         string[] files = Directory.GetFiles(_app, "*", SearchOption.AllDirectories);
         string[] keys = Directory.GetFiles(_root, "*.key", SearchOption.AllDirectories);
         string closed = chosen is not null ? Path.GetDirectoryName(chosen)!
-            : where == "keys folder" ? OwnKeys : Path.GetDirectoryName(OwnKeys)!;
+            : where == "keys folder" ? KeyFolder : Path.GetDirectoryName(KeyFolder)!;
         var options = Recovering();
         SetMode(closed, mode == "111" ? UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute : UnixFileMode.None);
         try
@@ -959,7 +922,7 @@ public sealed class PromiseTests
         Start(first);
         byte[] encrypted = File.ReadAllBytes(Env);
         // Every path through a link that leads to itself fails with "too many levels of symbolic links".
-        string folder = chosen is null ? OwnKeys : Path.GetDirectoryName(chosen)!;
+        string folder = chosen is null ? KeyFolder : Path.GetDirectoryName(chosen)!;
         Directory.Move(folder, folder + "-aside");
         Directory.CreateSymbolicLink(folder, folder);
         var options = WithRecovery(Options());
@@ -979,21 +942,21 @@ public sealed class PromiseTests
         OnlyWhereModesStopThisAccount();
         Write("Password=" + Secret + "\n");
         Start();
-        string key = Directory.GetFiles(OwnKeys, "*.key").Single();
+        string key = Directory.GetFiles(KeyFolder, "*.key").Single();
         File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", File.ReadAllBytes(key)));
         byte[] encrypted = File.ReadAllBytes(Env);
         var options = WithRecovery(Options());
-        SetMode(OwnKeys, mode == "300" ? UnixFileMode.UserWrite | UnixFileMode.UserExecute : UnixFileMode.None);
+        SetMode(KeyFolder, mode == "300" ? UnixFileMode.UserWrite | UnixFileMode.UserExecute : UnixFileMode.None);
         try
         {
             var exception = Assert.Throws<SupprocomSecretsException>(() => Start(options))!;
             TestContext.Progress.WriteLine($"MESSAGE [old file, keys folder {mode}] {exception.Code} {exception.Message}");
             Assert.That(exception.Code, Is.EqualTo("InstallationKeyReadDenied"));
-            Assert.That(exception.Message, Is.EqualTo($"'{OwnKeys}' can't be listed by this account, so the key may be in it; check the rights on the folder."));
+            Assert.That(exception.Message, Is.EqualTo($"'{KeyFolder}' can't be listed by this account, so the key may be in it; check the rights on the folder."));
         }
         finally
         {
-            SetMode(OwnKeys, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            SetMode(KeyFolder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
 
         Assert.That(File.ReadAllBytes(Env), Is.EqualTo(encrypted));
@@ -1334,7 +1297,7 @@ public sealed class PromiseTests
         if (fromPath)
             first.File.InstallationKeyPath = chosen;
         Start(WithRecovery(first));
-        string key = fromPath ? chosen : Directory.GetFiles(OwnKeys, "*.key").Single();
+        string key = fromPath ? chosen : Directory.GetFiles(KeyFolder, "*.key").Single();
         File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", File.ReadAllBytes(key)));
         byte[] encrypted = File.ReadAllBytes(Env);
         var options = WithRecovery(Options());
@@ -1363,7 +1326,7 @@ public sealed class PromiseTests
     {
         OnlyWhereModesStopThisAccount();
         Start(WithRecovery(Options()));
-        string key = Directory.GetFiles(OwnKeys, "*.key").Single();
+        string key = Directory.GetFiles(KeyFolder, "*.key").Single();
         if (file != "a .env")
             File.WriteAllBytes(Env, SecretFileProtectionCodec.Encrypt("Password=" + Secret + "\n", File.ReadAllBytes(key)));
         byte[] encrypted = File.ReadAllBytes(Env);
@@ -2307,8 +2270,6 @@ public sealed class PromiseTests
         options.File.Recovery = SecretFileRecovery.QuarantineAndRestoreTemplate;
         return options;
     }
-
-    private string OwnKeys => Path.Combine(_root, "this-machine", "Supprocom.Secrets", "keys");
 
     private static void OnlyWhereModesStopThisAccount()
     {
@@ -3376,33 +3337,8 @@ public sealed class PromiseTests
         Assert.That(Start(options)["Mail:Port"], Is.EqualTo("26"));
     }
 
-    private string Env => Path.Combine(_app, ".env");
-
-    private string OldKey => Path.Combine(_app, ".installation.key");
-
-    private void Write(string text) => File.WriteAllText(Env, text);
-
-    private void Variable(string name, string? value)
-    {
-        _variables.TryAdd(name, Environment.GetEnvironmentVariable(name));
-        Environment.SetEnvironmentVariable(name, value);
-    }
-
-    private SupprocomSecretsOptions Options()
-    {
-        var options = new SupprocomSecretsOptions { OnNotice = _ => { } };
-        options.File.Directory = _app;
-        return options;
-    }
-
-    private IConfiguration Start(SupprocomSecretsOptions? options = null, ISecretStoreProvider? provider = null) =>
-        new ConfigurationBuilder()
-            .AddSupprocomSecretsProvider(provider ?? new TestStoreProvider(() => new() { ["Db:Password"] = "from-store" }))
-            .AddSupprocomSecrets(options ?? Options())
-            .Build();
-
-    private static string Code(Action action) =>
-        Assert.Throws<SupprocomSecretsException>(() => action())!.Code;
+    private new IConfigurationRoot Start(SupprocomSecretsOptions? options = null, ISecretStoreProvider? provider = null) =>
+        base.Start(options, provider ?? new TestStoreProvider(() => new() { ["Db:Password"] = "from-store" }));
 
     /// <summary>No file in the app's folder shows the secret, and another machine can't open the settings.</summary>
     private void AssertCopyIsUseless()
@@ -3424,43 +3360,6 @@ public sealed class PromiseTests
     {
         foreach (string file in Directory.GetFiles(_app, "*", SearchOption.AllDirectories))
             Assert.That(File.ReadAllText(file), Does.Not.Contain(Secret), file);
-    }
-
-    /// <summary>Takes a right from this account, which stops an administrator as well.</summary>
-    private static FileSystemAccessRule DenyOnWindows(FileSystemInfo item, FileSystemRights right, InheritanceFlags inheritance = InheritanceFlags.None)
-    {
-        using WindowsIdentity current = WindowsIdentity.GetCurrent();
-        var rule = new FileSystemAccessRule(current.User!, right, inheritance, PropagationFlags.None, AccessControlType.Deny);
-        if (item is DirectoryInfo folder)
-        {
-            DirectorySecurity rules = folder.GetAccessControl();
-            rules.AddAccessRule(rule);
-            folder.SetAccessControl(rules);
-        }
-        else
-        {
-            FileSecurity rules = ((FileInfo)item).GetAccessControl();
-            rules.AddAccessRule(rule);
-            ((FileInfo)item).SetAccessControl(rules);
-        }
-
-        return rule;
-    }
-
-    private static void RemoveRuleOnWindows(FileSystemInfo item, FileSystemAccessRule rule)
-    {
-        if (item is DirectoryInfo folder)
-        {
-            DirectorySecurity rules = folder.GetAccessControl();
-            rules.RemoveAccessRule(rule);
-            folder.SetAccessControl(rules);
-        }
-        else
-        {
-            FileSecurity rules = ((FileInfo)item).GetAccessControl();
-            rules.RemoveAccessRule(rule);
-            ((FileInfo)item).SetAccessControl(rules);
-        }
     }
 
     private sealed class TestStoreProvider(Func<Dictionary<string, string>> load) : ISecretStoreProvider, ISecretStore

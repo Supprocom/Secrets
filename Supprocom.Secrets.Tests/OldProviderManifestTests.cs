@@ -4,32 +4,18 @@ using NUnit.Framework;
 namespace Supprocom.Secrets.Tests;
 
 [TestFixture]
-[NonParallelizable]
-public sealed class OldProviderManifestTests
+public sealed class OldProviderManifestTests : AppFixture
 {
     private const string OldListName = "supprocom-secrets.providers.json";
     private const string InstalledListName = "supprocom-secrets.installed.json";
 
-    private string _root = "";
-    private string _app = "";
     private string _appFolder = "";
-    private Func<string> _previousAppFolder = () => AppContext.BaseDirectory;
 
     [SetUp]
-    public void SetUp()
+    public void PutTheProgramElsewhere()
     {
-        _root = Directory.CreateTempSubdirectory("supprocom-old-manifest-").FullName;
-        _app = Directory.CreateDirectory(Path.Combine(_root, "app")).FullName;
         _appFolder = Directory.CreateDirectory(Path.Combine(_root, "bin")).FullName;
-        _previousAppFolder = ProviderResolver.AppFolder;
         ProviderResolver.AppFolder = () => _appFolder;
-    }
-
-    [TearDown]
-    public void TearDown()
-    {
-        ProviderResolver.AppFolder = _previousAppFolder;
-        Directory.Delete(_root, recursive: true);
     }
 
     [Test]
@@ -129,7 +115,7 @@ public sealed class OldProviderManifestTests
 
     private void WriteEnv(bool withStore) =>
         File.WriteAllText(
-            Path.Combine(_app, ".env"),
+            Env,
             withStore
                 ? "SUPPROCOM_SECRET_SOURCE=my-vault://my-app\nPort=25\n"
                 : "Port=25\n");
@@ -148,21 +134,7 @@ public sealed class OldProviderManifestTests
         }
         """;
 
-    private IConfiguration Start(ISecretStoreProvider? provider = null)
-    {
-        IConfigurationBuilder builder = new ConfigurationBuilder();
-        if (provider is not null)
-            builder.AddSupprocomSecretsProvider(provider);
-        return builder.AddSupprocomSecrets(new()
-        {
-            File =
-            {
-                Directory = _app,
-                Protection = SecretFileProtection.None
-            },
-            OnNotice = _ => { }
-        }).Build();
-    }
+    private IConfigurationRoot Start(ISecretStoreProvider? provider = null) => Start(Options(SecretFileProtection.None), provider);
 
     public sealed class MyVaultProvider : ISecretStoreProvider, ISecretStore
     {

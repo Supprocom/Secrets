@@ -12,8 +12,7 @@ namespace Supprocom.Secrets.Tests;
 
 /// <summary>After a save that succeeded, a restart gives the saved value; otherwise nothing is saved and the app is told.</summary>
 [TestFixture]
-[NonParallelizable]
-public sealed class SaveSecretTests
+public sealed class SaveSecretTests : AppFixture
 {
     /// <summary>Every saved value holds this, so no message may.</summary>
     private const string Secret = "zz-made-up-value-7Q";
@@ -21,27 +20,10 @@ public sealed class SaveSecretTests
     private const string Pointer = "SUPPROCOM_SECRET_SOURCE=made-up-store://vault\n";
     private const string NothingSaved = "Nothing was saved. ";
 
-    private readonly Dictionary<string, string?> _variables = [];
-    private string _root = "";
-    private string _app = "";
     private MadeUpStore _store = new();
 
     [SetUp]
-    public void CreateInstalledApp()
-    {
-        _root = Directory.CreateTempSubdirectory("supprocom-save-").FullName;
-        _app = Directory.CreateDirectory(Path.Combine(_root, "app")).FullName;
-        _store = new MadeUpStore();
-    }
-
-    [TearDown]
-    public void Delete()
-    {
-        foreach ((string name, string? value) in _variables)
-            Environment.SetEnvironmentVariable(name, value);
-        _variables.Clear();
-        Directory.Delete(_root, recursive: true);
-    }
+    public void CreateStore() => _store = new MadeUpStore();
 
     // Where a save goes.
 
@@ -373,12 +355,12 @@ public sealed class SaveSecretTests
     {
         SupprocomSecretsOptions options = RemovingInDevelopment(inBoth);
         IConfiguration app = Start(options);
-        byte[] development = File.ReadAllBytes(DevelopmentEnv);
+        byte[] development = File.ReadAllBytes(DevEnv);
         byte[] before = Bytes();
 
         await app.SaveSecretAsync("Db:Password", Secret);
 
-        Assert.That(File.ReadAllBytes(DevelopmentEnv), Is.EqualTo(development));
+        Assert.That(File.ReadAllBytes(DevEnv), Is.EqualTo(development));
         string[] notices = [.. options.Notices.Where(item => item.Code == "OverriddenLineRemoved").Select(item => item.Message)];
         if (inBoth)
         {
@@ -403,7 +385,7 @@ public sealed class SaveSecretTests
         SupprocomSecretsOptions options = RemovingInDevelopment(inBoth: true);
         options.File.LockTimeout = TimeSpan.FromMilliseconds(100);
         IConfiguration app = Start(options);
-        byte[] development = File.ReadAllBytes(DevelopmentEnv);
+        byte[] development = File.ReadAllBytes(DevEnv);
         byte[] before = Bytes();
         SecretFolder? folder = null;
         IDisposable? held = null;
@@ -425,19 +407,17 @@ public sealed class SaveSecretTests
         }
 
         Assert.That(Bytes(), Is.EqualTo(before));
-        Assert.That(File.ReadAllBytes(DevelopmentEnv), Is.EqualTo(development));
+        Assert.That(File.ReadAllBytes(DevEnv), Is.EqualTo(development));
         SupprocomSecretsOptions next = RemovingOptionsForDevelopment();
         Start(next);
         Assert.That(next.Notices.Single(item => item.Code == "KeysOverriddenByProvider").Keys, Is.EqualTo(new[] { "Db:Password" }));
     }
 
-    private string DevelopmentEnv => Path.Combine(_app, ".dev.env");
-
     /// <summary>The setting is in the development file, and in the settings file too or not.</summary>
     private SupprocomSecretsOptions RemovingInDevelopment(bool inBoth)
     {
         Write(Pointer + (inBoth ? "Db__Password=old\n" : ""));
-        File.WriteAllText(DevelopmentEnv, "# Mine\nDb__Password=dev\n");
+        File.WriteAllText(DevEnv, "# Mine\nDb__Password=dev\n");
         _store.Values["Db:Password"] = "stored";
         return RemovingOptionsForDevelopment();
     }
@@ -805,27 +785,12 @@ public sealed class SaveSecretTests
         Assert.That(Bytes(), Is.EqualTo(before));
     }
 
-    private string Env => Path.Combine(_app, ".env");
-
-    private void Write(string text) => File.WriteAllText(Env, text);
-
     private byte[] Bytes() => File.ReadAllBytes(Env);
 
-    private void Variable(string name, string? value)
-    {
-        _variables.TryAdd(name, Environment.GetEnvironmentVariable(name));
-        Environment.SetEnvironmentVariable(name, value);
-    }
+    private SupprocomSecretsOptions Options() => Options(environment: "Production");
 
-    private SupprocomSecretsOptions Options()
-    {
-        var options = new SupprocomSecretsOptions { OnNotice = _ => { }, EnvironmentName = "Production" };
-        options.File.Directory = _app;
-        return options;
-    }
-
-    private IConfigurationRoot Start(SupprocomSecretsOptions? options = null, ISecretStoreProvider? provider = null) =>
-        new ConfigurationBuilder().AddSupprocomSecretsProvider(provider ?? _store).AddSupprocomSecrets(options ?? Options()).Build();
+    private new IConfigurationRoot Start(SupprocomSecretsOptions? options = null, ISecretStoreProvider? provider = null) =>
+        base.Start(options ?? Options(), provider ?? _store);
 
     /// <summary>The error of a call, which must not show a value anywhere.</summary>
     private static SupprocomSecretsException Refused(string code, Func<Task> call)
