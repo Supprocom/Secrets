@@ -120,29 +120,23 @@ public sealed class ChangeKeyCoreTests : AppFixture
     [Test]
     public async Task APlainFileStaysPlain()
     {
-        string dirA = Directory.CreateDirectory(Path.Combine(_root, "plain-none")).FullName;
-        string envA = Path.Combine(dirA, ".env");
-        byte[] beforeA = StrictUtf8.GetBytes("A=one\n");
-        File.WriteAllBytes(envA, beforeA);
+        await ChangeKeyLeavesItPlain("plain-none", environmentName: null, SecretFileProtection.None);
+        await ChangeKeyLeavesItPlain("plain-dev", environmentName: "Development", protection: null);
+    }
 
-        var optionsA = Options(directory: dirA, protection: SecretFileProtection.None);
-        await new SupprocomSecretFileStore(optionsA).ChangeKeyAsync();
+    private async Task ChangeKeyLeavesItPlain(string folder, string? environmentName, SecretFileProtection? protection)
+    {
+        string directory = Directory.CreateDirectory(Path.Combine(_root, folder)).FullName;
+        string env = Path.Combine(directory, ".env");
+        byte[] before = StrictUtf8.GetBytes("A=one\n");
+        File.WriteAllBytes(env, before);
 
-        Assert.That(File.ReadAllBytes(envA), Is.EqualTo(beforeA));
+        var options = Options(directory: directory, environmentName: environmentName, protection: protection);
+        await new SupprocomSecretFileStore(options).ChangeKeyAsync();
+
+        Assert.That(File.ReadAllBytes(env), Is.EqualTo(before));
         Assert.That(KeyFiles(), Is.Empty);
-        Assert.That(optionsA.Notices, Is.Empty);
-
-        string dirB = Directory.CreateDirectory(Path.Combine(_root, "plain-dev")).FullName;
-        string envB = Path.Combine(dirB, ".env");
-        byte[] beforeB = StrictUtf8.GetBytes("A=one\n");
-        File.WriteAllBytes(envB, beforeB);
-
-        var optionsB = Options(directory: dirB, environmentName: "Development", protection: null);
-        await new SupprocomSecretFileStore(optionsB).ChangeKeyAsync();
-
-        Assert.That(File.ReadAllBytes(envB), Is.EqualTo(beforeB));
-        Assert.That(KeyFiles(), Is.Empty);
-        Assert.That(optionsB.Notices, Is.Empty);
+        Assert.That(options.Notices, Is.Empty);
     }
 
     [Test]
