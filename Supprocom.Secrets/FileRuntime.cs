@@ -1748,7 +1748,7 @@ internal sealed class SecretFileRuntime
             }
         }
 
-        bool everyValueIsRight = protect ? plainValues == 0 && !wrongPrimaryKey : keyId is null;
+        bool everyValueIsRight = protect ? plainValues == 0 && !wrongPrimaryKey && !InstallationKeys.IsClearedKey(keyId) : keyId is null;
         return new OpenedFile(document, protect, true, keep is not null || modern != text || !everyValueIsRight)
         {
             SealedValues = sealedValues,
@@ -1907,14 +1907,26 @@ internal sealed class SecretFileRuntime
                 (content, rights) = await ReadWithRightsAsync(file, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
             }
 
-            if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content) || !Utf8.IsValid(content))
+            string? readable = SecretFileProtectionCodec.DecryptWithClearedKey(content, name);
+            if (readable is not null)
+            {
+                _keys.WarnAboutClearedKey();
+                content = Encoding.UTF8.GetBytes(readable);
+            }
+            else if (content.Length == 0 || SecretFileProtectionCodec.IsEnvelope(content) || !Utf8.IsValid(content))
+            {
                 continue;
+            }
+
             rights.CloseToOthers();
             // A kept copy that has just become a link is replaced, not followed.
             await InstallAsync(folder, name, SecretFileProtectionCodec.Encrypt(content, key), rights, null, null, "EnvFileWriteFailed", cancellationToken)
                 .ConfigureAwait(false);
-            _options.Notify(new SupprocomSecretsNotice(
-                "KeptCopyEncrypted", $"'{Path.Combine(DirectoryPath, name)}' held settings in plain text and is encrypted now. ReadKeptCopyAsync reads it."));
+            if (readable is null)
+            {
+                _options.Notify(new SupprocomSecretsNotice(
+                    "KeptCopyEncrypted", $"'{Path.Combine(DirectoryPath, name)}' held settings in plain text and is encrypted now. ReadKeptCopyAsync reads it."));
+            }
         }
     }
 
@@ -1928,7 +1940,8 @@ internal sealed class SecretFileRuntime
         if (file is null)
             return false;
         byte[] content = Guard("KeptCopyReadFailed", path, file.ReadAll);
-        return content.Length != 0 && content[0] != SecretFileProtectionCodec.Version && Utf8.IsValid(content);
+        return SecretFileProtectionCodec.DecryptWithClearedKey(content, path) is not null ||
+            (content.Length != 0 && content[0] != SecretFileProtectionCodec.Version && Utf8.IsValid(content));
     });
 
     private IEnumerable<string> KeptCopies(SecretFolder folder) => folder.Exists

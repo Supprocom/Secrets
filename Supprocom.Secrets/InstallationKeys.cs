@@ -56,9 +56,27 @@ internal sealed class InstallationKeys(
     private bool HasConfiguredKey =>
         options.InstallationKeyStore is not null || options.InstallationKeyPath is not null || KeyFromVariable() is not null;
 
+    // Up to 0.2.6, the array of an app's own key store was cleared after use. A store that returned it again gave 32 zero
+    // bytes as the key, and everybody knows those.
+    private static readonly string ClearedKeyId = EnvValueCipher.KeyId(new byte[FileInstallationKeyStore.KeySize]);
+
+    /// <summary>Whether this is the ID of a key that was cleared before its use. Its values are read, and saved with the app's key.</summary>
+    internal static bool IsClearedKey(string? keyId) => keyId == ClearedKeyId;
+
+    internal void WarnAboutClearedKey() => warn(new SupprocomSecretsNotice(
+        "KeyWasNotSecret",
+        $"ANYBODY WITH A COPY OF THE SETTINGS IN '{environmentDirectory}' CAN READ THEM. An error in an earlier version of this package encrypted them with a key that isn't secret. " +
+        "Change the passwords in them, and delete old copies."));
+
     /// <summary>The key with this ID. It says that there's none only when every place could be looked at.</summary>
     public async Task<byte[]> ReadAsync(string keyId, CancellationToken cancellationToken)
     {
+        if (IsClearedKey(keyId))
+        {
+            WarnAboutClearedKey();
+            return new byte[FileInstallationKeyStore.KeySize];
+        }
+
         SupprocomSecretsException? unread = null; // A key that is there, or may be, and couldn't be read.
         SupprocomSecretsException? failure = null; // Any other reason.
         SupprocomSecretsException? configuredFailure = null;
@@ -111,6 +129,12 @@ internal sealed class InstallationKeys(
     /// <summary>Opens a file that 0.1.x encrypted as a whole. It doesn't name its key, so each known key is tried.</summary>
     public async Task<string> OpenOldFileAsync(byte[] content, string path, CancellationToken cancellationToken)
     {
+        if (SecretFileProtectionCodec.DecryptWithClearedKey(content, path) is { } readable)
+        {
+            WarnAboutClearedKey();
+            return readable;
+        }
+
         SupprocomSecretsException? unread = null; // A key, or a folder of keys, that couldn't be looked at.
         SupprocomSecretsException? failure = null; // Any other reason.
         List<Func<Task<byte[]?>>> candidates = [.. ChosenCandidates(cancellationToken)];
@@ -725,9 +749,10 @@ internal sealed class InstallationKeys(
         {
             if (create && store is FileInstallationKeyStore file)
                 return await file.GetOrCreateKeyToWriteWithAsync(cancellationToken).ConfigureAwait(false);
-            return create
+            byte[] stored = create
                 ? await store.GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false)
                 : await store.ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
+            return [.. stored]; // The callers clear their key after use, and the store may return the same array again.
         }
 
         if (KeyFromVariable() is { } key)
