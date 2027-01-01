@@ -57,20 +57,9 @@ internal sealed class LostAnswerPolicy : HttpPipelinePolicy
         NoteAnswer(message);
     }
 
-    public override void Process(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline)
-    {
-        try
-        {
-            ProcessNext(message, pipeline);
-        }
-        catch (Exception exception)
-        {
-            NoteError(message, exception);
-            throw;
-        }
-
-        NoteAnswer(message);
-    }
+    // The store makes only asynchronous calls, and only those are watched. An app's own client that shares the options
+    // may call synchronously, so this only passes the message on.
+    public override void Process(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline) => ProcessNext(message, pipeline);
 
     private static void NoteError(HttpMessage message, Exception exception)
     {
