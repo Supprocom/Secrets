@@ -60,8 +60,17 @@ internal sealed class InstallationKeys(
     // bytes as the key, and everybody knows those.
     private static readonly string ClearedKeyId = EnvValueCipher.KeyId(new byte[FileInstallationKeyStore.KeySize]);
 
-    /// <summary>Whether this is the ID of a key that was cleared before its use. Its values are read, and saved with the app's key.</summary>
-    internal static bool IsClearedKey(string? keyId) => keyId == ClearedKeyId;
+    private bool AppHasItsOwnStore => options.InstallationKeyStore is not (null or FileInstallationKeyStore);
+
+    /// <summary>
+    /// Whether this is the ID of a key that was cleared before its use. Its values are read where plain ones are, and
+    /// saved with the app's key. Only an app with its own key store can have them.
+    /// </summary>
+    internal bool IsClearedKey(string? keyId) => AppHasItsOwnStore && keyId == ClearedKeyId;
+
+    /// <summary>The text of a file that was encrypted as a whole with a cleared key; <see langword="null"/> for any other.</summary>
+    internal string? OpenWithClearedKey(byte[] content, string path) =>
+        AppHasItsOwnStore ? SecretFileProtectionCodec.DecryptWithClearedKey(content, path) : null;
 
     internal void WarnAboutClearedKey() => warn(new SupprocomSecretsNotice(
         "KeyWasNotSecret",
@@ -129,7 +138,7 @@ internal sealed class InstallationKeys(
     /// <summary>Opens a file that 0.1.x encrypted as a whole. It doesn't name its key, so each known key is tried.</summary>
     public async Task<string> OpenOldFileAsync(byte[] content, string path, CancellationToken cancellationToken)
     {
-        if (SecretFileProtectionCodec.DecryptWithClearedKey(content, path) is { } readable)
+        if (OpenWithClearedKey(content, path) is { } readable)
         {
             WarnAboutClearedKey();
             return readable;

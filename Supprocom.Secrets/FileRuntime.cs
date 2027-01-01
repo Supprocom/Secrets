@@ -1155,7 +1155,7 @@ internal sealed class SecretFileRuntime
         {
             // Asked first, so that a folder that can't be written doesn't get a new key on every start.
             bool canWrite = held.Folder.CanCreateFile();
-            if (!canWrite && !file.CanStayAsItIs && file.WasPlain)
+            if (!canWrite && !file.CanStayAsItIs && (file.WasPlain || file.HasClearedKey))
             {
                 throw new SupprocomSecretsException(
                     "EnvFileNotEncrypted",
@@ -1748,14 +1748,16 @@ internal sealed class SecretFileRuntime
             }
         }
 
-        bool everyValueIsRight = protect ? plainValues == 0 && !wrongPrimaryKey && !InstallationKeys.IsClearedKey(keyId) : keyId is null;
+        bool clearedKey = protect && (_keys.IsClearedKey(keyId) || _keys.OpenWithClearedKey(content, path) is not null);
+        bool everyValueIsRight = protect ? plainValues == 0 && !wrongPrimaryKey && !clearedKey : keyId is null;
         return new OpenedFile(document, protect, true, keep is not null || modern != text || !everyValueIsRight)
         {
             SealedValues = sealedValues,
             KeyId = keyId,
             Keep = keep,
             WasPlain = !encrypted && keep is null && plainValues != 0,
-            CanStayAsItIs = legacy || (keep is null && (!protect || plainValues == 0))
+            HasClearedKey = clearedKey,
+            CanStayAsItIs = !clearedKey && (legacy || (keep is null && (!protect || plainValues == 0)))
         };
     }
 
@@ -1907,7 +1909,7 @@ internal sealed class SecretFileRuntime
                 (content, rights) = await ReadWithRightsAsync(file, "KeptCopyReadFailed", cancellationToken).ConfigureAwait(false);
             }
 
-            string? readable = SecretFileProtectionCodec.DecryptWithClearedKey(content, name);
+            string? readable = _keys.OpenWithClearedKey(content, name);
             if (readable is not null)
             {
                 _keys.WarnAboutClearedKey();
@@ -1940,7 +1942,7 @@ internal sealed class SecretFileRuntime
         if (file is null)
             return false;
         byte[] content = Guard("KeptCopyReadFailed", path, file.ReadAll);
-        return SecretFileProtectionCodec.DecryptWithClearedKey(content, path) is not null ||
+        return _keys.OpenWithClearedKey(content, path) is not null ||
             (content.Length != 0 && content[0] != SecretFileProtectionCodec.Version && Utf8.IsValid(content));
     });
 
@@ -2393,6 +2395,9 @@ internal sealed class SecretFileRuntime
 
         /// <summary>Whether the file existed with settings, all of them in plain text.</summary>
         public bool WasPlain { get; init; }
+
+        /// <summary>Whether the file must be encrypted again, because everybody knows the key that encrypted it.</summary>
+        public bool HasClearedKey { get; init; }
 
         /// <summary>Whether the app may start when saving fails, as on a read-only disk: nothing is less safe than before.</summary>
         public bool CanStayAsItIs { get; init; }
