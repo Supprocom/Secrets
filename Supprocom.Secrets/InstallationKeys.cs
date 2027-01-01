@@ -758,10 +758,11 @@ internal sealed class InstallationKeys(
         {
             if (create && store is FileInstallationKeyStore file)
                 return await file.GetOrCreateKeyToWriteWithAsync(cancellationToken).ConfigureAwait(false);
-            byte[] stored = create
+            byte[]? stored = create
                 ? await store.GetOrCreateKeyAsync(cancellationToken).ConfigureAwait(false)
                 : await store.ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false);
-            return [.. stored]; // The callers clear their key after use, and the store may return the same array again.
+            // The callers clear their key after use, and the store may return the same array again. It may also have none.
+            return stored?.ToArray();
         }
 
         if (KeyFromVariable() is { } key)
