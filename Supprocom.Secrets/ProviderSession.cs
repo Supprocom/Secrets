@@ -83,15 +83,7 @@ internal sealed class ProviderSession : IDisposable
             failureCode,
             async () =>
             {
-                try
-                {
-                    await write(store).ConfigureAwait(false);
-                }
-                catch (Exception exception) when (exception is NotSupportedException or NotImplementedException)
-                {
-                    throw new AdapterCannotSaveException();
-                }
-
+                await write(store).ConfigureAwait(false);
                 return true;
             },
             failed);
@@ -119,7 +111,8 @@ internal sealed class ProviderSession : IDisposable
         {
             throw new SupprocomSecretsException(ProviderRuntime.CodeOf(exception.Failure), $"{failed ?? $"'{Label}' can't be used"}: {exception.Message}");
         }
-        catch (AdapterCannotSaveException)
+        // Only a save or a delete has "failed": from opening and loading, these are failures like any other.
+        catch (Exception exception) when (failed is not null && exception is NotSupportedException or NotImplementedException)
         {
             throw new SupprocomSecretsException("ProviderCannotSave", $"The adapter for '{_source.Scheme}' can't save.");
         }
@@ -130,7 +123,4 @@ internal sealed class ProviderSession : IDisposable
                 failureCode, $"The '{_source.Scheme}' adapter failed for '{Label}' ({exception.GetType().Name}).");
         }
     }
-
-    /// <summary>The adapter's save or delete says that it isn't there.</summary>
-    private sealed class AdapterCannotSaveException : Exception;
 }
