@@ -430,7 +430,9 @@ internal sealed class SecretFileRuntime
 
             foreach (RotationDocument doc in documents)
             {
-                string updatedText = InstallationKeys.ReencryptDocumentText(doc.Text, doc.Path, keysById, createdKey, encryptPlainValues: true);
+                // Every value in use was opened above, so what can't be opened here is a comment.
+                string updatedText = InstallationKeys.ReencryptDocumentText(
+                    doc.Text, doc.Path, keysById, createdKey, encryptPlainValues: true, damagedStays: true);
                 BeforeChangeKeyStepHook?.Invoke($"write-file:{doc.FileName}");
                 byte[] updatedBytes = Encoding.UTF8.GetBytes(updatedText);
                 if (doc.IsActive)
@@ -853,7 +855,9 @@ internal sealed class SecretFileRuntime
             if (!foundKeyToConvert)
                 return (false, false);
 
-            string updatedText = InstallationKeys.ReencryptDocumentText(text, targetPath, keysById, primaryKey, encryptPlainValues: false);
+            // A damaged value in use still stops the start, when the file is read for its settings.
+            string updatedText = InstallationKeys.ReencryptDocumentText(
+                text, targetPath, keysById, primaryKey, encryptPlainValues: false, damagedStays: true);
             if (updatedText == text)
                 return (false, false);
             if (!folder.CanCreateFile())

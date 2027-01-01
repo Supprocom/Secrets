@@ -533,12 +533,13 @@ internal sealed class InstallationKeys(
         if (options.InstallationKeyPath is { } keyPath)
         {
             string fullPath = Path.GetFullPath(keyPath);
-            byte[]? loadedOldKey = currentOldKey is null && SecretFolder.HasFile(fullPath)
+            // The files may use another key than the one at the path. Both are kept: something else may still need either.
+            byte[]? replacedKey = SecretFolder.HasFile(fullPath)
                 ? await FileStore(fullPath).ReadExistingKeyAsync(cancellationToken).ConfigureAwait(false)
                 : null;
             try
             {
-                byte[]? oldKeyToCopy = currentOldKey ?? loadedOldKey;
+                byte[]? oldKeyToCopy = currentOldKey ?? replacedKey;
                 string? oldId = oldKeyToCopy is not null ? EnvValueCipher.KeyId(oldKeyToCopy) : currentOldId;
                 string keyFolder = Disk.FolderOf(fullPath);
 
@@ -561,6 +562,8 @@ internal sealed class InstallationKeys(
                     try
                     {
                         await FileInstallationKeyStore.InstallAsync(oldCopyPath, oldKeyToCopy, cancellationToken).ConfigureAwait(false);
+                        if (replacedKey is not null && EnvValueCipher.KeyId(replacedKey) is var replacedId && replacedId != oldId)
+                            await FileInstallationKeyStore.InstallAsync($"{fullPath}.{replacedId}", replacedKey, cancellationToken).ConfigureAwait(false);
                     }
                     catch (SupprocomSecretsException exception) when (exception.Code == "InstallationKeyCreationDenied")
                     {
@@ -588,8 +591,8 @@ internal sealed class InstallationKeys(
             }
             finally
             {
-                if (loadedOldKey is not null)
-                    CryptographicOperations.ZeroMemory(loadedOldKey);
+                if (replacedKey is not null)
+                    CryptographicOperations.ZeroMemory(replacedKey);
             }
         }
 
@@ -602,23 +605,32 @@ internal sealed class InstallationKeys(
 
     /// <summary>
     /// Re-encrypts every value (active and commented) whose key is in <paramref name="keysById"/>, and optionally
-    /// encrypts plain non-empty values, using <paramref name="newKey"/>.
+    /// encrypts plain non-empty values, using <paramref name="newKey"/>. A damaged value throws, unless
+    /// <paramref name="damagedStays"/> leaves it as it is.
     /// </summary>
     internal static string ReencryptDocumentText(
         string text,
         string path,
         IReadOnlyDictionary<string, byte[]> keysById,
         byte[] newKey,
-        bool encryptPlainValues)
+        bool encryptPlainValues,
+        bool damagedStays = false)
     {
         return SecretDocumentEditor.Transform(text, path, (name, value) =>
         {
             if (EnvValueCipher.IsEncrypted(value))
             {
-                string id = EnvValueCipher.KeyIdOf(name, value);
-                return keysById.TryGetValue(id, out byte[]? oldKey)
-                    ? EnvValueCipher.Encrypt(name, EnvValueCipher.Decrypt(name, value, oldKey), newKey)
-                    : null;
+                try
+                {
+                    string id = EnvValueCipher.KeyIdOf(name, value);
+                    return keysById.TryGetValue(id, out byte[]? oldKey)
+                        ? EnvValueCipher.Encrypt(name, EnvValueCipher.Decrypt(name, value, oldKey), newKey)
+                        : null;
+                }
+                catch (SupprocomSecretsException) when (damagedStays)
+                {
+                    return null;
+                }
             }
 
             return encryptPlainValues && value.Length != 0
