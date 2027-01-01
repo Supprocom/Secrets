@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Configuration;
@@ -96,6 +97,62 @@ public sealed class OwnKeyStoreTests
             await new SupprocomSecretFileStore(Options(new SameArrayStore([.. _key]))).ReadKeptCopyAsync(Path.GetFileName(copy)), Is.EqualTo("the original"));
     }
 
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void ThePackagesOwnKeyStoreRefusesAClearedKey(bool setAsStore, bool whole)
+    {
+        string path = Path.Combine(_app, "given.key");
+        File.WriteAllText(path, Convert.ToBase64String(_key));
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        byte[] before = WriteUnderAClearedKey(whole);
+
+        SupprocomSecretsOptions options = Options(setAsStore ? new FileInstallationKeyStore(path) : null);
+        options.File.InstallationKeyPath = setAsStore ? null : path;
+        var refused = Assert.Throws<SupprocomSecretsException>(() => new ConfigurationBuilder().AddSupprocomSecrets(options).Build())!;
+        Assert.That(refused.Code, Is.EqualTo(whole ? "ProtectedDocumentAuthentication" : "InstallationKeyUnavailable"));
+        Assert.That(File.ReadAllBytes(Env), Is.EqualTo(before));
+    }
+
+    [TestCase(null)]
+    [TestCase(false)]
+    [TestCase(true)]
+    [Platform(Exclude = "Win", Reason = "Rights of a folder are Linux's here.")]
+    [UnsupportedOSPlatform("windows")]
+    public void WherePlainTextIsRefusedAClearedKeyIsToo(bool? whole)
+    {
+        if (whole is { } format)
+            WriteUnderAClearedKey(format);
+        else
+            File.WriteAllText(Env, $"Mail__Password={Secret}\n");
+        UnixFileMode mode = File.GetUnixFileMode(_app);
+        File.SetUnixFileMode(_app, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            var refused = Assert.Throws<SupprocomSecretsException>(() => Start(new SameArrayStore([.. _key])))!;
+            Assert.That(refused.Code, Is.EqualTo("EnvFileNotEncrypted"));
+            Assert.That(refused.Message, Does.Contain("Make it writable"));
+        }
+        finally
+        {
+            File.SetUnixFileMode(_app, mode);
+        }
+
+        // After that, the app starts.
+        Assert.That(Start(new SameArrayStore([.. _key]))["Mail:Password"], Is.EqualTo(Secret));
+    }
+
+    private byte[] WriteUnderAClearedKey(bool whole)
+    {
+        string line = $"Mail__Password={Secret}\n";
+        File.WriteAllBytes(Env, whole
+            ? SecretFileProtectionCodec.Encrypt(line, ClearedKey)
+            : Encoding.UTF8.GetBytes($"Mail__Password=\"{EnvValueCipher.Encrypt("Mail:Password", Secret, [.. ClearedKey])}\"\n"));
+        return File.ReadAllBytes(Env);
+    }
+
     private void AssertRepaired()
     {
         var store = new SameArrayStore([.. _key]);
@@ -119,7 +176,7 @@ public sealed class OwnKeyStoreTests
         Assert.That(Start(new SameArrayStore([.. _key]))["Mail:Password"], Is.EqualTo(Secret));
     }
 
-    private SupprocomSecretsOptions Options(IInstallationKeyStore store)
+    private SupprocomSecretsOptions Options(IInstallationKeyStore? store)
     {
         var options = new SupprocomSecretsOptions { EnvironmentName = "Production", OnNotice = _ => { } };
         options.File.Directory = _app;
