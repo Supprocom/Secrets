@@ -341,41 +341,21 @@ internal static partial class SecretDocumentParser
 
     private static void ValidateLocalOptionsSuffix(string suffix, string path, int startLine)
     {
-        if (suffix.Length == 0)
-            return;
-
-        string normalized = NormalizeNewlines(suffix);
-        int newline = normalized.IndexOf('\n');
-        string firstLine = newline < 0 ? normalized : normalized[..newline];
-        if (firstLine.Trim().Length != 0)
+        // The line breaks are already '\n'. Not SplitLines: it would accept a byte-order mark right behind the block.
+        string[] lines = suffix.Split('\n');
+        if (!string.IsNullOrWhiteSpace(lines[0]))
         {
             throw Error(
                 "LocalOptionsMustBeFinal",
-                $"SUPPROCOM_LOCAL_OPTIONS in '{path}' at line {startLine + 1} must be the final assignment.");
+                $"{OldBlockKey} in '{path}' at line {startLine + 1} must be the final assignment.");
         }
 
-        if (newline < 0)
+        string? later = lines.Skip(1).Select(line => line.Trim()).FirstOrDefault(line => line.Length != 0 && line[0] != '#');
+        if (later is null)
             return;
-
-        foreach (string line in normalized[(newline + 1)..].Split('\n'))
-        {
-            string trimmed = line.Trim();
-            if (trimmed.Length == 0 || trimmed.StartsWith('#'))
-                continue;
-
-            int equals = trimmed.IndexOf('=');
-            string key = equals > 0 ? trimmed[..equals].Trim() : string.Empty;
-            if (key.Equals("SUPPROCOM_LOCAL_OPTIONS", StringComparison.OrdinalIgnoreCase))
-            {
-                throw Error(
-                    "DuplicateLocalOptions",
-                    $"Duplicate SUPPROCOM_LOCAL_OPTIONS assignment after its first block in '{path}'.");
-            }
-
-            throw Error(
-                "LocalOptionsMustBeFinal",
-                $"SUPPROCOM_LOCAL_OPTIONS in '{path}' must be the final assignment.");
-        }
+        if (later.Split('=', 2) is [var key, _] && key.Trim().Equals(OldBlockKey, StringComparison.OrdinalIgnoreCase))
+            throw Error("DuplicateLocalOptions", $"Duplicate {OldBlockKey} assignment after its first block in '{path}'.");
+        throw Error("LocalOptionsMustBeFinal", $"{OldBlockKey} in '{path}' must be the final assignment.");
     }
 
     internal static bool IsValidKey(string key) =>
